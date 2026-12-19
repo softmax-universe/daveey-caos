@@ -76,7 +76,12 @@ Every script here runs with it, and two constructs quietly break under it.
   worker must be PART of it (a resident worker), or because of what it carries
   beside the worker, compile the worker with `std/go-build` and add it to the
   image with `std/image-with-worker` (`tests/go-build`): the flake then has no
-  `/worker` and is not rebuilt when the worker changes.
+  `/worker` and is not rebuilt when the worker changes. A tool that is called
+  often and needs nothing of the Go toolchain at run time should be built this
+  way even when its image has nothing special: `std/go` pays `go run` (compile
+  and link, ~0.5s) in every fresh container, a baked binary is exec'd (~3ms).
+  Bake it onto `std/go-runtime` (`std/move-sed`, `std/tree-map`).
+  A baked worker has no `worker1`, so it cannot be curried a script.
 - **A worker script only has what its image's flake lists.** `std/bash` is
   bash, coreutils, diffutils, gnugrep, findutils and jq — there is **no
   `sed`**, and no awk. `sed 's/^/  /'` in `std/caos-test/worker.sh` passed two
