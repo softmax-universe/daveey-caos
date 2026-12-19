@@ -2969,6 +2969,321 @@ mod darwin {
         true
     }
 
+    /// Held for the life of the process; dropping it releases the `flock`.
+    pub(super) struct DaemonLock {
+        _file: std::fs::File,
+    }
+
+    /// `<cache_root>/../runnerd.lock`: one daemon per shared `slot-*` cache tree.
+    pub(super) fn daemon_lock_path(cache_root: &Path) -> PathBuf {
+        cache_root
+            .parent()
+            .unwrap_or(cache_root)
+            .join("runnerd.lock")
+    }
+
+    pub(super) fn acquire_daemon_lock(path: &Path) -> Result<DaemonLock, String> {
+        use std::os::fd::AsRawFd;
+        if let Some(parent) = path.parent() {
+            create_private_dir(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode_0600()
+            .open(path)
+            .map_err(|e| format!("opening {}: {e}", path.display()))?;
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            return Err(format!(
+                "another caos-runnerd already holds {} ({})",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let _ = file.set_len(0);
+        let _ = (&file).write_all(format!("{}\n", std::process::id()).as_bytes());
+        Ok(DaemonLock { _file: file })
+    }
+
+    trait OpenOptionsMode {
+        fn mode_0600(&mut self) -> &mut Self;
+    }
+
+    impl OpenOptionsMode for std::fs::OpenOptions {
+        fn mode_0600(&mut self) -> &mut Self {
+            use std::os::unix::fs::OpenOptionsExt;
+            self.mode(0o600)
+        }
+    }
+
+    /// Start the parent-death watcher for `CAOS_MACOS_PARENT_FD=0`.
+    ///
+    /// `CAOSRunner` keeps the write end of a pipe whose read end is our stdin.
+    /// When it exits or is `SIGKILL`ed the kernel closes that end, `read(0)`
+    /// returns EOF, and we begin the same drain as `SIGTERM`. `FD_CLOEXEC` is set
+    /// first so no worker child inherits the pipe (which would keep it open
+    /// after the parent died).
+    pub(super) fn start_parent_watcher(fd: i32) {
+        unsafe {
+            let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+        }
+        std::thread::spawn(move || {
+            watch_parent_fd(fd);
+            eprintln!("caos-runnerd: parent pipe closed; shutting down");
+            begin_shutdown();
+        });
+    }
+
+    /// Block until `fd` reads EOF (or a hard error). Data written to it is
+    /// discarded: the pipe carries only liveness.
+    pub(super) fn watch_parent_fd(fd: i32) {
+        let mut buf = [0u8; 256];
+        loop {
+            let n = unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+            if n > 0 {
+                continue;
+            }
+            if n == 0 {
+                return;
+            }
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == EINTR {
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// Same effect as the signal handler, callable from a normal thread.
+    fn begin_shutdown() {
+        SHUTTING_DOWN.store(true, Ordering::Release);
+        let fd = WAKE_WRITE_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let byte: u8 = 1;
+            unsafe {
+                let _ = write(fd, (&byte as *const u8).cast::<c_void>(), 1);
+            }
+        }
+    }
+
+    /// `clear_cache`: purge every idle slot cache. Takes `cache_gc_lock` first
+    /// and only then `state` (via `active_slot_ids`), the documented order.
+    pub(super) fn clear_idle_caches(cache_root: &Path, registry: &SlotRegistry) -> u64 {
+        let _gc_guard = registry
+            .cache_gc_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let active = registry.active_slot_ids();
+        let mut cleared = 0u64;
+        let Ok(entries) = std::fs::read_dir(cache_root.join("slots")) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some(k) = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("slot-"))
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if active.contains(&k) {
+                continue;
+            }
+            for sub in SLOT_CACHE_SUBDIRS {
+                remove_dir_all_force(&p.join(sub));
+            }
+            // Recreate so symlinks into a later job's `$HOME` never dangle.
+            if ensure_slot_cache_dirs(&p).is_ok() {
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
+    fn dir_size_bytes(path: &Path) -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return 0;
+        };
+        if meta.file_type().is_symlink() {
+            return 0;
+        }
+        if !meta.is_dir() {
+            return meta.len();
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return 0;
+        };
+        entries.flatten().map(|e| dir_size_bytes(&e.path())).sum()
+    }
+
+    /// Everything the control socket serves, shared with the accept thread.
+    pub(super) struct ControlContext {
+        pub(super) config: Arc<MacosConfig>,
+        pub(super) registry: Arc<SlotRegistry>,
+        pub(super) started_at_unix: u64,
+        pub(super) last_poll_error: Mutex<Option<String>>,
+    }
+
+    pub(super) fn handle_control_request(ctx: &ControlContext, line: &str) -> serde_json::Value {
+        let req: serde_json::Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => return serde_json::json!({"ok": false, "error": format!("invalid json: {e}")}),
+        };
+        match req.get("cmd").and_then(|c| c.as_str()) {
+            Some("snapshot") => {
+                let mut v = ctx.registry.snapshot_json(&ctx.config);
+                let last_err = ctx
+                    .last_poll_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let free = available_disk_bytes(&ctx.config.cache_root);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("ok".into(), true.into());
+                    obj.insert("pid".into(), std::process::id().into());
+                    obj.insert("started_at_unix".into(), ctx.started_at_unix.into());
+                    obj.insert("server_url".into(), ctx.config.server_url.clone().into());
+                    obj.insert("server_connected".into(), last_err.is_none().into());
+                    obj.insert("last_poll_error".into(), last_err.into());
+                    obj.insert(
+                        "storage".into(),
+                        serde_json::json!({
+                            "cache_bytes": dir_size_bytes(&ctx.config.cache_root),
+                            "free_disk_bytes": free,
+                            "evict_threshold_bytes": LOW_DISK_EVICT_WORKSPACES_BYTES,
+                            "purge_threshold_bytes": LOW_DISK_PURGE_ALL_BYTES,
+                        }),
+                    );
+                }
+                v
+            }
+            Some("set_pause") => {
+                let paused = match req.get("paused").and_then(|p| p.as_bool()) {
+                    Some(p) => p,
+                    None => return serde_json::json!({"ok": false, "error": "paused must be a bool"}),
+                };
+                let profile = match req.get("profile") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+                    Some(_) => {
+                        return serde_json::json!({"ok": false, "error": "profile must be null or a non-empty string"})
+                    }
+                };
+                if let Some(p) = profile {
+                    let known = ctx
+                        .config
+                        .profiles
+                        .iter()
+                        .any(|hp| hp.name == p || profile_leaf(&hp.name) == profile_leaf(p));
+                    if !known {
+                        return serde_json::json!({"ok": false, "error": format!("unknown profile {p:?}")});
+                    }
+                }
+                ctx.registry.set_pause(profile, paused);
+                serde_json::json!({"ok": true})
+            }
+            Some("cancel_slot") => {
+                let Some(slot_id) = req
+                    .get("slot_id")
+                    .and_then(|s| s.as_u64())
+                    .and_then(|s| u32::try_from(s).ok())
+                else {
+                    return serde_json::json!({"ok": false, "error": "slot_id must be a u32"});
+                };
+                if ctx.registry.request_cancel(slot_id) {
+                    serde_json::json!({"ok": true})
+                } else {
+                    serde_json::json!({"ok": false, "error": "no active job in that slot"})
+                }
+            }
+            Some("clear_cache") => {
+                let cleared = clear_idle_caches(&ctx.config.cache_root, &ctx.registry);
+                serde_json::json!({"ok": true, "cleared_slots": cleared})
+            }
+            Some(other) => serde_json::json!({"ok": false, "error": format!("unknown cmd {other:?}")}),
+            None => serde_json::json!({"ok": false, "error": "missing cmd"}),
+        }
+    }
+
+    fn serve_control_connection(ctx: &ControlContext, stream: std::os::unix::net::UnixStream) {
+        use std::io::BufRead;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let Ok(write_half) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = std::io::BufReader::new(stream.take(CONTROL_REQUEST_MAX_BYTES));
+        let mut writer = write_half;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resp = handle_control_request(ctx, trimmed);
+            if writeln!(writer, "{resp}").is_err() {
+                return;
+            }
+            // One bounded request per connection keeps `take()` accounting simple.
+            return;
+        }
+    }
+
+    /// Bind `path` (`0600`), replacing a stale socket file. The caller must
+    /// already hold `runnerd.lock`, so a leftover file is ours to remove.
+    pub(super) fn bind_control_socket(
+        path: &Path,
+    ) -> Result<std::os::unix::net::UnixListener, String> {
+        if let Some(parent) = path.parent() {
+            create_private_dir(parent)?;
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("removing stale {}: {e}", path.display())),
+        }
+        let listener = std::os::unix::net::UnixListener::bind(path)
+            .map_err(|e| format!("binding {}: {e}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+        Ok(listener)
+    }
+
+    fn spawn_control_server(listener: std::os::unix::net::UnixListener, ctx: Arc<ControlContext>) {
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(stream) => {
+                        let ctx = Arc::clone(&ctx);
+                        std::thread::spawn(move || serve_control_connection(&ctx, stream));
+                    }
+                    Err(e) => {
+                        if SHUTTING_DOWN.load(Ordering::Acquire) {
+                            return;
+                        }
+                        eprintln!("caos-runnerd: control socket accept: {e}");
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        });
+    }
+
     fn slot_loop(
         config: &MacosConfig,
         profile: &HostProfile,
