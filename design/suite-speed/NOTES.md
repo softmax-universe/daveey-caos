@@ -118,6 +118,9 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
   stack rarely starts alone, and sessions can't be aged out safely while a dev
   stack may be serving a real cloud session. Options: tests delete the
   sessions they make; or interactive stacks leave a marker the prune honours.
+  First slice: tests/mcp-serve now deletes its own session head and membership
+  refs on EXIT; the other session-creating tests (caos-session, mcp-fork,
+  llm-record-http, llm-subagent, chat-offline) remain to do.
 
 ### Tests (alone, before -> after)
 - mcp-serve 125s -> 21s: gates instead of 60s of sleeps.

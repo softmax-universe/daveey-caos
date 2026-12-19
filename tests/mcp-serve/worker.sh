@@ -180,7 +180,33 @@ stop_daemon() {
   if [ -n "$daemon_pid" ]; then kill "$daemon_pid" 2>/dev/null || true; fi
   daemon_pid=""
 }
-trap stop_daemon EXIT
+# SESSION REFS THIS TEST MAKES ARE DELETED ON EXIT (design/suite-speed/NOTES.md,
+# Night 2, "session refs"): every hook below creates a session head ref and a
+# creator membership ref on the shared dev server's repo, and nothing else ever
+# removes them. Only the sessions THIS worker generated are named here
+# ($session, $held, $started, $behind), by their hex key, so a real session
+# sharing the stack is never touched. Best effort: a failed cleanup must not
+# fail (or mask the failure of) the test.
+made_sessions=()
+session_key() { printf 'cc/%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+cleanup_session_refs() {
+  local s k ref refs=()
+  [ ${#made_sessions[@]} -gt 0 ] || return 0
+  for s in "${made_sessions[@]}"; do
+    k=$(session_key "$s")
+    while read -r _ ref; do
+      [ -n "$ref" ] && refs+=("$ref")
+    done < <(git -C /tmp/client ls-remote --refs caos \
+      "refs/caos/v4/sessions/$k/*" "refs/caos/v4/users/*/sessions/*/$k" 2>/dev/null || true)
+  done
+  [ ${#refs[@]} -gt 0 ] || return 0
+  git -C /tmp/client push -q caos --delete "${refs[@]}" >/dev/null 2>&1 || true
+}
+on_exit() {
+  stop_daemon
+  cleanup_session_refs
+}
+trap on_exit EXIT
 for _ in 1 2 3 4 5; do
   git_port=$((20000 + RANDOM % 20000))
   git daemon --reuseaddr --export-all --listen=0.0.0.0 --port="$git_port" \
@@ -201,6 +227,7 @@ printf 'original-input' > mcp-marker
 git add generated mcp-marker
 git -c user.name=test -c user.email=test@caos commit -qm mcp-generated-tools
 session="mcp-path-$(date +%s)-$$"
+made_sessions+=("$session")
 printf '{"hook_event_name":"UserPromptSubmit","session_id":"%s","prompt":"test generated tools"}\n' "$session" \
   | "$CAOS_CLI" $CAOS_MCP_SERVER mcp hook $CAOS_MCP_ARGS "$(mcp_base_arg)"
 key=$(printf 'cc/%s' "$session" | od -An -tx1 | tr -d ' \n')
@@ -305,6 +332,7 @@ open_gate() { # <gate>
 git add slow
 git -c user.name=test -c user.email=test@caos commit -qm slow-tool
 held="mcp-held-$(date +%s)-$$"
+made_sessions+=("$held")
 hook() { # <event JSON>
   printf '%s\n' "$1" | "$CAOS_CLI" $CAOS_MCP_SERVER mcp hook $CAOS_MCP_ARGS "$(mcp_base_arg)"
 }
@@ -362,6 +390,7 @@ echo "== a started call loses nothing to the Stop right behind its ticket ==" >&
 # When a Stop closed a request, the job then failed with "no active request" --
 # and kept failing, for its ticket is the call's id. A Stop closes nothing now.
 started="mcp-start-$(date +%s)-$$"
+made_sessions+=("$started")
 hook "{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"$started\",\"prompt\":\"start slow\"}"
 started_ref="refs/caos/v4/sessions/$(printf 'cc/%s' "$started" | od -An -tx1 | tr -d ' \n')/head"
 started_gate=$(new_gate)
@@ -411,6 +440,7 @@ echo "== a started call is read back by its id after another call is declared be
 # its completion lands wherever it does in the transcript, and every later call
 # runs as before.
 behind="mcp-behind-$(date +%s)-$$"
+made_sessions+=("$behind")
 hook "{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"$behind\",\"prompt\":\"start slow, then call again\"}"
 behind_gate=$(new_gate)
 send "$(jq -nc --arg session "$behind" --arg path "${prefix}slow" --arg request_id "$behind" --arg gate "$behind_gate" \
