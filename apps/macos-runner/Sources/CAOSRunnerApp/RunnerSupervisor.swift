@@ -85,7 +85,8 @@ final class RunnerSupervisor: @unchecked Sendable {
             arguments: DaemonEnvironment.arguments,
             environment: DaemonEnvironment.build(
                 base: lastEnvironment, plistEnvironment: [:], settings: lastSettings,
-                controlSocketPath: paths.controlSocket.path),
+                controlSocketPath: paths.controlSocket.path,
+                autoPaused: AutoPauseMarker(paths: paths).isSet),
             logFile: paths.logsDirectory.appendingPathComponent("runnerd.log"))
         return daemon.start(config)
     }
