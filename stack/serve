@@ -496,8 +496,8 @@ if [ "${CAOS_STACK_RUNNER_TICKETS:-no}" = yes ]; then
       --port "$port" \
       --to "$to" \
       --relay "$CAOS_IROH_RELAY" \
-      "${filter[@]}" \
-      "${advertise[@]}"
+      ${filter[@]+"${filter[@]}"} \
+      ${advertise[@]+"${advertise[@]}"}
   }
   start_runner_endpoint server 11205 127.0.0.1:80
   start_runner_endpoint registry 11206 127.0.0.1:5000
