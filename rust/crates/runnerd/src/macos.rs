@@ -1607,6 +1607,8 @@ mod darwin {
         fn getpgrp() -> i32;
         fn pipe(fds: *mut i32) -> i32;
         fn flock(fd: i32, operation: i32) -> i32;
+        #[cfg(test)]
+        fn close(fd: i32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
