@@ -153,13 +153,21 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
   tree-map's `self` now only carries `worker1` when it has one). The multi-stage
   test workers `tests/move-sed` (each stage's curry forwards `base` only) and
   `tests/std-grep` are migrated the same way, so a test no longer pays `go run`
-  once per stage.
+  once per stage. So are `tests/exec-bit`, `tests/symlinks`, and (night 4)
+  `tests/delta-protocol`, `tests/flake-update`, `tests/actor-ref` and
+  `tests/sub-run`: each stage's curry forwards `base` only (sub-run's three
+  places, `request`, `next` and the `ref-then` continuation, were all plain
+  forwarding), and actor-ref only needs `git` and `caos`, both on
+  `std/go-runtime`.
   Not yet migrated: the git tools (`stack-*`, `ci-status`, `import-source`,
   `publish-source`, `create-squashed-stack`) and `github`, which hold or reach
   the `github-token` grant (a grant is a test on the tool's tree, so moving
   them changes what a reader must approve: do those together with a
-  `secrets-push`), and the test workers, which are scripts curried onto
-  `std/go` by their `.caos-expr`.
+  `secrets-push`), and the test workers that drive those tools
+  (`tests/stack-sync-merge`, `stack-publish-merged`, `stack-merge-stages`,
+  `create-squashed-stack`, `chat-squash-publish`, `ci-status`, `github-*`),
+  plus `tests/actor*`, `cloud-setup`, `model-*` and any other test worker
+  still curried onto `std/go` by its `.caos-expr`.
 - Edit loop: a new caos binary -> new cache namespace -> every Rust std tool
   (llm-step, llm-call, file tools, bash-tool...) rebuilt from unchanged
   sources, ~20s each. A test naming several waited for them one at a time:
