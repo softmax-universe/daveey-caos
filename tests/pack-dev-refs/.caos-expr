@@ -5,4 +5,12 @@
 # 21). THE SUBJECT IS BOUND, the way tests/cloud-setup binds its own: `stack` is
 # a plain directory of scripts (no `.caos-expr`), so `--stack:@=DEEP-DEPS/stack`
 # hands it over as data, and a change to any script in it re-keys this test.
+#
+# THE PRECEDENT is tests/cloud-setup: its `DEPS` mounts the plain directory
+# `../../integrations/claude-code/cloud` (no `.caos-expr`), its entry binds it
+# `--cloud:@=DEEP-DEPS/cloud`, and its worker reads it at `/cas/args/cloud` after
+# `caos get -r` (w.GetAll). This test does the same with `../../stack` and
+# `/cas/args/stack`. tests/host-configs also DEPs `../../stack`, so the mount is
+# known to deepen. The std/go image has bash, coreutils and git, which is all the
+# worker (and the script's --alone/--pack-only paths) uses.
 curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --stack:@=DEEP-DEPS/stack
