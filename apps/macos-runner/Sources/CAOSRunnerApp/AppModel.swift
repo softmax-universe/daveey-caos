@@ -57,9 +57,9 @@ final class AppModel: ObservableObject {
     func restartDaemon() {
         let env = daemonEnvironment
         let current = settings
-        Task.detached { [supervisor] in
-            supervisor?.restart(settings: current, environment: env)
-        }
+        guard let supervisor else { return }
+        // Drain can take up to 12s; never block the main thread on it.
+        Task.detached { supervisor.restart(settings: current, environment: env) }
     }
 
     /// Graceful shutdown shared by Quit, SIGTERM and SIGINT.
