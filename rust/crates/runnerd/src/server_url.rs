@@ -219,7 +219,11 @@ mod tests {
         // connection is made by the first request).
         let url = caos_iroh::Ticket::for_secret_bytes(&[9u8; 32]).to_url();
         let resolved = resolve(None, Some(&url), "http://d", Some("tok")).unwrap();
-        assert!(resolved.url.starts_with("http://127.0.0.1:"), "{}", resolved.url);
+        assert!(
+            resolved.url.starts_with("http://127.0.0.1:"),
+            "{}",
+            resolved.url
+        );
         assert!(resolved._bridge.is_some());
     }
 }
