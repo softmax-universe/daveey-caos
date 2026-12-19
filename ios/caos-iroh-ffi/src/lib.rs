@@ -715,10 +715,6 @@ pub extern "C" fn caos_iroh_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
 
-// `HashMap` is used only by tests below; keep the import honest.
-#[cfg(test)]
-type _Unused = HashMap<(), ()>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
