@@ -135,9 +135,15 @@ final class AppModel: ObservableObject {
         case let .success(snapshot):
             self.snapshot = snapshot
             controlError = nil
+            consecutiveControlFailures = 0
         case let .failure(error):
             controlError = AppModel.describe(error)
-            if daemonState == .stopped { snapshot = nil }
+            consecutiveControlFailures += 1
+            // Drop the snapshot when the daemon is gone, or when it is alive but
+            // wedged (socket failing repeatedly) so stale data is not shown as live.
+            if daemonState == .stopped
+                || consecutiveControlFailures >= AppModel.staleSnapshotFailureLimit
+            { snapshot = nil }
         }
         updatePowerAssertion()
         applyAutoPause()
