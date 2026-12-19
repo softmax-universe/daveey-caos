@@ -74,6 +74,10 @@ async fn run() -> Result<(), String> {
     match args.next().as_deref() {
         Some("serve") => serve(Options::parse(args)?).await,
         Some("ticket") => ticket(Options::parse(args)?),
+        Some("listen") => {
+            let url = args.next().ok_or_else(|| USAGE.to_string())?;
+            listen(&url, ListenOptions::parse(args)?).await
+        }
         Some("probe") => {
             let url = args.next().ok_or_else(|| USAGE.to_string())?;
             let seconds = match args.next() {
