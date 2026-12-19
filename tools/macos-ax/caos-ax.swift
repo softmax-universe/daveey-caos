@@ -624,6 +624,108 @@ private func cmdPress(args: [String]) -> Never {
     ])
 }
 
+// MARK: - Screenshot (Screen Recording)
+
+// Window id for the first on-screen layer-0 window owned by an app matching the bundle id / name.
+private func firstWindowID(forApp query: String) -> Int? {
+    let matches = matchRunningApps(query)
+    guard !matches.isEmpty else { return nil }
+    let pids = Set(matches.map { $0.processIdentifier })
+    guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return nil
+    }
+    for entry in infoList {
+        let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? -1
+        let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+        if pids.contains(pid) && layer == 0,
+           let wid = (entry[kCGWindowNumber as String] as? NSNumber)?.intValue {
+            return wid
+        }
+    }
+    return nil
+}
+
+private func activeDisplayIDs() -> [CGDirectDisplayID] {
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+    return Array(ids.prefix(Int(count)))
+}
+
+private func cmdScreenshot(args: [String]) -> Never {
+    var reader = FlagReader(args: args, command: "screenshot")
+    var outPath: String?
+    var displayID: Int?
+    var windowID: Int?
+    var appSpec: String?
+    var prompt = false
+    while let a = reader.nextFlag() {
+        switch a {
+        case "--out": outPath = reader.stringValue(a)
+        case "--display": displayID = reader.intValue(a, where: { $0 >= 0 }, message: "--display requires a non-negative CGDirectDisplayID")
+        case "--window-id": windowID = reader.intValue(a, where: { $0 > 0 }, message: "--window-id requires a positive integer")
+        case "--app": appSpec = reader.stringValue(a)
+        case "--prompt": prompt = true
+        default: reader.unknown(a)
+        }
+    }
+    guard runnerSettingBool("allow_screen_capture") else {
+        failJSON("screen_capture_disabled_by_runner_settings", code: 3)
+    }
+    guard let out = outPath, !out.isEmpty else {
+        failJSON("screenshot requires --out <path.png>")
+    }
+    let targets = [displayID != nil, windowID != nil, appSpec != nil].filter { $0 }.count
+    if targets > 1 {
+        failJSON("screenshot accepts at most one of --display, --window-id, --app")
+    }
+    if !CGPreflightScreenCaptureAccess() {
+        if prompt { _ = CGRequestScreenCaptureAccess() }
+        failJSON("screen_recording_permission_required", code: 2, extra: ["screen_capture_trusted": false])
+    }
+
+    var captureArgs = ["-x"]
+    var target: [String: Any] = ["kind": "default"]
+    if let did = displayID {
+        guard let id = activeDisplayIDs().first(where: { Int($0) == did }) else {
+            failJSON("no active display with id \(did)")
+        }
+        let b = CGDisplayBounds(id)
+        let rect = [b.origin.x, b.origin.y, b.size.width, b.size.height].map { String(Int($0.rounded())) }.joined(separator: ",")
+        captureArgs += ["-R", rect]
+        target = ["kind": "display", "display_id": did, "bounds": rectJSON(b.origin, b.size)]
+    } else if let wid = windowID {
+        captureArgs += ["-l", String(wid)]
+        target = ["kind": "window", "window_id": wid]
+    } else if let app = appSpec {
+        guard let wid = firstWindowID(forApp: app) else {
+            failJSON("no on-screen window found for application '\(app)'")
+        }
+        captureArgs += ["-l", String(wid)]
+        target = ["kind": "app", "app": app, "window_id": wid]
+    }
+    captureArgs.append(out)
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    proc.arguments = captureArgs
+    let errPipe = Pipe()
+    proc.standardError = errPipe
+    do { try proc.run() } catch {
+        failJSON("failed to launch /usr/sbin/screencapture: \(error.localizedDescription)")
+    }
+    proc.waitUntilExit()
+    let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let attrs = try? FileManager.default.attributesOfItem(atPath: out)
+    let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+    guard proc.terminationStatus == 0, size > 0 else {
+        failJSON("screencapture failed", extra: ["exit_code": Int(proc.terminationStatus), "stderr": errText])
+    }
+    emitJSON(["ok": true, "out": out, "bytes": size, "target": target])
+}
+
 // MARK: - Entrypoint
 
 let argv = Array(CommandLine.arguments.dropFirst())
