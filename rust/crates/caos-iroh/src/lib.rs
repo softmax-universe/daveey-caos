@@ -656,6 +656,9 @@ impl Server {
     ) -> Result<(), String> {
         let mut raw = Vec::new();
         let mut buf = [0u8; 8192];
+        // ONE deadline for the whole head, not per read: a peer that dribbles a
+        // byte at a time must not be able to keep resetting it.
+        let deadline = tokio::time::Instant::now() + filter::HEAD_TIMEOUT;
         let end = loop {
             if let Some(end) = filter::head_end(&raw) {
                 break end;
@@ -670,10 +673,23 @@ impl Server {
             }
             // The TOKIO `read`, spelled out: the stream's inherent one has a
             // different signature (see `http::read_more`).
-            match AsyncReadExt::read(&mut recv, &mut buf)
-                .await
-                .map_err(|e| format!("reading the request head: {e}"))?
+            let read = match tokio::time::timeout_at(
+                deadline,
+                AsyncReadExt::read(&mut recv, &mut buf),
+            )
+            .await
             {
+                Ok(read) => read.map_err(|e| format!("reading the request head: {e}"))?,
+                Err(_) => {
+                    let refusal = filter::Refusal {
+                        status: 408,
+                        reason: "Request Timeout",
+                        message: "the request head did not arrive in time".to_string(),
+                    };
+                    return refuse(&mut send, &refusal).await;
+                }
+            };
+            match read {
                 // The peer finished before sending a whole head: nothing to answer.
                 0 => return Err("the stream ended inside a request head".to_string()),
                 read => raw.extend_from_slice(&buf[..read]),
