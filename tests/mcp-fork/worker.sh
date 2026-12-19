@@ -136,6 +136,7 @@ echo "== a session rooted on G3 forks with --base ==" >&2
 # finds no base to merge that repository's commit in from.
 bare_hook() { printf "%s\n" "$1" | "$CAOS_CLI" $CAOS_MCP_SERVER mcp hook $CAOS_MCP_ARGS; }
 o="resume-o-$stamp"
+made_sessions+=("$o")
 bare_hook "$(jq -nc --arg s "$o" '{hook_event_name:"UserPromptSubmit",session_id:$s,prompt:"a G3-rooted session"}')" >/dev/null
 bare_hook "$(jq -nc --arg s "$o" '{hook_event_name:"Stop",session_id:$s,last_assistant_message:"done"}')" >/dev/null
 head_o=$(head_of "cc/$o")
