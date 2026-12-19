@@ -32,10 +32,10 @@ final class DesignTokensTests: XCTestCase {
 
     func testHexRoundTrip() {
         for hex: UInt32 in [0x000000, 0xFFFFFF, 0x123456, 0xB5A4FF, 0x4F46E5] {
-            XCTAssertEqual(RGBColor(hex: hex).hex, hex)
+            XCTAssertEqual(TokenColor(hex: hex).hex, hex)
         }
-        XCTAssertEqual(RGBColor(hex: 0xFF0000).red, 1.0, accuracy: 1e-9)
-        XCTAssertEqual(RGBColor(hex: 0x0000FF).blue, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(TokenColor(hex: 0xFF0000).red, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(TokenColor(hex: 0x0000FF).blue, 1.0, accuracy: 1e-9)
     }
 
     func testGeometry() {
