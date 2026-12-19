@@ -167,17 +167,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func relaunch() {
         guard !terminating else { return }
         terminating = true
-        let loaded = Launchd.isLoaded()
-        model?.shutdownDaemonBlocking()
-        appLock.release()
-        switch RelaunchPlan.decide(launchAgentLoaded: loaded) {
-        case .kickstartLaunchAgent:
-            // Synchronous Mach IPC to launchd; `-k` bypasses ThrottleInterval.
-            Launchd.kickstart(killExisting: true)
-        case .openNewInstance:
-            Launchd.openNewInstance(appPath: Bundle.main.bundlePath)
+        let finish: @MainActor () -> Void = { [weak self] in
+            self?.appLock.release()
+            // `launchctl`/`open` are short-lived; run them off the main thread too.
+            DispatchQueue.global(qos: .userInitiated).async {
+                switch RelaunchPlan.decide(launchAgentLoaded: Launchd.isLoaded()) {
+                case .kickstartLaunchAgent:
+                    // Synchronous Mach IPC to launchd; `-k` bypasses ThrottleInterval.
+                    Launchd.kickstart(killExisting: true)
+                case .openNewInstance:
+                    Launchd.openNewInstance(appPath: Bundle.main.bundlePath)
+                }
+                exit(0)
+            }
         }
-        exit(0)
+        if let model {
+            model.shutdownDaemon(completion: finish)
+        } else {
+            finish()
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
