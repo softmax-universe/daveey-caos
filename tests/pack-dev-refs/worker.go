@@ -37,6 +37,9 @@ const (
 func run(dir, name string, args ...string) string {
 	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
+	// A worker container may have no HOME; git must not go looking for config
+	// under a missing one, and nothing here needs any.
+	cmd.Env = append(os.Environ(), "HOME=/tmp")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
