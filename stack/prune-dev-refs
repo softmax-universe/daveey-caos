@@ -63,7 +63,8 @@ else
 fi
 count=0
 if [ -n "$doomed" ]; then
-  count=$(printf '%s\n' "$doomed" | wc -l)
+  count=0
+  while IFS= read -r _; do count=$((count + 1)); done <<< "$doomed"
   printf '%s\n' "$doomed" | while IFS= read -r ref; do printf 'delete %s\n' "$ref"; done \
     | git --git-dir="$git_dir" update-ref --stdin
 fi
