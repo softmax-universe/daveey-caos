@@ -149,6 +149,8 @@ cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
   <string>CAOS Runner</string>
   <key>CFBundleExecutable</key>
   <string>CAOSRunner</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>com.softmax.caos.runner.macos</string>
   <key>CFBundleInfoDictionaryVersion</key>
