@@ -2977,8 +2977,20 @@ mod darwin {
     ) {
         let mut preflight_failing = false;
         while !SHUTTING_DOWN.load(Ordering::Acquire) {
+            // Parked here while paused: no preflight, no poll, so no long-poll
+            // claims a job we would only have to requeue. Resume wakes us at once.
+            if registry.is_paused(&profile.name) {
+                registry.wait_while_paused(&profile.name);
+                continue;
+            }
             if let Some(cmd) = &profile.preflight_cmd {
-                if !run_preflight(cmd) {
+                let ok = run_preflight(cmd);
+                registry.set_preflight(
+                    &profile.name,
+                    ok,
+                    if ok { "ok" } else { "preflight command failed" },
+                );
+                if !ok {
                     if !preflight_failing {
                         eprintln!(
                             "runnerd slot {slot_id} ({}): preflight failed; pausing polls",
