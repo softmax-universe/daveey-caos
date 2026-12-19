@@ -339,21 +339,53 @@ impl Staging {
         if self.children.is_empty() {
             return Ok(0);
         }
-        sync_filesystem(&self.dir)?;
+        let started = std::time::Instant::now();
         let order = publication_order(&self.children);
+        // Flush exactly the staged files, not the whole filesystem: `syncfs`
+        // waits for every dirty page of every other writer on the volume (and
+        // makes their fsyncs wait behind it). fsync works on a read-only
+        // descriptor on Linux.
+        for id in &order {
+            let (_, staged) = object_path(&self.dir, id);
+            File::open(&staged)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| other(format!("syncing {id}: {error}")))?;
+        }
+        let data_synced = started.elapsed();
         let mut made = HashSet::new();
         for id in &order {
             let (_, staged) = object_path(&self.dir, id);
             let (dir, path) = object_path(objects, id);
             if made.insert(dir.clone()) {
-                fs::create_dir_all(&dir)?;
+                if !dir.exists() {
+                    fs::create_dir_all(&dir)?;
+                    // A new fan-out directory's own name lives in `objects`.
+                    made.insert(objects.to_path_buf());
+                }
             }
             // Replacing an object already stored replaces identical content,
             // and heals a zero-length leftover of a crash.
             fs::rename(&staged, &path)
                 .map_err(|error| other(format!("publishing {id}: {error}")))?;
         }
-        sync_filesystem(objects)?;
+        let renamed = started.elapsed();
+        // Make the names durable: every fan-out directory renamed into, and
+        // `objects` itself when a fan-out directory was created.
+        for dir in &made {
+            File::open(dir)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| other(format!("syncing {}: {error}", dir.display())))?;
+        }
+        if std::env::var_os("CAOS_LOOSE_TIMING").is_some() {
+            eprintln!(
+                "caos: loose publish: {} objects, {} dirs; fsync files {:?}, renames {:?}, fsync dirs {:?}",
+                order.len(),
+                made.len(),
+                data_synced,
+                renamed - data_synced,
+                started.elapsed() - renamed,
+            );
+        }
         Ok(order.len())
     }
 }
