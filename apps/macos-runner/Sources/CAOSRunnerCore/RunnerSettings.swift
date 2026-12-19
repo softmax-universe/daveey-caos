@@ -167,7 +167,20 @@ public struct SettingsStore: Sendable {
             attributes: [.posixPermissions: 0o700])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(settings)
+        var data = try encoder.encode(settings)
+        // Preserve keys this app does not model (e.g. ones `caos-ax` adds): merge
+        // our typed keys over the existing top-level object instead of replacing it.
+        if let existing = try? Data(contentsOf: paths.settingsFile),
+            var merged = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any],
+            let ours = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        {
+            for (key, value) in ours { merged[key] = value }
+            if let out = try? JSONSerialization.data(
+                withJSONObject: merged, options: [.prettyPrinted, .sortedKeys])
+            {
+                data = out
+            }
+        }
         let tmp = paths.supportDirectory.appendingPathComponent("settings.json.tmp.\(getpid())")
         // Create the temp file 0600 from the start (no window at the default umask).
         guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
