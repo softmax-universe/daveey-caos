@@ -23,7 +23,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)  // LSUIElement behaviour for `swift run` too.
 
         let env = ProcessInfo.processInfo.environment
-        let lockResult = (try? appLock.acquire()) ?? .acquired
+        // Fail closed: if the single-instance lock cannot be taken or inspected,
+        // running anyway could start a duplicate daemon.
+        let lockResult: AppLock.AcquireResult
+        do {
+            lockResult = try appLock.acquire()
+        } catch {
+            NSLog("CAOS Runner: cannot acquire app.lock (\(error)); exiting")
+            exit(1)
+        }
         let facts = LaunchFacts(
             lockHeldByOther: lockResult == .heldByOther,
             hasHostProfilesEnv: DaemonEnvironment.hasHostProfiles(env),
