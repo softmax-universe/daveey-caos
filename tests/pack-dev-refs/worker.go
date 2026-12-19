@@ -11,9 +11,10 @@
 // no longer loose files, and that every kept ref still resolves to its commit.
 //
 //   --alone      drops every ephemeral ref, packs what stays
-//   (no flag)    drops only loose ephemeral refs over an hour old (none here),
-//                and still packs
-//   --pack-only  drops nothing, packs everything
+//   --pack-only  drops nothing, packs everything (the periodic pass)
+//
+// (The no-flag mode drops by file mtime, which a fixture cannot age without
+// touch(1) games; it ends in the same unconditional pack-refs.)
 package main
 
 import (
