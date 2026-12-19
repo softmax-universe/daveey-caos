@@ -152,6 +152,12 @@ public final class DaemonProcess: @unchecked Sendable {
         onState?(new)
     }
 
+    /// Closes only the parent-death pipe's write end, exactly what the kernel does
+    /// when this process is SIGKILLed. Lets tests prove the child exits on EOF alone.
+    func closeParentDeathPipeForTesting() {
+        queue.sync { try? parentDeathPipe?.fileHandleForWriting.close() }
+    }
+
     /// SIGTERM, wait up to `timeout` for the child to drain, then SIGKILL as a
     /// last resort. Blocks the *calling* thread, so never call from the main
     /// thread. Returns once the child is gone.
