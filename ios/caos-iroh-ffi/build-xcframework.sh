@@ -97,8 +97,19 @@ for slice in "$out_dir"/CAOSIroh.xcframework/*/; do
   echo "== $(basename "$slice"): $(lipo -archs "$slice/$lib")"
 done
 plutil -p "$out_dir/CAOSIroh.xcframework/Info.plist" | grep -E 'LibraryIdentifier|SupportedArchitectures|SupportedPlatform' || true
-for symbol in caos_iroh_client_connect caos_iroh_request caos_iroh_cancel_token_new caos_iroh_cancel_token_cancel; do
-  nm -gU "$stage/device/$lib" 2>/dev/null | grep -q "_$symbol\$" \
-    || { echo "device slice does not export $symbol" >&2; exit 1; }
+# Capture, don't pipe into `grep -q`: under pipefail a early-exiting grep makes
+# the producer's SIGPIPE the pipeline's status.
+for slice_lib in "$stage/device/$lib" "$stage/simulator/$lib"; do
+  exported="$(nm -g "$slice_lib" 2>/dev/null || true)"
+  for symbol in $(grep -A1 '#\[no_mangle\]' src/lib.rs | grep -o 'fn caos_iroh_[a-z_]*' | cut -d' ' -f2); do
+    case "$exported" in
+      *" T _$symbol"*) ;;
+      *) echo "$slice_lib does not export $symbol" >&2; exit 1 ;;
+    esac
+  done
 done
+# The vendored cpufeatures must be the one linked: its patched helper is what
+# keeps a missing hw.optional.* sysctl from aborting the app.
+cargo tree --locked --target aarch64-apple-ios -i cpufeatures 2>/dev/null | grep -q 'vendor/cpufeatures' \
+  || { echo "the vendored cpufeatures is not in the dependency graph" >&2; exit 1; }
 echo "built $out_dir/CAOSIroh.xcframework"
