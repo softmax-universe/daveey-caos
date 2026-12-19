@@ -2827,8 +2827,9 @@ mod darwin {
                     registry.remove_slot(slot_id);
                     return false;
                 }
-                registry.remove_slot(slot_id);
-                let _ = post_macos_failure(config, job, &format!("preparing job dir: {e}"), "");
+                let msg = format!("preparing job dir: {e}");
+                registry.finish_slot(slot_id, None, RunOutcome::Failed, &msg);
+                let _ = post_macos_failure(config, job, &msg, "");
                 return true;
             }
         };
