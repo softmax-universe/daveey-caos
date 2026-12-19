@@ -4,7 +4,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROLE=""
 REMOTE_HOST=""
+# http://host:port, or caos://<ticket> (runnerd bridges it itself).
 SERVER_URL="${CAOS_SERVER_URL:-http://127.0.0.1:19090}"
+# A file whose first line is that URL; wins over SERVER_URL when set.
+SERVER_URL_FILE="${CAOS_SERVER_URL_FILE:-}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 IPHONE_WORKER1_OID="${CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED:-}"
 IPHONE_UDID="${CAOS_MACOS_IPHONE_UDID:-}"
