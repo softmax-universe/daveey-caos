@@ -440,6 +440,7 @@ echo "== a started call is read back by its id after another call is declared be
 # its completion lands wherever it does in the transcript, and every later call
 # runs as before.
 behind="mcp-behind-$(date +%s)-$$"
+made_sessions+=("$behind")
 hook "{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"$behind\",\"prompt\":\"start slow, then call again\"}"
 behind_gate=$(new_gate)
 send "$(jq -nc --arg session "$behind" --arg path "${prefix}slow" --arg request_id "$behind" --arg gate "$behind_gate" \
