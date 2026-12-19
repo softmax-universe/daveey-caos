@@ -1215,6 +1215,7 @@ pub(crate) fn run(_server_url: String, _token: Option<String>) -> Result<(), Str
 mod darwin {
     use super::imp::*;
     use crate::{poll_job, post_failure_payload, post_result_json, POLL_RETRY};
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::io::{Read, Write};
     use std::os::fd::RawFd;
