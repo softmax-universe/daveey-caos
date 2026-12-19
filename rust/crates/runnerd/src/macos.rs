@@ -2661,11 +2661,21 @@ mod darwin {
             .map_err(|e| format!("spawning {}: {e}", config.caos_bin))?;
         let pgid = child.id() as i32;
         registry.set_pgid(slot_id, pgid);
+        registry.set_phase(slot_id, SlotPhase::Running);
 
         if SHUTTING_DOWN.load(Ordering::Acquire) {
             unsafe {
                 let _ = killpg(pgid, SIGKILL);
             }
+        }
+        // A cancel that landed between the pre-spawn check and `set_pgid` saw no
+        // pgid to signal; deliver it now that the group exists.
+        let mut term_sent_at: Option<Instant> = None;
+        if registry.is_cancel_requested(slot_id) {
+            unsafe {
+                let _ = killpg(pgid, SIGTERM);
+            }
+            term_sent_at = Some(Instant::now());
         }
 
         if let (Ok((boottime_sec, boottime_usec)), Ok(info)) =
