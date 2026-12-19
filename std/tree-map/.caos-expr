@@ -1,8 +1,13 @@
 # std/tree-map: run a worker over every directory of a tree and assemble the
 # results into a sparse tree of the same shape. See worker.go.
 #
-# A Go worker on std/go, named by a local deep-deps mount (declared in DEPS).
+# A COMPILED Go worker (std/go-build baked onto std/go-runtime by
+# std/image-with-worker): tree-map is one job per directory plus its joins, so a
+# grep over a tree is hundreds of jobs, and each now execs a prebuilt binary
+# instead of `go run` compiling it in a fresh container (design/suite-speed/NOTES.md,
+# night 2). It needs nothing of the Go toolchain: only the `caos` client.
 # It is a GENERIC image: a caller binds the per-directory worker as `--run`.
 #
 #   curry --base:@=DEEP-DEPS/tree-map --run:@=DEEP-DEPS/<per-directory worker>
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
