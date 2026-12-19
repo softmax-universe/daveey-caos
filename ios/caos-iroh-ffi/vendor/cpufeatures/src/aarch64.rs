@@ -505,6 +505,10 @@ macro_rules! check {
 ///
 /// <https://developer.apple.com/documentation/kernel/1387446-sysctlbyname>
 ///
+/// CAOS PATCH (see PATCHES.md): a missing `hw.optional.*` node, a failing call or a
+/// wrong-sized answer is "feature absent" (`false`), never a panic. Only the
+/// NUL-termination check (a programming error in this crate's own macros) panics.
+///
 /// # Panics
 /// If `name` is not NUL terminated
 #[cfg(target_vendor = "apple")]
@@ -516,7 +520,7 @@ pub fn sysctlbyname(name: &[u8]) -> bool {
         // this a read-only query.
         unsafe {
             libc::sysctlbyname(
-                name.as_ptr().cast::<i8>(),
+                name.as_ptr().cast::<libc::c_char>(),
                 core::ptr::from_mut(value).cast::<libc::c_void>(),
                 size,
                 core::ptr::null_mut(),
