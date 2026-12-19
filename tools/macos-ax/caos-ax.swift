@@ -730,7 +730,7 @@ private func cmdScreenshot(args: [String]) -> Never {
 
 let argv = Array(CommandLine.arguments.dropFirst())
 guard let sub = argv.first else {
-    failJSON("usage: caos-ax <status|open-url|windows|move-window|tree|press> [options]")
+    failJSON("usage: caos-ax <status|open-url|windows|move-window|tree|press|screenshot> [options]")
 }
 let rest = Array(argv.dropFirst())
 switch sub {
