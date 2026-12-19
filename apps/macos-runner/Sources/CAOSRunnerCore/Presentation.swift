@@ -234,7 +234,7 @@ public struct LeafProcess: Equatable, Sendable {
 
     /// The leaf of the process group: the last (youngest) listed process, which
     /// is the actual `xcodebuild test` / `swift build` rather than a shell wrapper.
-    public static func leaf(of output: String) -> ProcessInfo2? {
+    public static func leaf(of output: String) -> LeafProcess? {
         output.split(separator: "\n").compactMap { parse(line: String($0)) }.last
     }
 
