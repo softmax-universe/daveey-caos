@@ -261,6 +261,13 @@ pub fn admit(head: &[u8]) -> Result<Admitted, Refusal> {
                 .ok_or_else(|| {
                     Refusal::new(400, "Bad Request", format!("bad Content-Length {value:?}"))
                 })?;
+            if length > MAX_BODY {
+                return Err(Refusal::new(
+                    413,
+                    "Payload Too Large",
+                    format!("a request body over {MAX_BODY} bytes"),
+                ));
+            }
             if content_length.replace(length).is_some() {
                 return Err(Refusal::new(
                     400,
