@@ -419,6 +419,109 @@ mod tests {
         assert_eq!(upgrade.status, 400);
     }
 
+    /// Percent-encoding, backslashes and control characters are refused, so a
+    /// router that decodes cannot read a path differently from this filter.
+    #[test]
+    fn an_encoded_or_odd_path_is_refused() {
+        for path in [
+            "/object/%2e%2e/mcp",
+            "/object/%2E%2E%2Fmcp",
+            "/runner%2fpoll",
+            "/object/a%00b",
+            "/object\\..\\mcp",
+            "/object/a\tb",
+            "/object/a b",
+        ] {
+            assert!(!allowed("GET", path), "{path:?} should be refused");
+            assert!(!allowed("POST", path), "{path:?} should be refused");
+        }
+    }
+
+    /// Every pair here is a route the server actually has (`server/src/main.rs`
+    /// `handle`/`route`, `server/src/git.rs` `is_git_path`), and every route a
+    /// runner, its workers or git's helper use is among them. If the server grows
+    /// a route a runner needs, this is the list to extend, with the filter.
+    #[test]
+    fn every_entry_is_a_route_the_server_has() {
+        for (method, path) in [
+            ("POST", "/runner/poll"),
+            ("POST", "/runner/result"),
+            ("POST", "/runner/lease"),
+            ("GET", "/object/0123abcd"),
+            ("HEAD", "/object/0123abcd"),
+            ("POST", "/object/"),
+            ("POST", "/object"),
+            ("GET", "/ref?name=refs/caos/res/x"),
+            ("POST", "/ref"),
+            ("GET", "/run?x:@@=y"),
+            ("GET", "/eval?x"),
+            ("GET", "/eval/run"),
+            ("POST", "/eval/run"),
+            ("GET", "/status/abc"),
+            ("POST", "/sub-run"),
+            ("POST", "/trace/child"),
+            ("POST", "/trace/phase"),
+            ("POST", "/git/push"),
+            ("GET", "/info/refs?service=git-upload-pack"),
+            ("GET", "/info/refs?service=git-receive-pack"),
+            ("POST", "/git-upload-pack"),
+            ("POST", "/git-receive-pack"),
+        ] {
+            assert!(allowed(method, path), "{method} {path}");
+        }
+        // Routes the server has that only a client needs.
+        for (method, path) in [
+            ("POST", "/mcp"),
+            ("GET", "/metrics"),
+            ("GET", "/runner/pools"),
+            ("POST", "/start"),
+            ("POST", "/start/x"),
+            ("GET", "/wait/x"),
+            ("GET", "/result/x"),
+            ("POST", "/submit"),
+            ("GET", "/version"),
+            ("GET", "/resolve-image"),
+            ("GET", "/secrets/tool-tree"),
+            ("POST", "/secrets/push"),
+            ("POST", "/secrets/commits"),
+            ("POST", "/git/import"),
+        ] {
+            assert!(!allowed(method, path), "{method} {path}");
+        }
+    }
+
+    /// A head the filter and a lenient server could split differently.
+    #[test]
+    fn a_head_that_is_not_strictly_crlf_is_refused() {
+        for raw in [
+            // A bare LF inside a header value hides a second header.
+            "POST /object/ HTTP/1.1\r\nX: a\nTransfer-Encoding: chunked\r\n\r\n",
+            // A bare CR.
+            "POST /object/ HTTP/1.1\r\nX: a\rTransfer-Encoding: chunked\r\n\r\n",
+            // A NUL.
+            "POST /object/ HTTP/1.1\r\nX: a\0b\r\n\r\n",
+            // Whitespace before the colon.
+            "POST /object/ HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n",
+            // An empty name.
+            "POST /object/ HTTP/1.1\r\n: x\r\n\r\n",
+        ] {
+            assert_eq!(admit_str(raw).unwrap_err().status, 400, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_over_the_cap_is_refused() {
+        let raw = format!(
+            "POST /object/ HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY + 1
+        );
+        assert_eq!(admit_str(&raw).unwrap_err().status, 413);
+        let at_cap = format!(
+            "POST /object/ HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n"
+        );
+        assert_eq!(admit_str(&at_cap).unwrap().content_length, MAX_BODY);
+    }
+
     #[test]
     fn a_malformed_request_line_is_a_400() {
         for raw in [
