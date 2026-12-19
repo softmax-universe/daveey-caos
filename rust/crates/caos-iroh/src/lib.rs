@@ -45,7 +45,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod bridge;
+pub mod filter;
 pub mod http;
+
+pub use bridge::LoopbackBridge;
 
 use iroh::endpoint::{presets, Connection, Incoming};
 /// The stream halves callers splice; re-exported so they need no iroh dependency
