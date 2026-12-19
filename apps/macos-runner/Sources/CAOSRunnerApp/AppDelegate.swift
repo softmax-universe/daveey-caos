@@ -151,9 +151,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func quitNow() {
         guard !terminating else { return }
         terminating = true
-        model?.shutdownDaemonBlocking()
-        appLock.release()
-        exit(0)
+        guard let model else {
+            appLock.release()
+            exit(0)
+        }
+        // The drain (up to 12s, then SIGKILL) runs off the main thread, so the UI
+        // and any Quit alert stay responsive; we exit once the daemon is gone.
+        model.shutdownDaemon { [weak self] in
+            self?.appLock.release()
+            exit(0)
+        }
     }
 
     /// "Already turned it on? Relaunch" after a TCC grant (design section 2.2.3).
