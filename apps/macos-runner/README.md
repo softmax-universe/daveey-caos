@@ -52,7 +52,6 @@ swift build -c release     # produces .build/release/CAOSRunner
 
 ## Not in this package yet
 
-- `scripts/install-macos-runner-app.sh` bundling/signing (Phase 4).
 - The `runnerd` side of `control.sock`, `CAOS_MACOS_PARENT_FD` and `runnerd.lock`
   (Phase 1). Until it lands the app shows "Control socket not available" and an
   empty Activity tab, and `runnerd --backend=macos` keeps working standalone.
