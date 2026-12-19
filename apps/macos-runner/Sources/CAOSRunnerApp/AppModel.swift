@@ -250,7 +250,20 @@ final class AppModel: ObservableObject {
             if autoPausedForBattery { autoPausedForBattery = false; setPaused(profile: nil, paused: false) }
             return
         }
-        let onBattery = PowerSource.isOnBattery()
+        // `pmset` is a subprocess: sample it at most every 15s, never on the main thread.
+        let nowDate = Date()
+        guard nowDate.timeIntervalSince(lastBatteryCheck) >= 15 else { return }
+        lastBatteryCheck = nowDate
+        Task { [weak self] in
+            let onBattery = await Task.detached { PowerSource.isOnBattery() }.value
+            self?.handleBattery(onBattery: onBattery)
+        }
+    }
+
+    private var lastBatteryCheck = Date.distantPast
+
+    private func handleBattery(onBattery: Bool) {
+        guard settings.autoPauseOnBattery else { return }
         if onBattery, !allPaused, !autoPausedForBattery {
             autoPausedForBattery = true
             setPaused(profile: nil, paused: true)
