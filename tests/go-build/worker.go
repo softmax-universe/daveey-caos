@@ -88,7 +88,14 @@ func main() {
 
 			// The same binary on std/go-runtime, the non-resident image the
 			// std tools are baked onto (move-sed, tree-map, rgrep/level): it has
-			// no Go toolchain and no /worker of its own.
+			// no Go toolchain and no /worker of its own. (This stage's own
+			// `result` is the baked image's answer, so build the binary again:
+			// the memoized build is a hit.)
+			w.Step("build it again, for std/go-runtime")
+			build("/cas/args/greeter", "rebuilt")
+
+		case "rebuilt":
+			binary := built()
 			w.Step("bake it onto std/go-runtime")
 			then("baked-go", w.Caos("prepare-request", "--base:@=/cas/args/image-with-worker",
 				"--image:@=/cas/args/go-runtime", "--worker:@="+binary))
