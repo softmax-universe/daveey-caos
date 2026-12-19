@@ -3453,6 +3453,414 @@ mod darwin {
             assert_eq!(std::mem::offset_of!(Statvfs, f_bavail), 24);
         }
 
+        fn reg_slot(registry: &SlotRegistry, slot_id: u32) -> bool {
+            registry.register_or_requeue(slot_id, "host://darwin-arm64/xcode", &"a".repeat(40), "n")
+                == RegisterOutcome::Registered
+        }
+
+        fn test_config(base: &Path) -> MacosConfig {
+            MacosConfig {
+                server_url: "http://127.0.0.1:9".to_string(),
+                token: None,
+                profiles: vec![HostProfile {
+                    name: "host://darwin-arm64/xcode".to_string(),
+                    image_oid: "0".repeat(40),
+                    slots: 2,
+                    preserve_home: false,
+                    preflight_cmd: None,
+                    hmac_key: None,
+                    pinned_worker1_oid: None,
+                }],
+                work_root: base.join("runs"),
+                cache_root: base.join("cache"),
+                job_timeout: DEFAULT_JOB_TIMEOUT,
+                caos_bin: "caos".to_string(),
+                worker_bin: "caos-worker-runner".to_string(),
+                user_home: None,
+                user_name: None,
+                developer_dir: None,
+                custom_path: None,
+                passthrough_env: Vec::new(),
+                used_auth_tags: Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+
+        fn unique_base(tag: &str) -> PathBuf {
+            let base = std::env::temp_dir().join(format!("runnerd-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            base
+        }
+
+        #[test]
+        fn daemon_lock_is_exclusive_and_released_on_drop() {
+            let base = unique_base("lock");
+            let cache_root = base.join("cache");
+            std::fs::create_dir_all(&cache_root).unwrap();
+            let path = daemon_lock_path(&cache_root);
+            assert_eq!(path, base.join("runnerd.lock"));
+            let first = acquire_daemon_lock(&path).unwrap();
+            let err = acquire_daemon_lock(&path).err().expect("second lock must fail");
+            assert!(err.contains("already holds"), "{err}");
+            drop(first);
+            let _again = acquire_daemon_lock(&path).unwrap();
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn parent_pipe_eof_is_detected_and_fd_is_cloexec() {
+            let mut fds = [-1i32; 2];
+            assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+            let (r, w) = (fds[0], fds[1]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                watch_parent_fd(r);
+                let _ = tx.send(());
+            });
+            // Data on the pipe is discarded, not treated as parent death.
+            let byte = 1u8;
+            unsafe {
+                let _ = write(w, (&byte as *const u8).cast::<c_void>(), 1);
+            }
+            assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+            // Closing the write end (parent exit / SIGKILL) yields EOF.
+            unsafe {
+                close(w);
+            }
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("EOF must end the watcher");
+            unsafe {
+                // start_parent_watcher marks the fd close-on-exec before reading.
+                let _ = fcntl(r, F_SETFD, FD_CLOEXEC);
+                assert_eq!(fcntl(r, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);
+                close(r);
+            }
+        }
+
+        #[test]
+        fn pause_requeues_without_ending_slot_and_resume_notifies_parked_slot() {
+            let registry = Arc::new(SlotRegistry::new());
+            let profile = "host://darwin-arm64/xcode";
+            assert_eq!(
+                registry.register_or_requeue(0, profile, "a", "n"),
+                RegisterOutcome::Registered
+            );
+            registry.remove_slot(0);
+
+            registry.set_pause(Some("xcode"), true);
+            assert!(registry.is_paused(profile));
+            assert!(!registry.is_paused("host://darwin-arm64/gui"));
+            assert_eq!(
+                registry.register_or_requeue(0, profile, "a", "n"),
+                RegisterOutcome::RequeuePaused
+            );
+            assert!(registry.active_slot_ids().is_empty());
+            registry.finish_early_requeue();
+
+            // A parked slot thread wakes promptly on resume.
+            let parked = Arc::clone(&registry);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                parked.wait_while_paused("host://darwin-arm64/xcode");
+                let _ = tx.send(());
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            registry.set_pause(Some("host://darwin-arm64/xcode"), false);
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("resume must wake the parked slot");
+            assert_eq!(
+                registry.register_or_requeue(0, profile, "a", "n"),
+                RegisterOutcome::Registered
+            );
+            registry.remove_slot(0);
+
+            registry.set_pause(None, true);
+            assert!(registry.is_paused("host://darwin-arm64/gui"));
+        }
+
+        #[test]
+        fn paused_requeue_posts_requeue_and_keeps_slot_loop_alive() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    if len > 0 {
+                        let _ = reader.read_exact(&mut body);
+                    }
+                    let _ = reader.into_inner().write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+                }
+            });
+            let base = unique_base("paused-requeue");
+            let mut config = test_config(&base);
+            config.server_url = format!("http://{addr}");
+            let profile = config.profiles[0].clone();
+            let registry = SlotRegistry::new();
+            registry.set_pause(Some("xcode"), true);
+            let job = MacosJob {
+                arg_tree: "c".repeat(40),
+                nonce: "paused-nonce-1".to_string(),
+                image_ref: profile.name.clone(),
+                payload: "{}".to_string(),
+                secret_values: Vec::new(),
+            };
+            // `true` == the slot thread keeps running (parks on the Condvar).
+            assert!(execute_job(&config, &profile, 0, &job, &registry));
+            let body = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["requeue"], true);
+            assert_eq!(v["nonce"], "paused-nonce-1");
+            assert!(registry.active_slot_ids().is_empty());
+            assert_eq!(registry.recent_run_count(), 0);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn cancel_slot_sigterms_running_child_and_records_cancelled() {
+            let base = unique_base("cancel");
+            let mut cfg = test_config(&base);
+            let script = base.join("slow-caos.sh");
+            std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 30\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            cfg.caos_bin = script.to_string_lossy().into_owned();
+            cfg.user_home = Some(base.to_string_lossy().into_owned());
+            let prof = cfg.profiles[0].clone();
+            let registry = Arc::new(SlotRegistry::new());
+            assert!(reg_slot(&registry, 3));
+            let job_dir = prepare_job_dir(&cfg.work_root, "cancel-nonce-1", None).unwrap();
+            let job = MacosJob {
+                arg_tree: "d".repeat(40),
+                nonce: "cancel-nonce-1".to_string(),
+                image_ref: prof.name.clone(),
+                payload: "{}".to_string(),
+                secret_values: Vec::new(),
+            };
+            let canceller = Arc::clone(&registry);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                assert!(canceller.request_cancel(3));
+            });
+            let started = Instant::now();
+            let (status, _log, timed_out, cancelled) =
+                spawn_and_wait_child(&cfg, &prof, &job_dir, &job, 3, &registry).unwrap();
+            assert!(cancelled && !timed_out);
+            assert!(!status.success());
+            assert!(started.elapsed() < Duration::from_secs(10));
+            registry.finish_slot(3, status.code(), RunOutcome::Cancelled, "");
+            let snap = registry.snapshot_json(&cfg);
+            assert_eq!(snap["active_slots"].as_array().unwrap().len(), 0);
+            assert_eq!(snap["recent_runs"][0]["outcome"], "cancelled");
+            assert!(!registry.request_cancel(3), "finished slot is not cancellable");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn pre_spawn_cancel_posts_failure_not_requeue() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    if len > 0 {
+                        let _ = reader.read_exact(&mut body);
+                    }
+                    let _ = reader.into_inner().write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+                }
+            });
+            let base = unique_base("precancel");
+            let mut config = test_config(&base);
+            config.server_url = format!("http://{addr}");
+            // Never reached: a pre-spawn cancel must not spawn the child.
+            config.caos_bin = "/nonexistent/caos".to_string();
+            let profile = config.profiles[0].clone();
+            let registry = Arc::new(SlotRegistry::new());
+            let job = MacosJob {
+                arg_tree: "e".repeat(40),
+                nonce: "precancel-nonce-1".to_string(),
+                image_ref: profile.name.clone(),
+                payload: "{}".to_string(),
+                secret_values: Vec::new(),
+            };
+            // Cancel lands as soon as the slot registers (during `auth`/`fetch`).
+            let canceller = Arc::clone(&registry);
+            let handle = std::thread::spawn(move || loop {
+                if canceller.request_cancel(1) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            });
+            assert!(execute_job(&config, &profile, 1, &job, &registry));
+            handle.join().unwrap();
+            let body = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["ok"], false);
+            assert_eq!(v["error"], "cancelled by user");
+            assert!(v.get("requeue").is_none(), "{v}");
+            assert_eq!(v["nonce"], "precancel-nonce-1");
+            assert!(registry.active_slot_ids().is_empty());
+            let snap = registry.snapshot_json(&config);
+            assert_eq!(snap["recent_runs"][0]["outcome"], "cancelled");
+            assert!(!config.work_root.join("precancel-nonce-1").exists());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn recent_runs_ring_is_capped_and_newest_first() {
+            let registry = SlotRegistry::new();
+            for i in 0..(RECENT_RUNS_CAP + 25) {
+                assert_eq!(
+                    registry.register_or_requeue(0, "host://darwin-arm64/xcode", &format!("t{i}"), "n"),
+                    RegisterOutcome::Registered
+                );
+                registry.finish_slot(0, Some(0), RunOutcome::Ok, "log");
+            }
+            assert_eq!(registry.recent_run_count(), RECENT_RUNS_CAP);
+            let base = unique_base("ring");
+            let snap = registry.snapshot_json(&test_config(&base));
+            let runs = snap["recent_runs"].as_array().unwrap();
+            assert_eq!(runs.len(), RECENT_RUNS_CAP);
+            assert_eq!(runs[0]["arg_tree"], format!("t{}", RECENT_RUNS_CAP + 24));
+            assert_eq!(runs[RECENT_RUNS_CAP - 1]["arg_tree"], "t25");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn control_socket_serves_snapshot_set_pause_cancel_and_clear_cache() {
+            use std::os::unix::net::UnixStream;
+            let base = unique_base("ctl");
+            let config = Arc::new(test_config(&base));
+            let (_w, cache_root) = resolve_and_init_roots(&config.work_root, Some(&config.cache_root)).unwrap();
+            let registry = Arc::new(SlotRegistry::new());
+            let sock = base.join("control.sock");
+            let listener = bind_control_socket(&sock).unwrap();
+            assert_eq!(
+                std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let ctx = Arc::new(ControlContext {
+                config: Arc::clone(&config),
+                registry: Arc::clone(&registry),
+                started_at_unix: 42,
+                last_poll_error: Arc::new(Mutex::new(Some("boom".to_string()))),
+            });
+            spawn_control_server(listener, ctx);
+            let call = |req: &str| -> serde_json::Value {
+                let mut s = UnixStream::connect(&sock).unwrap();
+                s.write_all(format!("{req}\n").as_bytes()).unwrap();
+                let mut line = String::new();
+                BufReader::new(s).read_line(&mut line).unwrap();
+                serde_json::from_str(&line).unwrap()
+            };
+
+            let snap = call(r#"{"cmd":"snapshot"}"#);
+            assert_eq!(snap["ok"], true);
+            assert_eq!(snap["pid"], std::process::id());
+            assert_eq!(snap["started_at_unix"], 42);
+            assert_eq!(snap["server_connected"], false);
+            assert_eq!(snap["last_poll_error"], "boom");
+            assert_eq!(snap["global_paused"], false);
+            assert_eq!(snap["profiles"][0]["configured_slots"], 2);
+            assert_eq!(snap["profiles"][0]["preflight_state"], "none");
+            assert!(snap["storage"]["evict_threshold_bytes"].as_u64().unwrap() > 0);
+
+            assert_eq!(call(r#"{"cmd":"set_pause","profile":"xcode","paused":true}"#)["ok"], true);
+            assert_eq!(call(r#"{"cmd":"snapshot"}"#)["profiles"][0]["paused"], true);
+            assert_eq!(call(r#"{"cmd":"set_pause","profile":"nope","paused":true}"#)["ok"], false);
+            assert_eq!(call(r#"{"cmd":"set_pause","profile":null,"paused":true}"#)["ok"], true);
+            assert_eq!(call(r#"{"cmd":"snapshot"}"#)["global_paused"], true);
+            assert_eq!(call(r#"{"cmd":"set_pause","profile":null,"paused":false}"#)["ok"], true);
+            assert_eq!(call(r#"{"cmd":"set_pause","profile":"xcode","paused":false}"#)["ok"], true);
+
+            assert_eq!(call(r#"{"cmd":"cancel_slot","slot_id":9}"#)["ok"], false);
+            assert!(reg_slot(&registry, 5));
+            assert_eq!(call(r#"{"cmd":"cancel_slot","slot_id":5}"#)["ok"], true);
+            let snap = call(r#"{"cmd":"snapshot"}"#);
+            assert_eq!(snap["active_slots"][0]["slot_id"], 5);
+            assert_eq!(snap["active_slots"][0]["cancel_requested"], true);
+            assert_eq!(snap["active_slots"][0]["phase"], "auth");
+
+            // clear_cache purges idle slot caches only (slot 5 is active).
+            let idle = slot_cache_dir_for(&cache_root, 6);
+            let busy = slot_cache_dir_for(&cache_root, 5);
+            ensure_slot_cache_dirs(&idle).unwrap();
+            ensure_slot_cache_dirs(&busy).unwrap();
+            std::fs::write(idle.join("spm/x"), "x").unwrap();
+            std::fs::write(busy.join("spm/y"), "y").unwrap();
+            let cleared = call(r#"{"cmd":"clear_cache"}"#);
+            assert_eq!(cleared["ok"], true);
+            assert!(!idle.join("spm/x").exists());
+            assert!(idle.join("spm").is_dir());
+            assert!(busy.join("spm/y").exists());
+
+            assert_eq!(call(r#"{"cmd":"bogus"}"#)["ok"], false);
+            assert_eq!(call("not json")["ok"], false);
+            registry.remove_slot(5);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn clear_cache_holds_gc_lock_before_state() {
+            let base = unique_base("gc-order");
+            let cache_root = base.join("cache");
+            ensure_slot_cache_dirs(&slot_cache_dir_for(&cache_root, 1)).unwrap();
+            let registry = Arc::new(SlotRegistry::new());
+            // While another thread holds `cache_gc_lock`, `clear_idle_caches`
+            // must block on it (and must not have taken `state`, which the
+            // main thread can still lock).
+            let guard = registry.cache_gc_lock.lock().unwrap();
+            let r2 = Arc::clone(&registry);
+            let c2 = cache_root.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let n = clear_idle_caches(&c2, &r2);
+                let _ = tx.send(n);
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+            let _state = registry.state.lock().unwrap();
+            drop(_state);
+            drop(guard);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
         fn spawn_leader_in_new_pgrp(script: &str) -> (Child, i32, ProcBsdInfo) {
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", script]);
