@@ -118,6 +118,7 @@ case "$(subjects "$head_b")" in
 esac
 
 g="resume-g-$stamp"
+made_sessions+=("$g")
 prompt "$g" "/fork-caos-session $head_b" >/dev/null
 head_g=$(head_of "cc/$g")
 [ -n "$head_g" ] || fail "an open head could not be forked"
