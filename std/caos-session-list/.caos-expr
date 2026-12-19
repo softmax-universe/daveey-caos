@@ -1,4 +1,4 @@
-# The `caos-session-list` tool (SPEC, "Tools"): the std/go worker image
+# The `caos-session-list` tool (SPEC, "Tools"): the COMPILED std/go worker image (std/go-build baked onto std/go-runtime)
 # with this directory's script curried onto it, plus the `help` the agent
 # registers it by. The sibling of caos-session, which reads ONE session
 # by the hash of its tip: this finds the hashes. Like it, it touches no source
@@ -28,4 +28,10 @@ is listed last with the reason. Use `filter` (a substring of the id or title) to
 @param [limit] Print at most this many sessions (default 50; 0 for all).
 @param [titles] Set to 0 to skip reading each tip's title, which costs one fetch per session (default 1).
 END
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --help=$HELP
+# COMPILED ONCE, not `go run` per job: std/go-build builds worker.go and
+# std/image-with-worker bakes the binary onto std/go-runtime, so a job execs a
+# prebuilt program (design/suite-speed/NOTES.md, night 2). The program needs
+# nothing of the Go toolchain.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --help=$HELP
