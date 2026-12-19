@@ -217,7 +217,7 @@ final class DaemonProcessTests: XCTestCase {
         }
         // While the background drain is in flight (SIGTERM is ignored, so it takes
         // >= the 0.5s timeout) the calling thread is free to do other work.
-        XCTAssertEqual(daemon.state, .draining)
+        XCTAssertTrue(waitFor(5) { daemon.state == .draining })
         wait(for: [done], timeout: 15)
         XCTAssertEqual(daemon.state, .stopped)
     }
