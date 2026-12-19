@@ -2765,11 +2765,11 @@ mod darwin {
             let err_bytes = drain_err.join().unwrap_or_default();
             let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
             combined.push_str(&String::from_utf8_lossy(&err_bytes));
-            (status, combined, timed_out)
+            (status, combined, timed_out, cancelled)
         });
 
         let status = status.map_err(|e| format!("waiting for {}: {e}", config.caos_bin))?;
-        Ok((status, captured, timed_out))
+        Ok((status, captured, timed_out, cancelled))
     }
 
     fn execute_job(
