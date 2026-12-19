@@ -65,6 +65,22 @@ impl Refusal {
 /// bridge's.
 pub const MAX_HEAD: usize = 64 * 1024;
 
+/// The largest request body a runner ticket may send, by `Content-Length`.
+///
+/// A runner pushes one object per request and a result is JSON, so nothing
+/// legitimate is near this; the bound is what stops a ticket holder from holding
+/// a backend connection open for a body it declares to be enormous.
+pub const MAX_BODY: usize = 1 << 30;
+
+/// How long a stream may take to deliver a complete request head. A real head
+/// arrives in one round trip; this is what stops a slow-loris from holding a
+/// task open for ever by dribbling one.
+pub const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a stream may be silent while its declared body is still owed. Idle
+/// time, not total time: a large body on a slow link keeps resetting it.
+pub const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Is `method path` something a runner and its workers may ask for?
 ///
 /// A query string is not part of the decision: only the path is. `..` anywhere in
