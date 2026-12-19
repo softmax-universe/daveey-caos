@@ -158,10 +158,7 @@ mod tests {
             raw_url(None, Some("http://a"), "http://d", wait).unwrap(),
             "http://a"
         );
-        assert_eq!(
-            raw_url(None, None, "http://d", wait).unwrap(),
-            "http://d"
-        );
+        assert_eq!(raw_url(None, None, "http://d", wait).unwrap(), "http://d");
         assert_eq!(
             raw_url(Some("  "), Some("  "), "http://d", wait).unwrap(),
             "http://d"
