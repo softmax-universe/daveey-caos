@@ -94,33 +94,38 @@ final class AppModel: ObservableObject {
 
     func refresh() {
         let client = self.client
-        Task.detached { [weak self] in
-            let result = Result { try client.snapshot() }
-            await MainActor.run {
-                guard let self else { return }
-                switch result {
-                case let .success(snapshot):
-                    self.snapshot = snapshot
-                    self.controlError = nil
-                case let .failure(error):
-                    self.controlError = AppModel.describe(error)
-                    if self.daemonState == .stopped { self.snapshot = nil }
-                }
-                self.updatePowerAssertion()
-                self.applyAutoPause()
-            }
+        Task { [weak self] in
+            // Blocking socket I/O runs off the main actor; only the result hops back.
+            let result = await Task.detached { Result { try client.snapshot() } }.value
+            self?.apply(result)
         }
+    }
+
+    private func apply(_ result: Result<RunnerSnapshot, Error>) {
+        switch result {
+        case let .success(snapshot):
+            self.snapshot = snapshot
+            controlError = nil
+        case let .failure(error):
+            controlError = AppModel.describe(error)
+            if daemonState == .stopped { snapshot = nil }
+        }
+        updatePowerAssertion()
+        applyAutoPause()
     }
 
     private func refreshProcesses() {
         let slots = snapshot?.activeSlots ?? []
-        Task.detached { [weak self] in
-            var found: [UInt32: LeafProcess] = [:]
-            for slot in slots {
-                guard let pgid = slot.workerPgid, pgid > 1 else { continue }
-                if let leaf = LeafProcess.leaf(of: AppModel.psOutput(pgid: pgid)) { found[slot.slotID] = leaf }
-            }
-            await MainActor.run { self?.liveProcesses = found }
+        Task { [weak self] in
+            let found = await Task.detached { () -> [UInt32: LeafProcess] in
+                var found: [UInt32: LeafProcess] = [:]
+                for slot in slots {
+                    guard let pgid = slot.workerPgid, pgid > 1 else { continue }
+                    if let leaf = LeafProcess.leaf(of: AppModel.psOutput(pgid: pgid)) { found[slot.slotID] = leaf }
+                }
+                return found
+            }.value
+            self?.liveProcesses = found
         }
     }
 
