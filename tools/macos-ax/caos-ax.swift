@@ -249,6 +249,8 @@ private func cmdStatus(args: [String]) -> Never {
         "ax_trusted": axTrusted,
         "screen_capture_trusted": CGPreflightScreenCaptureAccess(),
         "on_console": onConsole,
+        "allow_screen_capture": runnerSettingBool("allow_screen_capture"),
+        "allow_ax_actions": runnerSettingBool("allow_ax_actions"),
         "frontmost_app": (front?.localizedName as Any?) ?? NSNull(),
         "frontmost_bundle_id": (front?.bundleIdentifier as Any?) ?? NSNull(),
         "screens": activeScreensJSON(),
