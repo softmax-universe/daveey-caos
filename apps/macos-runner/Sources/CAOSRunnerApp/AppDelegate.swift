@@ -48,8 +48,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .handOffToLaunchd:
             // Unlock + close FIRST so the launchd-spawned instance can take the lock.
             appLock.release()
-            Launchd.kickstart(killExisting: false)
-            exit(0)
+            // If launchd cannot start the job, fall back to running here so the
+            // user is never left with no runner and a silent exit 0.
+            if Launchd.kickstart(killExisting: false) { exit(0) }
+            if (try? appLock.acquire()) == .acquired {
+                runSupervisor(baseEnvironment: env, loadPlistEnvironment: true)
+            } else {
+                exit(0)  // someone else took the lock in the meantime
+            }
         case let .runSupervisor(loadPlist):
             runSupervisor(baseEnvironment: env, loadPlistEnvironment: loadPlist)
         }
