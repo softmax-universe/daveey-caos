@@ -126,6 +126,7 @@ func main() {
 		repo, commit := newRepo("alone", 50)
 		prune(repo, "--alone")
 		packed("--alone", repo, commit, kept)
+		_ = commit
 		w.True(git(repo, "for-each-ref", "--format=%(refname)") == strings.Join(sorted(kept), "\n"),
 			"--alone: kept refs are not exactly %v", kept)
 
