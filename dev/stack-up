@@ -338,6 +338,21 @@ else
   git remote add caos http://127.0.0.1
 fi
 
+# KEEP THE REFS PACKED WHILE THE SUITE RUNS. The pass at the top packs what
+# earlier runs left, but the suite then writes a session ref per tool call, and
+# loose ones are what make every push's advertisement and `rev-list --not --all`
+# scale with the ref count (design/suite-speed/NOTES.md, finding 21). So pack
+# again every two minutes, dropping nothing (--pack-only: these refs are live).
+# It lives exactly as long as serve does, and a failure only costs speed.
+# stdout/stderr go to a log: this script's own are the caller's.
+(
+  while kill -0 "$serve" 2>/dev/null; do
+    sleep 120
+    kill -0 "$serve" 2>/dev/null || break
+    bash ./stack/prune-dev-refs "$state/git" --pack-only || true
+  done
+) >> "$run/logs/pack-refs.log" 2>&1 </dev/null &
+
 # Where the next command finds a client, as a directory of symlinks: environment
 # does not survive back to the caller, which is a separate process under the
 # same shell. `/caos-run` is the fixed name, and it is fixed per CONTAINER (the
