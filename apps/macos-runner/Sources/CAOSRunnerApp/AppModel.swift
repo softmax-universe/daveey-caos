@@ -23,6 +23,11 @@ final class AppModel: ObservableObject {
     private let plist: LaunchAgentPlist
     private(set) var supervisor: RunnerSupervisor!
     private var daemonEnvironment: [String: String] = [:]
+    private let autoPauseMarker: AutoPauseMarker
+    private var consecutiveControlFailures = 0
+    /// After this many failed polls with the daemon process still alive, the last
+    /// snapshot is dropped rather than shown as if it were current.
+    private static let staleSnapshotFailureLimit = 5
 
     private var pollTimer: Timer?
     private var psTimer: Timer?
