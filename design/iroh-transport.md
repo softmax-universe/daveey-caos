@@ -279,8 +279,33 @@ implementation behind
 A bridge given a bearer token adds `Authorization: Bearer <token>` to a request
 that carries none, and never overwrites one that does. That is how a worker,
 which is handed the URL and not the runner token, reaches a server that wants one.
-The bridge only rewrites the first request on each TCP connection; the clients
-here open a connection per request.
+Injection sees only the first request on a TCP connection, so the bridge rewrites
+that head to `Connection: close` too: a keep-alive client just opens a new
+connection, which is a new first request, and none goes out without the token.
+
+**Trust boundary.** A bridge with a token lends that token's authority to every
+process on the machine that can open the loopback port: a loopback port has no
+peer authentication, and a local process that sends no `Authorization` gets the
+bridge's. That is the price of keeping the token out of the runner's own
+environment, and it is right only on a host whose local processes are already
+trusted with the runner. Pair it with a `--runner-only` ticket, so the token buys
+the runner endpoints and nothing more.
+
+**What the filter is built from.** The allow list is the server's route table
+(`server/src/main.rs` `handle`/`route`, `server/src/git.rs` `is_git_path`),
+narrowed to what a runner, its workers and git's helper call; the unit test
+`every_entry_is_a_route_the_server_has` pairs each with a route and lists the
+client-only routes that stay refused (`/mcp`, `/metrics`, `/runner/pools`,
+`/start`, `/wait`, `/result`, `/submit`, `/secrets/*`, `/git/import`).
+`transport.rs` drives a whole runner cycle through `Server::runner_only`. A path
+containing `%`, `\`, `..`, `//` or a control character is refused, as is a head
+that is not strictly CRLF-framed, so the filter and the server cannot read one
+request two ways. A head must arrive within 30s and a body may idle for at most
+120s, and a body over 1 GiB is refused (`413`).
+
+A `--url-file` that holds an `http://` URL is read once: restart `runnerd` if the
+bridge behind it is restarted on a different port (a `caos://` ticket is the
+stable form).
 
 This replaces the macOS tunnel LaunchAgents (`com.softmax.caos.tunnel` and the
 legacy `com.athena.caos-tunnel`): there is no separate process to supervise, and
