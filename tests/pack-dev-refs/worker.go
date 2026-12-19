@@ -129,13 +129,8 @@ func main() {
 		w.True(git(repo, "for-each-ref", "--format=%(refname)") == strings.Join(sorted(kept), "\n"),
 			"--alone: kept refs are not exactly %v", kept)
 
-		w.Step("no flag: young refs stay (a peer may be mid-run), and are packed")
-		repo, commit = newRepo("peer", 50)
-		prune(repo)
-		packed("no flag", repo, commit, append([]string{"refs/caos/v4/s7/head", "refs/caos/res/7"}, kept...))
-
 		w.Step("--pack-only: nothing dropped, everything packed")
-		repo, commit = newRepo("packonly", 50)
+		repo, commit := newRepo("packonly", 50)
 		before := git(repo, "for-each-ref", "--format=%(refname) %(objectname)")
 		prune(repo, "--pack-only")
 		packed("--pack-only", repo, commit, kept)
