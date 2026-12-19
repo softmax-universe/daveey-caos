@@ -381,7 +381,11 @@ async fn runner_only_forwards_an_allowed_request() {
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "{seen:?}");
-    assert!(seen[0].starts_with("POST /runner/poll HTTP/1.1\r\n"), "{}", seen[0]);
+    assert!(
+        seen[0].starts_with("POST /runner/poll HTTP/1.1\r\n"),
+        "{}",
+        seen[0]
+    );
     assert!(seen[0].contains("Connection: close\r\n"), "{}", seen[0]);
     assert!(!seen[0].contains("keep-alive"), "{}", seen[0]);
     assert!(seen[0].ends_with("\r\n\r\n{}"), "{}", seen[0]);
