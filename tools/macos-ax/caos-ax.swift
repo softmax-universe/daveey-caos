@@ -435,6 +435,7 @@ private func cmdMoveWindow(args: [String]) -> Never {
         }
     }
 
+    requireAXActionsAllowed(command: "move-window")
     let (appQuery, matches) = requireRunningApps(appSpec, command: "move-window", detailedTrust: true)
     guard let endX = targetX, let endY = targetY else {
         failJSON("move-window requires both --x <num> and --y <num>")
