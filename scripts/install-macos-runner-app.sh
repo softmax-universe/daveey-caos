@@ -349,6 +349,6 @@ if [ -n "$REMOTE_HOST" ]; then
   run_target_installer_py | ssh "$REMOTE_HOST" "$REMOTE_CMD"
 else
   run_target_installer_py | /usr/bin/python3 - \
-    "$ROLE" "$SERVER_URL" "$IPHONE_WORKER1_OID" "$IPHONE_UDID" "$OVERRIDE_IPHONE_PREFLIGHT" "$SKIP_LAUNCHCTL" "$STAGE_TAR" "0"
+    "$ROLE" "$SERVER_URL" "$IPHONE_WORKER1_OID" "$IPHONE_UDID" "$OVERRIDE_IPHONE_PREFLIGHT" "$SKIP_LAUNCHCTL" "$STAGE_TAR" "0" "$SERVER_URL_FILE"
   codesign -dv --verbose=2 "$HOME/Applications/CAOS Runner.app" 2>&1 | grep -E '^(Executable|Identifier|TeamIdentifier|Authority|Runtime Version)' || true
 fi
