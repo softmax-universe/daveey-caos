@@ -1229,7 +1229,6 @@ mod darwin {
 
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
-    const LOCK_UN: i32 = 8;
     const CONTROL_REQUEST_MAX_BYTES: u64 = 64 * 1024;
     const CANCEL_TERM_GRACE: Duration = Duration::from_secs(2);
     const WAIT_POLL_SLICE: Duration = Duration::from_millis(250);
