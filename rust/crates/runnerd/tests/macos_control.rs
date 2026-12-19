@@ -195,4 +195,5 @@ fn runnerd_macos_control_socket_pauses_polling_and_resumes() {
     let st = wait_exit(&mut runnerd, 10).expect("exit on SIGTERM");
     assert!(st.success(), "{st}");
     let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&sock_dir);
 }
