@@ -81,7 +81,7 @@ impl LoopbackBridge {
         let addr = listener
             .local_addr()
             .map_err(|e| format!("reading the loopback port: {e}"))?;
-        let task = tokio::spawn(forward(listener, ticket, bearer));
+        let task = tokio::spawn(forward(listener, dialer, bearer));
         Ok(Self { addr, task })
     }
 
