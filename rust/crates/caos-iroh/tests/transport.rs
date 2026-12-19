@@ -28,6 +28,10 @@ struct Fixture {
 }
 
 async fn listener(to: String) -> Fixture {
+    listener_with(Server::new(to)).await
+}
+
+async fn listener_with(server: Server) -> Fixture {
     let key = SecretKey::from_bytes(&[3u8; 32]);
     let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(key.clone())
