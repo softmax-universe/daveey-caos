@@ -3,4 +3,13 @@
 #
 # A WORKER TEST, like tests/create-squashed-stack: std/move-sed is the subject,
 # and the fixture session is built with `caos put`, so no client is needed.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --tool:@=DEEP-DEPS/move-sed
+#
+# The test's own worker is COMPILED ONCE, not `go run` per stage: the test
+# re-execs itself once per stage, and each `go run` was ~0.5s of compile and
+# link. std/go-build builds worker.go and std/image-with-worker bakes the
+# binary onto std/go-runtime, so a stage execs a prebuilt program
+# (design/suite-speed/NOTES.md, night 2). The program needs nothing of the Go
+# toolchain, and there is no `worker1`.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --tool:@=DEEP-DEPS/move-sed
