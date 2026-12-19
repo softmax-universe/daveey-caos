@@ -2904,12 +2904,17 @@ mod darwin {
             }
         }
 
+        if registry.is_cancel_requested(slot_id) {
+            return cancelled_early(consumed_auth_tag);
+        }
+
         let outcome = spawn_and_wait_child(config, profile, &job_dir, job, slot_id, registry);
+        registry.set_phase(slot_id, SlotPhase::Uploading);
         shutdown_all_job_simulators(&job_dir);
         remove_dir_all_force(&job_dir);
 
         if SHUTTING_DOWN.load(Ordering::Acquire) {
-            if let Ok((_, raw_log, _)) = &outcome {
+            if let Ok((_, raw_log, _, _)) = &outcome {
                 let masked = mask_secrets(raw_log.clone(), &job.secret_values);
                 if !masked.is_empty() {
                     eprint!("{masked}");
