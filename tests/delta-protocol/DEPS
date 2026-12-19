@@ -1,2 +1,5 @@
 ../../std/go go
 ../../integrations/delta connector
+../../std/go-build go-build
+../../std/image-with-worker image-with-worker
+../../std/go-runtime go-runtime
