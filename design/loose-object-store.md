@@ -233,11 +233,15 @@ path:
 
 1. The objects are already written and verified in a staging directory on the
    same filesystem.
-2. `syncfs` once, so every staged byte is durable.
+2. fsync each staged file (not `syncfs`: that flushes every dirty page of
+   every writer on the volume and makes their fsyncs queue behind it), so
+   every staged byte is durable.
 3. Rename each object into `objects/` in children-first order: a depth-first
    walk that renames an object only after every object it references that is
    also in staging.
-4. `syncfs` once more, then return.
+4. fsync each fan-out directory renamed into (and `objects/` itself if a
+   fan-out directory was created), then return. `CAOS_LOOSE_TIMING=1` makes
+   the hook print how long each phase took.
 
 A reader can then never see a parent without its children, and on ext4 a
 crash leaves a closure-complete subset (section 3). The closure check stays as
@@ -266,7 +270,8 @@ repository runs for this server's pushes.
 `loose::write_durable` fsyncs each object and its directory: 5.9 ms an object
 single-threaded and 767 objects/s at 8 writers on ext4 (section 2.5). That is
 the same two fsyncs `sync_loose_object` paid per object before; the batch
-paths (push, import, locator) flush once per batch with `syncfs`. If it shows
+paths (push, import, locator) fsync each staged file and each touched fan-out
+directory (no `syncfs`: it waits for every other writer on the volume). If it shows
 up, the fix is group commit in `storage.rs`: concurrent writes share one
 `syncfs` per few milliseconds and each request is answered only after its
 sync.
