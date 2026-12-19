@@ -28,6 +28,12 @@ import (
 	"caos/w"
 )
 
+// The bound `--stack` argument (see .caos-expr), and the script under test.
+const (
+	stackDir    = "/cas/args/stack"
+	stackScript = stackDir + "/prune-dev-refs"
+)
+
 func run(dir, name string, args ...string) string {
 	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
