@@ -79,16 +79,23 @@ final class AppModel: ObservableObject {
     func restartDaemon() {
         let env = daemonEnvironment
         let current = settings
-        guard let supervisor else { return }
+        let supervisor = self.supervisor!  // RunnerSupervisor is @unchecked Sendable (queue-serialized).
         // Drain can take up to 12s; never block the main thread on it.
         Task.detached { supervisor.restart(settings: current, environment: env) }
     }
 
-    /// Graceful shutdown shared by Quit, SIGTERM and SIGINT.
-    func shutdownDaemonBlocking() {
+    /// Graceful shutdown shared by Quit, SIGTERM and SIGINT. Drains the daemon on
+    /// a background thread (up to 12s, then SIGKILL) so the main thread, and with
+    /// it the Quit alert and menu, stays responsive; `completion` runs on the main
+    /// actor once the daemon is gone.
+    func shutdownDaemon(completion: @escaping @MainActor () -> Void) {
         pollTimer?.invalidate()
         releasePowerAssertion()
-        supervisor.drainAndStop()
+        let supervisor = self.supervisor!
+        DispatchQueue.global(qos: .userInitiated).async {
+            supervisor.drainAndStop()
+            Task { @MainActor in completion() }
+        }
     }
 
     // MARK: polling
