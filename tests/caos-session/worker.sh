@@ -37,6 +37,25 @@ ref_of() {
 stamp="$(date +%s)-$$"
 session="conv-read-$stamp"
 
+# THE SESSION REFS THIS TEST MAKES ARE DELETED ON EXIT (design/suite-speed/NOTES.md,
+# Night 2, "session refs"): the hooks create a session head ref and a creator
+# membership ref on the shared dev server's repo, and nothing else ever removes
+# them. Only the session this worker generated ($session, recorded as
+# cc/$session, by its hex key) is named, so a real session sharing the stack is
+# never touched. Best effort: a failed cleanup must not fail (or mask the
+# failure of) the test.
+cleanup_session_refs() {
+  local k ref refs=()
+  k=$(printf 'cc/%s' "$session" | od -An -tx1 | tr -d ' \n')
+  while read -r _ ref; do
+    [ -n "$ref" ] && refs+=("$ref")
+  done < <(git ls-remote --refs caos \
+    "refs/caos/v4/sessions/$k/*" "refs/caos/v4/users/*/sessions/*/$k" 2>/dev/null || true)
+  [ ${#refs[@]} -gt 0 ] || return 0
+  git push -q caos --delete "${refs[@]}" >/dev/null 2>&1 || true
+}
+trap cleanup_session_refs EXIT
+
 echo "== record three turns, the first with a long prompt ==" >&2
 filler=$(printf 'x%.0s' $(seq 1 300))
 prompt "$session" "first-prompt ${filler} TAIL-MARKER"
