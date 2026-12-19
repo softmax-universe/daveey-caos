@@ -488,7 +488,10 @@ async fn runner_only_carries_a_whole_runner_cycle() {
             body.len()
         );
         let answer = one_request(&client, request.as_bytes()).await;
-        assert!(answer.starts_with("HTTP/1.1 200"), "{method} {path}: {answer}");
+        assert!(
+            answer.starts_with("HTTP/1.1 200"),
+            "{method} {path}: {answer}"
+        );
     }
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), cycle.len(), "{seen:?}");
