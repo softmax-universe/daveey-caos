@@ -61,4 +61,3 @@ lto = false
 codegen-units = 16
 panic = "abort"
 strip = "debuginfo"
-embed-bitcode = false
