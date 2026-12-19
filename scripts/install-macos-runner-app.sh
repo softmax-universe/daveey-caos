@@ -363,15 +363,32 @@ try:
         env["CAOS_MACOS_HMAC_KEY_FILE_IPHONE_PAIRED"] = f"{support_dir}/iphone-paired-hmac-key"
         env["CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED"] = iphone_oid
 
+    # Launch at Login is owned by the app's General tab, which only flips RunAtLoad
+    # in this plist; keep whatever the user chose across redeploys (default on).
+    run_at_load = True
+    for candidate in (plist_path, legacy_plist_path):
+        if candidate.is_file():
+            try:
+                with candidate.open("rb") as f:
+                    value = plistlib.load(f).get("RunAtLoad")
+                if isinstance(value, bool):
+                    run_at_load = value
+                    break
+            except Exception:
+                pass
+
     plist_obj = {
         "Label": RUN_LABEL,
         "AssociatedBundleIdentifiers": [BUNDLE_ID],
         "ProcessType": "Interactive",
         "LimitLoadToSessionType": ["Aqua"],
-        "ProgramArguments": [f"{app_dest}/Contents/MacOS/CAOSRunner", "--backend=macos"],
+        # CAOSRunner (the SwiftUI app) spawns Contents/Helpers/caos-runnerd
+        # --backend=macos itself, so no arguments are passed here.
+        "ProgramArguments": [f"{app_dest}/Contents/MacOS/CAOSRunner"],
         "EnvironmentVariables": env,
-        "RunAtLoad": True,
-        "KeepAlive": True,
+        "RunAtLoad": run_at_load,
+        # Quit (exit 0) must stay quit; crashes (non-zero exit) are restarted.
+        "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": 5,
         "ExitTimeOut": 15,
         "StandardOutPath": f"{home}/Library/Logs/caos-runnerd.out.log",
