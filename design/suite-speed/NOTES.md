@@ -82,6 +82,11 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
     layer, the nix volume and $HOME — so each push waits for everyone's writeback, and
     everyone's fsync waits behind it. ~140 pushes per suite run. Likely source of the
     4-20s fsync tails in 19. Not yet measured or changed.
+    UPDATE: `Staging::publish` now fsyncs the staged files and the touched
+    fan-out directories instead of `syncfs` (same ordering: data durable before
+    any rename, names durable before return). `CAOS_LOOSE_TIMING=1` on the
+    server makes the hook log per-phase times (fsync files / renames / fsync
+    dirs) to the push's stderr, to confirm the win on the suite host.
 
 ## Night 2 (2026-11-10/11): a fair A/B, then the ref and test work
 
