@@ -3380,11 +3380,48 @@ mod darwin {
                 .join(", ")
         );
 
+        // One daemon per shared `slot-*` cache tree, taken before the control
+        // socket is bound or any poll/reap touches the caches. Held to the end.
+        let _daemon_lock = acquire_daemon_lock(&daemon_lock_path(&config.cache_root))?;
+
+        let parent_fd = parse_parent_fd(std::env::var(ENV_PARENT_FD).ok().as_deref())?;
+        if let Some(fd) = parent_fd {
+            start_parent_watcher(fd);
+        }
+
         reap_orphans(&config);
 
-        let registry = Arc::new(SlotRegistry::new());
+        let pause = initial_pause_state(|k| std::env::var(k).ok());
+        let registry = Arc::new(SlotRegistry::with_pause(pause));
         let coord_reg = Arc::clone(&registry);
         std::thread::spawn(move || shutdown_coordinator(wake_read_fd, coord_reg));
+
+        let last_poll_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        if let Some(sock) = nonempty_env(ENV_CONTROL_SOCKET) {
+            let listener = bind_control_socket(Path::new(&sock))?;
+            let ctx = Arc::new(ControlContext {
+                config: Arc::clone(&config),
+                registry: Arc::clone(&registry),
+                started_at_unix: unix_now(),
+                last_poll_error: Mutex::new(None),
+            });
+            // `ControlContext` owns its own cell; mirror slot-loop errors into it.
+            let mirror_ctx = Arc::clone(&ctx);
+            let mirror_src = Arc::clone(&last_poll_error);
+            std::thread::spawn(move || loop {
+                if SHUTTING_DOWN.load(Ordering::Acquire) {
+                    return;
+                }
+                let cur = mirror_src.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                *mirror_ctx
+                    .last_poll_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = cur;
+                std::thread::sleep(Duration::from_millis(250));
+            });
+            spawn_control_server(listener, ctx);
+            eprintln!("caos-runnerd: control socket at {sock}");
+        }
 
         let mut handles = Vec::new();
         let mut slot_id = 0u32;
