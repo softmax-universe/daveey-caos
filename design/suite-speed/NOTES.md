@@ -121,9 +121,8 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
   First slice: tests/mcp-serve now deletes its own session head and membership
   refs on EXIT. Second slice: tests/llm-record-http, tests/llm-subagent (its
   final or failing stage; the parent and the child) and tests/chat-offline do
-  the same, each naming only the session keys its own worker generated. All
-  session-creating tests now clean up (caos-session and mcp-fork were already
-  handled or create none).
+  the same, each naming only the session keys its own worker generated. Of the
+  originally listed tests only caos-session and mcp-fork remain to do.
 
 ### Tests (alone, before -> after)
 - mcp-serve 125s -> 21s: gates instead of 60s of sleeps.
