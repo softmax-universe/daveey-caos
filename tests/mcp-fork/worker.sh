@@ -80,6 +80,7 @@ head_a=$(head_of "cc/$a")
 
 echo "== fork: a new branch from the same commit ==" >&2
 f="resume-f-$stamp"
+made_sessions+=("$f")
 out=$(prompt "$f" "/fork-caos-session $head_a")
 case "$out" in
   *"forked from $head_a"*) ;;
