@@ -276,19 +276,22 @@ final class AppModel: ObservableObject {
 
     // MARK: battery auto-pause
 
-    private var autoPausedForBattery = false
-
-    /// Pauses everything while on battery (when enabled) and resumes only if *we*
-    /// were the one who paused it, so a manual pause is never undone.
+    /// Pauses everything while on battery (when enabled) and resumes only a pause
+    /// *we* own. Ownership is the on-disk `AutoPauseMarker`, never `settings.json`:
+    /// the auto-pause is sent over the control socket only, so a crash or reboot
+    /// while auto-paused leaves the user's real settings untouched, and the next
+    /// launch (which sees the marker) still resumes when AC returns. A manual
+    /// pause is never undone.
     private func applyAutoPause() {
-        guard settings.autoPauseOnBattery else {
-            if autoPausedForBattery { autoPausedForBattery = false; setPaused(profile: nil, paused: false) }
-            return
-        }
         // `pmset` is a subprocess: sample it at most every 15s, never on the main thread.
         let nowDate = Date()
-        guard nowDate.timeIntervalSince(lastBatteryCheck) >= 15 else { return }
+        let needsSample = settings.autoPauseOnBattery
+        guard !needsSample || nowDate.timeIntervalSince(lastBatteryCheck) >= 15 else { return }
         lastBatteryCheck = nowDate
+        guard needsSample else {
+            handleBattery(onBattery: false)  // feature off: release a pause we may still own
+            return
+        }
         Task { [weak self] in
             let onBattery = await Task.detached { PowerSource.isOnBattery() }.value
             self?.handleBattery(onBattery: onBattery)
@@ -298,13 +301,23 @@ final class AppModel: ObservableObject {
     private var lastBatteryCheck = Date.distantPast
 
     private func handleBattery(onBattery: Bool) {
-        guard settings.autoPauseOnBattery else { return }
-        if onBattery, !allPaused, !autoPausedForBattery {
-            autoPausedForBattery = true
-            setPaused(profile: nil, paused: true)
-        } else if !onBattery, autoPausedForBattery {
-            autoPausedForBattery = false
-            setPaused(profile: nil, paused: false)
+        // Only act on a live daemon snapshot: the daemon's own pause state is the truth.
+        guard let snapshot else { return }
+        let action = AutoPausePolicy.decide(
+            enabled: settings.autoPauseOnBattery, onBattery: onBattery,
+            manuallyPaused: settings.globalPaused, daemonPaused: snapshot.globalPaused,
+            markerSet: autoPauseMarker.isSet)
+        switch action {
+        case .none:
+            break
+        case .pause:
+            autoPauseMarker.set()
+            command { try $0.setPause(profile: nil, paused: true) }
+        case .resume:
+            autoPauseMarker.clear()
+            command { try $0.setPause(profile: nil, paused: false) }
+        case .forget:
+            autoPauseMarker.clear()
         }
     }
 
