@@ -133,7 +133,11 @@ fn runnerd_macos_control_socket_pauses_polling_and_resumes() {
     let _ = std::fs::remove_dir_all(&root);
     let work_root = root.join("runs");
     std::fs::create_dir_all(&work_root).unwrap();
-    let sock = root.join("control.sock");
+    // `sockaddr_un` paths are capped near 104 bytes on macOS and `$TMPDIR` is
+    // long, so the socket lives under a short /tmp directory of its own.
+    let sock_dir = std::path::PathBuf::from(format!("/tmp/rdc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sock_dir);
+    let sock = sock_dir.join("c.sock");
     let (addr, polls) = spawn_idle_server();
 
     let mut runnerd = Command::new(env!("CARGO_BIN_EXE_runnerd"))
