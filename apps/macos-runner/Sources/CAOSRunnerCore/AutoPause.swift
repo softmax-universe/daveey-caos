@@ -62,7 +62,7 @@ public enum AutoPausePolicy {
         if manuallyPaused { return markerSet ? .forget : .none }
         if !enabled { return markerSet ? .resume : .none }
         if onBattery {
-            if markerSet { return daemonPaused ? .none : .pause }  // re-assert after a daemon restart
+            // Also re-asserts the pause after a daemon restart (marker set, daemon not paused).
             return daemonPaused ? .none : .pause
         }
         return markerSet ? .resume : .none
