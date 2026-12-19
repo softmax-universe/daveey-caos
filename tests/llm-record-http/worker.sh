@@ -84,7 +84,24 @@ new_id() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
 stage "a session that does not exist yet"
 llm_test_setup
 conv="record-http-$(date +%s%N)-$$"
-ref="refs/caos/v4/sessions/$(printf '%s' "$conv" | od -An -tx1 | tr -d ' \n')/head"
+conv_key=$(printf '%s' "$conv" | od -An -tx1 | tr -d ' \n')
+ref="refs/caos/v4/sessions/$conv_key/head"
+# THE SESSION REFS THIS TEST MAKES ARE DELETED ON EXIT (design/suite-speed/NOTES.md,
+# Night 2, "session refs"): the first prompt creates a session head ref and a
+# creator membership ref on the shared dev server's repo, and nothing else ever
+# removes them. Only the session this worker generated ($conv, by its hex key)
+# is named, so a real session sharing the stack is never touched. Best effort: a
+# failed cleanup must not fail (or mask the failure of) the test.
+cleanup_session_refs() {
+  local ref_name refs=()
+  while read -r _ ref_name; do
+    [ -n "$ref_name" ] && refs+=("$ref_name")
+  done < <(git -C /tmp/repo ls-remote --refs caos \
+    "refs/caos/v4/sessions/$conv_key/*" "refs/caos/v4/users/*/sessions/*/$conv_key" 2>/dev/null || true)
+  [ ${#refs[@]} -gt 0 ] || return 0
+  git -C /tmp/repo push -q caos --delete "${refs[@]}" >/dev/null 2>&1 || true
+}
+trap 'cleanup_session_refs; llm_test_cleanup' EXIT
 mkdir -p /tmp/repo
 git -C /tmp/repo init -q 2>/dev/null || true
 rm -rf /tmp/ws && mkdir -p /tmp/ws
