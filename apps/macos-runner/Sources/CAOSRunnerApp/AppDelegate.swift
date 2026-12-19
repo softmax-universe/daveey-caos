@@ -186,7 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func relaunch() {
         guard !terminating else { return }
         terminating = true
-        let finish: @MainActor () -> Void = { [weak self] in
+        let finish: @MainActor @Sendable () -> Void = { [weak self] in
             self?.appLock.release()
             // `launchctl`/`open` are short-lived; run them off the main thread too.
             DispatchQueue.global(qos: .userInitiated).async {
