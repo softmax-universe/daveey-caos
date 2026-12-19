@@ -3331,11 +3331,12 @@ mod darwin {
 
             match poll_profile(config, profile) {
                 Ok(Some(job)) => {
+                    set_poll_error(None);
                     if !execute_job(config, profile, slot_id, &job, registry) {
                         break;
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => set_poll_error(None),
                 Err(e) => {
                     if SHUTTING_DOWN.load(Ordering::Acquire) {
                         break;
@@ -3344,6 +3345,7 @@ mod darwin {
                         "runnerd slot {slot_id} ({}): poll failed: {e}",
                         profile.name
                     );
+                    set_poll_error(Some(e));
                     sleep_interruptible(POLL_RETRY);
                 }
             }
