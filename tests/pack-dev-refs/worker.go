@@ -97,7 +97,7 @@ func newRepo(name string, n int) (repo, commit string) {
 }
 
 func prune(repo string, flags ...string) {
-	args := append([]string{"/cas/args/in/DEEP-DEPS/stack/prune-dev-refs", repo}, flags...)
+	args := append([]string{stackScript, repo}, flags...)
 	run("/", "bash", args...)
 }
 
