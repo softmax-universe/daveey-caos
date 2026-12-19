@@ -463,6 +463,106 @@ async fn runner_only_carries_a_large_body() {
     assert_eq!(seen[0].matches('z').count(), SIZE);
 }
 
+/// `--runner-only`: a whole runner cycle -- poll, fetch an object, check one,
+/// push one, report a result, and git's ref advertisement -- goes through, each
+/// as its own request on its own stream, and the query string reaches the backend.
+#[tokio::test]
+async fn runner_only_carries_a_whole_runner_cycle() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener_with(Server::runner_only(to)).await;
+    let client = client_for(&fixture.ticket).await;
+
+    let cycle: [(&str, &str, &str); 8] = [
+        ("POST", "/runner/poll", "{}"),
+        ("GET", "/object/0123abcd", ""),
+        ("HEAD", "/object/0123abcd", ""),
+        ("POST", "/object/", "blob"),
+        ("POST", "/runner/result", "{}"),
+        ("POST", "/runner/lease", "{}"),
+        ("GET", "/info/refs?service=git-upload-pack", ""),
+        ("POST", "/git-upload-pack", "0000"),
+    ];
+    for (method, path, body) in cycle {
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let answer = one_request(&client, request.as_bytes()).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{method} {path}: {answer}");
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), cycle.len(), "{seen:?}");
+    for ((method, path, _), got) in cycle.iter().zip(seen.iter()) {
+        assert!(
+            got.starts_with(&format!("{method} {path} HTTP/1.1\r\n")),
+            "{method} {path}: {got}"
+        );
+    }
+}
+
+/// `--runner-only`: a head with a bare LF hiding a `Transfer-Encoding`, and a
+/// percent-encoded path to `/mcp`, are both refused without reaching the backend.
+#[tokio::test]
+async fn runner_only_refuses_a_head_the_backend_might_read_differently() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener_with(Server::runner_only(to)).await;
+    let client = client_for(&fixture.ticket).await;
+
+    let hidden = one_request(
+        &client,
+        b"POST /object/ HTTP/1.1\r\nX: a\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    .await;
+    assert!(hidden.starts_with("HTTP/1.1 400"), "{hidden}");
+    let encoded = one_request(
+        &client,
+        b"GET /object/%2e%2e/mcp HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    .await;
+    assert!(encoded.starts_with("HTTP/1.1 403"), "{encoded}");
+    assert!(seen.lock().unwrap().is_empty(), "the backend was reached");
+}
+
+/// The bridge turns a keep-alive client into a close one, so there is no second
+/// request on the connection to go out without the token.
+#[tokio::test]
+async fn a_loopback_bridge_forces_connection_close_when_it_injects() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener(to).await;
+    let bridge = caos_iroh::LoopbackBridge::bind_on(
+        client_for(&fixture.ticket).await,
+        0,
+        Some("sekrit".into()),
+    )
+    .await
+    .expect("bind the bridge");
+
+    let mut socket = tokio::net::TcpStream::connect(bridge.addr())
+        .await
+        .expect("connect to the bridge");
+    socket
+        .write_all(
+            b"GET /ref HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\
+              Keep-Alive: timeout=5\r\n\r\n",
+        )
+        .await
+        .expect("write");
+    let mut answer = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        socket.read_to_string(&mut answer),
+    )
+    .await
+    .expect("the bridge answers")
+    .expect("read");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("Connection: close\r\n"), "{}", seen[0]);
+    assert!(!seen[0].contains("keep-alive"), "{}", seen[0]);
+    assert!(seen[0].contains("Authorization: Bearer sekrit\r\n"), "{}", seen[0]);
+}
+
 /// The bridge: a plain HTTP client on a loopback port reaches the server through
 /// the ticket, and `Authorization: Bearer` is added when the caller sent none.
 #[tokio::test]
