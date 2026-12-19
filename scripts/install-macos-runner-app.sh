@@ -124,6 +124,8 @@ import json, os, pathlib, plistlib, pwd, re, shutil, subprocess, sys, tempfile, 
 BUNDLE_ID = "com.softmax.caos.runner.macos"
 RUN_LABEL = "com.softmax.caos.runnerd"
 LEGACY_RUN_LABEL = "com.athena.caos-runnerd"
+# Labels of the tunnel LaunchAgent this installer REMOVES (see below); nothing
+# installs one.
 TUNNEL_LABEL = "com.softmax.caos.tunnel"
 LEGACY_TUNNEL_LABEL = "com.athena.caos-tunnel"
 
