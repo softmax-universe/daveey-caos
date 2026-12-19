@@ -1,8 +1,16 @@
-# tests/expression-http, as an ENTRY (design/caos-expr.md, Phase 3): evaluating
-# this directory yields the test's ARG TREE, which dev/run-test then runs.
+# tests/expression-http, as an ENTRY (design/caos-expr.md, Phase 3): evaluating this
+# directory yields the test's ARG TREE, which dev/run-test then runs.
 #
-# A std/go WORKER test. Its subject is the server's HTTP surface for one
-# expression line — /eval/<verb>, /start/<verb>, /result/<ticket> — and Go's
-# net/http is all that needs. `--hello:@=DEEP-DEPS/hello` hands it the BUILT
-# hello image, whose oid is what every run below executes.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --hello:@=DEEP-DEPS/hello
+# A WORKER test. Its subject is the server's HTTP surface for one expression
+# line — /eval/<verb>, /start/<verb>, /result/<ticket> — and Go's net/http is
+# all that needs. `--hello:@=DEEP-DEPS/hello` hands it the BUILT hello image,
+# whose oid is what every run below executes.
+#
+# The test's own worker is COMPILED ONCE, not `go run` per job: std/go-build
+# builds worker.go and std/image-with-worker bakes the binary onto
+# std/go-runtime, so a job execs a prebuilt program (design/suite-speed/
+# NOTES.md, night 2). The program needs nothing of the Go toolchain (it runs
+# `caos` only) and there is no `worker1`.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --hello:@=DEEP-DEPS/hello

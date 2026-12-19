@@ -1,5 +1,10 @@
 # What this test reaches for (format `<path> <name>`).
-../../std/go go
 ../../std/log log
 ../../std/show show
 ../../std/diff diff
+# The test's compiled worker's build: std/go-build compiles the test's
+# worker.go, std/image-with-worker bakes it onto std/go-runtime, which carries
+# no Go toolchain.
+../../std/go-build go-build
+../../std/image-with-worker image-with-worker
+../../std/go-runtime go-runtime
