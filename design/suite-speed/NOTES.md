@@ -153,7 +153,9 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
   tree-map's `self` now only carries `worker1` when it has one). The multi-stage
   test workers `tests/move-sed` (each stage's curry forwards `base` only) and
   `tests/std-grep` are migrated the same way, so a test no longer pays `go run`
-  once per stage.
+  once per stage; so is `tests/delta-protocol` (its worker only runs `caos`,
+  and its one curry forwards `base` only). Still on `std/go`: `flake-update`,
+  `actor-ref` and `sub-run`, one card each.
   Not yet migrated: the git tools (`stack-*`, `ci-status`, `import-source`,
   `publish-source`, `create-squashed-stack`) and `github`, which hold or reach
   the `github-token` grant (a grant is a test on the tool's tree, so moving
