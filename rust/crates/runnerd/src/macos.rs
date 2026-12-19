@@ -2868,9 +2868,18 @@ mod darwin {
             Err(err) => {
                 let msg = format!("host-auth verification failed: {}", err.message());
                 eprintln!("runnerd slot {slot_id} ({}): {msg}", profile.name);
-                return fail_early(msg);
+                let outcome = match err {
+                    HostAuthError::Rejected(_) => RunOutcome::AuthRejected,
+                    HostAuthError::Fetch(_) => RunOutcome::Failed,
+                };
+                return fail_early_as(msg, outcome);
             }
         };
+
+        if registry.is_cancel_requested(slot_id) {
+            return cancelled_early(consumed_auth_tag);
+        }
+        registry.set_phase(slot_id, SlotPhase::Fetch);
 
         if !profile.preserve_home {
             let slot_dir = match prepare_slot_cache_with_free_fn(
