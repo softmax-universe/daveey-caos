@@ -3825,8 +3825,9 @@ mod darwin {
                 payload: "{}".to_string(),
                 secret_values: Vec::new(),
             };
-            let (_st, _out, timed_out) =
+            let (_st, _out, timed_out, cancelled) =
                 spawn_and_wait_child(&cfg, &prof, &timeout_job_dir, &job, 0, &registry).unwrap();
+            assert!(!cancelled);
             assert!(timed_out, "expected child watchdog timeout");
             registry.remove_slot(0);
 
