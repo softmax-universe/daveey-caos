@@ -303,23 +303,16 @@ try:
     os.chmod(tmp, 0o644)
     os.replace(tmp, plist_path)
 
-    # Migrate legacy com.athena.caos-tunnel.plist -> com.softmax.caos.tunnel.plist if present.
-    legacy_tunnel = launch_dir / f"{LEGACY_TUNNEL_LABEL}.plist"
-    new_tunnel = launch_dir / f"{TUNNEL_LABEL}.plist"
-    if legacy_tunnel.is_file():
-        with legacy_tunnel.open("rb") as f:
-            tunnel_pl = plistlib.load(f)
-        tunnel_pl["Label"] = TUNNEL_LABEL
-        ttmp = new_tunnel.with_suffix(".plist.tmp")
-        with ttmp.open("wb") as f:
-            plistlib.dump(tunnel_pl, f, sort_keys=True)
-        os.chmod(ttmp, 0o644)
-        os.replace(ttmp, new_tunnel)
+    # There is no tunnel LaunchAgent any more: runnerd reaches a `caos://` server
+    # itself (a loopback bridge it owns, rust/crates/runnerd/src/server_url.rs), so
+    # a separate process holding a port open -- and the label that supervised it --
+    # is gone. Stop and delete both generations of it, so an upgrade does not leave
+    # an orphan fighting runnerd for the machine's relay connection.
+    for tunnel_label in (TUNNEL_LABEL, LEGACY_TUNNEL_LABEL):
+        tunnel_plist = launch_dir / f"{tunnel_label}.plist"
         if not skip_launchctl:
-            bootout_and_wait(gui_domain, LEGACY_TUNNEL_LABEL)
-        legacy_tunnel.unlink(missing_ok=True)
-        if not skip_launchctl:
-            bootstrap_service(gui_domain, TUNNEL_LABEL, new_tunnel)
+            bootout_and_wait(gui_domain, tunnel_label)
+        tunnel_plist.unlink(missing_ok=True)
 
     if not skip_launchctl:
         bootstrap_service(gui_domain, RUN_LABEL, plist_path)
