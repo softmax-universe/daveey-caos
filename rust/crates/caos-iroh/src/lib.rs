@@ -57,7 +57,7 @@ use iroh::endpoint::{presets, Connection, Incoming};
 pub use iroh::endpoint::{RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// The ALPN dumbpipe names, which is what makes a ticket from here a dumbpipe
