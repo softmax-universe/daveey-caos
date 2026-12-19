@@ -88,7 +88,7 @@ final class AppModel: ObservableObject {
     /// a background thread (up to 12s, then SIGKILL) so the main thread, and with
     /// it the Quit alert and menu, stays responsive; `completion` runs on the main
     /// actor once the daemon is gone.
-    func shutdownDaemon(completion: @escaping @MainActor () -> Void) {
+    func shutdownDaemon(completion: @escaping @MainActor @Sendable () -> Void) {
         pollTimer?.invalidate()
         releasePowerAssertion()
         let supervisor = self.supervisor!
