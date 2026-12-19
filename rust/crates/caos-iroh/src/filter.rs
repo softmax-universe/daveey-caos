@@ -516,9 +516,7 @@ mod tests {
             MAX_BODY + 1
         );
         assert_eq!(admit_str(&raw).unwrap_err().status, 413);
-        let at_cap = format!(
-            "POST /object/ HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n"
-        );
+        let at_cap = format!("POST /object/ HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n");
         assert_eq!(admit_str(&at_cap).unwrap().content_length, MAX_BODY);
     }
 
