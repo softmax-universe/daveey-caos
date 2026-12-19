@@ -232,5 +232,9 @@ func main() {
 		_, proposed := r.kinds["root"]
 		w.True(deleted && !proposed, "remove answers `deleted` and no root: %v", r.kinds)
 		refused(call("remove", ""), "nothing is at the root path", "removing nothing")
+
+		// std/go's /worker script leaves an empty /cas/out when a script wrote
+		// none; a compiled worker has no such wrapper, so it reports.
+		w.Report("std-files: ALL PASS\n")
 	})
 }
