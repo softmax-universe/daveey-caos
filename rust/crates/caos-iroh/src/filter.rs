@@ -343,10 +343,9 @@ mod tests {
             assert_eq!(admit_str(&raw).unwrap_err().status, 400, "{bad:?}");
         }
 
-        let folded = admit_str(
-            "POST /object/ HTTP/1.1\r\nX-A: b\r\n Transfer-Encoding: chunked\r\n\r\n",
-        )
-        .unwrap_err();
+        let folded =
+            admit_str("POST /object/ HTTP/1.1\r\nX-A: b\r\n Transfer-Encoding: chunked\r\n\r\n")
+                .unwrap_err();
         assert_eq!(folded.status, 400);
 
         let upgrade =
