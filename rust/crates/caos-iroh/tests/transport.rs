@@ -453,10 +453,8 @@ async fn runner_only_carries_a_large_body() {
     let client = client_for(&fixture.ticket).await;
 
     const SIZE: usize = 512 * 1024;
-    let mut request = format!(
-        "POST /object/ HTTP/1.1\r\nHost: x\r\nContent-Length: {SIZE}\r\n\r\n"
-    )
-    .into_bytes();
+    let mut request =
+        format!("POST /object/ HTTP/1.1\r\nHost: x\r\nContent-Length: {SIZE}\r\n\r\n").into_bytes();
     request.extend(std::iter::repeat_n(b'z', SIZE));
     let answer = one_request(&client, &request).await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
