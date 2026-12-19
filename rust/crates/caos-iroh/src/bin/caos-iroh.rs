@@ -278,11 +278,14 @@ fn mint_ticket(
 
 async fn serve(options: Options) -> Result<(), String> {
     let key = options.identity()?;
-    let server = Arc::new(Server {
-        to: options
-            .to
-            .clone()
-            .ok_or_else(|| format!("--to is required\n{USAGE}"))?,
+    let to = options
+        .to
+        .clone()
+        .ok_or_else(|| format!("--to is required\n{USAGE}"))?;
+    let server = Arc::new(if options.runner_only {
+        Server::runner_only(to)
+    } else {
+        Server::new(to)
     });
     let (endpoint, relay) = bind_endpoint(&options, key, ALPN).await?;
     let (ticket, direct, relays) = mint_ticket(&options, &endpoint, relay)?;
