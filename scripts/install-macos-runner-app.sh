@@ -257,6 +257,12 @@ try:
         "CAOS_SERVER_URL": server_url,
         "CAOS_RUNNER_TOKEN_FILE": str(token_file),
     }
+    # A server URL FILE, when one was asked for or is already installed. runnerd
+    # reads the URL (http:// or caos://<ticket>) from its first line and waits for
+    # it to appear, so whatever writes it need not start first.
+    url_file = server_url_file or existing_env.get("CAOS_SERVER_URL_FILE", "").strip()
+    if url_file:
+        env["CAOS_SERVER_URL_FILE"] = url_file
     gh_helper = home / ".hermes/bin/gh-installation.py"
     if gh_helper.is_file():
         env.update({
