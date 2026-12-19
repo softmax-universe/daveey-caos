@@ -2635,7 +2635,7 @@ mod darwin {
         job: &MacosJob,
         slot_id: u32,
         registry: &SlotRegistry,
-    ) -> Result<(ExitStatus, String, bool), String> {
+    ) -> Result<(ExitStatus, String, bool, bool), String> {
         let envs = child_env_vars(config, profile, job_dir, slot_id)?;
         let mut cmd = Command::new(&config.caos_bin);
         cmd.args(["runner", "--job=-"])
