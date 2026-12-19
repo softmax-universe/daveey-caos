@@ -243,7 +243,7 @@ Mirror `SoftmaxDesignTokens` so `CAOS Runner` and `Softmax` share one cohesive f
 2. **Phase 2 — `caos-ax` Screen Recording & `settings.json` Policy Gates (`tools/macos-ax/caos-ax.swift`)** *(implemented)*:
    - Add `caos-ax screenshot --out <path> [--display <cg_display_id> | --window-id <wid> | --app <bundle-id>] [--prompt]` using `CGPreflightScreenCaptureAccess()`, `CGDisplayBounds` (`-R`), and `/usr/sbin/screencapture -x`.
    - Read `~/Library/Application Support/caos-runnerd/settings.json` via `getpwuid(getuid())->pw_dir` to enforce `allow_screen_capture` and `allow_ax_actions` (`press`, `move-window`, `open-url`).
-3. **Phase 3 — Native SwiftUI Menu Bar App (`apps/macos-runner/`)**:
+3. **Phase 3 — Native SwiftUI Menu Bar App (`apps/macos-runner/`)** *(implemented; see `apps/macos-runner/README.md`)*:
    - Create SwiftPM package `apps/macos-runner/Package.swift` (targets: `CAOSRunnerCore` with pure unit-testable state/IPC/settings/plist logic, `CAOSRunnerApp` SwiftUI + AppKit executable, `CAOSRunnerTests` XCTests).
    - Implement `DesignTokens`, `RunnerSupervisor` (child `caos-runnerd` + `stdin` parent-death pipe + `SIGTERM`/`SIGINT` `DispatchSource` + `control.sock` client + deadlock-free `app.lock`), `PermissionsMonitor`, `StatusBarMenu`, and the 5 sidebar tabs (`Activity`, `Profiles`, `Permissions`, `General`, `Connection`).
    - Verify with `swift test`.
