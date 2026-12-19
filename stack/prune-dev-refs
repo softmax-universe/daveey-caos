@@ -26,9 +26,21 @@
 # packed ref has no age to judge it by), and NEVER a session's: a dev stack can
 # be serving a real cloud session (dev/README.md), idle for hours, while another
 # stack starts, and its session refs are that session.
+#
+# --pack-only: drop nothing, only `git pack-refs --all`. Every run finishes by
+# packing, whatever else it did, so the loose refs the suite keeps writing do not
+# pile up as one file each (connectivity checks read packed refs faster).
 set -euo pipefail
-git_dir=${1:?usage: prune-dev-refs <git-dir> [--alone]}
-alone=${2:-}
+usage='usage: prune-dev-refs <git-dir> [--alone|--pack-only]'
+git_dir=${1:?$usage}
+mode=${2:-}
+if [ $# -gt 2 ]; then echo "prune-dev-refs: unexpected argument: $3" >&2; echo "$usage" >&2; exit 2; fi
+case "$mode" in
+  ''|--alone|--pack-only) ;;
+  *) echo "prune-dev-refs: unknown flag: $mode" >&2; echo "$usage" >&2; exit 2 ;;
+esac
+alone=""
+[ "$mode" = --alone ] && alone=--alone
 
 ephemeral() { # the refnames this may drop, one per line, from stdin
   grep -E '^refs/caos/(res|req|v3|v4)/|^refs/heads/' | grep -vE '^refs/heads/caos-test(/|-workspace$)' || true
