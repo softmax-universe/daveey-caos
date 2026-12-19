@@ -332,6 +332,7 @@ open_gate() { # <gate>
 git add slow
 git -c user.name=test -c user.email=test@caos commit -qm slow-tool
 held="mcp-held-$(date +%s)-$$"
+made_sessions+=("$held")
 hook() { # <event JSON>
   printf '%s\n' "$1" | "$CAOS_CLI" $CAOS_MCP_SERVER mcp hook $CAOS_MCP_ARGS "$(mcp_base_arg)"
 }
