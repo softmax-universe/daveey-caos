@@ -209,7 +209,7 @@ public enum QuitPrompt {
 }
 
 /// Parses one line of `ps -o pid=,pcpu=,rss=,command= -g <pgid>` output.
-public struct ProcessInfo2: Equatable, Sendable {
+public struct LeafProcess: Equatable, Sendable {
     public var pid: Int32
     public var cpuPercent: Double
     public var rssKB: UInt64
