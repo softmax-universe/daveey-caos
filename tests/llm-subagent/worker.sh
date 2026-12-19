@@ -65,6 +65,39 @@ check_relay() {
   turn_then harvested
 }
 
+# THE SESSION REFS THIS TEST MAKES ARE DELETED when it ends (design/suite-speed/
+# NOTES.md, Night 2, "session refs"): the parent and its child each leave a head
+# ref, and the parent a creator membership ref, on the shared dev server's repo,
+# and nothing else ever removes them. The test runs in stages, each a new
+# container, and a later stage reads what an earlier one left, so the refs go
+# only from the stage that ends the test (`harvested`) or from any stage that
+# fails. Only the sessions THIS test generated ($conv and $child, by their hex
+# key) are named, so a real session sharing the stack is never touched. Best
+# effort: a failed cleanup must not fail (or mask the failure of) the test.
+cleanup_session_refs() {
+  local s k ref_name refs=()
+  # Before `restore_session` there is no $conv yet, and nothing to delete.
+  for s in "${conv:-}" "${child:-}"; do
+    [ -n "$s" ] || continue
+    k=$(printf '%s' "$s" | od -An -tx1 | tr -d ' \n')
+    while read -r _ ref_name; do
+      [ -n "$ref_name" ] && refs+=("$ref_name")
+    done < <(git -C /tmp/repo ls-remote --refs caos \
+      "refs/caos/v4/sessions/$k/*" "refs/caos/v4/users/*/sessions/*/$k" 2>/dev/null || true)
+  done
+  [ ${#refs[@]} -gt 0 ] || return 0
+  git -C /tmp/repo push -q caos --delete "${refs[@]}" >/dev/null 2>&1 || true
+}
+stage_exit() {
+  local status=$?
+  # Hand a stage that goes on to the next one its session intact: only the final
+  # stage, or a failing one, deletes. `exit 0` from ref_then/run_then is a
+  # continuation, not an end.
+  if [ "$status" -ne 0 ] || [ -e /tmp/subagent-final ]; then cleanup_session_refs; fi
+  llm_test_cleanup
+}
+trap stage_exit EXIT
+
 # In stages (worker-common.sh, "Scripted model and staged turns").
 LLM_TEST_CARRY="child pre_spawn parent_main terminal_head child_main"
 llm_test_setup
