@@ -3131,7 +3131,7 @@ mod darwin {
         pub(super) config: Arc<MacosConfig>,
         pub(super) registry: Arc<SlotRegistry>,
         pub(super) started_at_unix: u64,
-        pub(super) last_poll_error: Mutex<Option<String>>,
+        pub(super) last_poll_error: Arc<Mutex<Option<String>>>,
     }
 
     pub(super) fn handle_control_request(ctx: &ControlContext, line: &str) -> serde_json::Value {
