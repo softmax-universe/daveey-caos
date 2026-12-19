@@ -81,6 +81,21 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(loaded.appearance, .system, "unknown appearance falls back to default")
     }
 
+    func testSavePreservesUnknownKeysFromOtherTools() throws {
+        let paths = tempPaths()
+        try FileManager.default.createDirectory(at: paths.supportDirectory, withIntermediateDirectories: true)
+        try Data(#"{"future_key": {"a": 1}, "global_paused": false}"#.utf8).write(to: paths.settingsFile)
+        let store = SettingsStore(paths: paths)
+        var s = store.load()
+        s.globalPaused = true
+        try store.save(s)
+        let data = try Data(contentsOf: paths.settingsFile)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNotNil(object["future_key"], "keys we do not model survive a save")
+        XCTAssertEqual(object["global_paused"] as? Bool, true)
+        XCTAssertEqual(store.load(), s)
+    }
+
     func testGarbageFileLoadsDefaults() throws {
         let paths = tempPaths()
         try FileManager.default.createDirectory(at: paths.supportDirectory, withIntermediateDirectories: true)
