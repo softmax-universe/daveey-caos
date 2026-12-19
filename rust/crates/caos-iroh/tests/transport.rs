@@ -497,7 +497,11 @@ async fn a_loopback_bridge_carries_http_and_injects_the_bearer() {
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert!(seen[0].contains("Authorization: Bearer sekrit\r\n"), "{}", seen[0]);
+    assert!(
+        seen[0].contains("Authorization: Bearer sekrit\r\n"),
+        "{}",
+        seen[0]
+    );
     assert!(seen[0].ends_with("\r\n\r\n{}"), "{}", seen[0]);
     assert!(bridge.url().starts_with("http://127.0.0.1:"));
 }
