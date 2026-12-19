@@ -72,6 +72,7 @@ trap cleanup_session_refs EXIT
 
 echo "== a finished session to pick up ==" >&2
 a="resume-a-$stamp"
+made_sessions+=("$a")
 prompt "$a" "first prompt of the original" >/dev/null
 stop "$a" "the original is done"
 head_a=$(head_of "cc/$a")
