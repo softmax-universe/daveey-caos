@@ -560,7 +560,11 @@ async fn a_loopback_bridge_forces_connection_close_when_it_injects() {
     assert_eq!(seen.len(), 1);
     assert!(seen[0].contains("Connection: close\r\n"), "{}", seen[0]);
     assert!(!seen[0].contains("keep-alive"), "{}", seen[0]);
-    assert!(seen[0].contains("Authorization: Bearer sekrit\r\n"), "{}", seen[0]);
+    assert!(
+        seen[0].contains("Authorization: Bearer sekrit\r\n"),
+        "{}",
+        seen[0]
+    );
 }
 
 /// The bridge: a plain HTTP client on a loopback port reaches the server through
