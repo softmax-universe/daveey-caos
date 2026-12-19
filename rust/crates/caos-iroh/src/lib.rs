@@ -546,9 +546,28 @@ pub struct Server {
     /// `host:port` of the caos server's own HTTP listener. Every stream is a TCP
     /// connection to it.
     pub to: String,
+    /// Answer only the requests a runner needs, one per stream (see
+    /// [`filter`]). Off, a stream is a raw splice to `to`.
+    pub runner_only: bool,
 }
 
 impl Server {
+    /// A plain forwarder: every stream is a TCP connection to `to`.
+    pub fn new(to: impl Into<String>) -> Self {
+        Self {
+            to: to.into(),
+            runner_only: false,
+        }
+    }
+
+    /// A forwarder that only lets a runner's requests through.
+    pub fn runner_only(to: impl Into<String>) -> Self {
+        Self {
+            to: to.into(),
+            runner_only: true,
+        }
+    }
+
     /// Answer one connection's streams until the peer closes it.
     ///
     /// MANY STREAMS PER CONNECTION, each spawned: a client opens one per request
