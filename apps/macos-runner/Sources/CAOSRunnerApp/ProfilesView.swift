@@ -105,7 +105,10 @@ struct ProfilesView: View {
 
 extension PowerSource {
     /// Auto-pause is only offered on machines that actually have a battery.
-    static var hasBattery: Bool {
+    /// Computed once: it spawns `pmset`, and SwiftUI re-evaluates `body` often.
+    static let hasBattery: Bool = detectBattery()
+
+    private static func detectBattery() -> Bool {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         p.arguments = ["-g", "batt"]
