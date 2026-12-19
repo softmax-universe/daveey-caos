@@ -86,10 +86,24 @@ pub const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// A query string is not part of the decision: only the path is. `..` anywhere in
 /// the path is refused outright, because the server's own routing is the thing
 /// being gated and a path this function reads one way and the server another
-/// would be a hole.
+/// would be a hole. So is a `%` (a percent-encoded `.` or `/` is a path this
+/// function would read literally and a lenient router might decode), a `\`, and
+/// any control character.
+///
+/// THE LIST IS THE SERVER'S ROUTE TABLE, narrowed. `server/src/main.rs` (`handle`
+/// and `route`) and `server/src/git.rs` (`is_git_path`) are where each entry comes
+/// from, and `tests::every_entry_is_a_route_the_server_has` pins the pairs a
+/// runner and its workers use. Left out on purpose, because only a client needs
+/// them: `/mcp`, `/metrics`, `GET /runner/pools`, `/start`, `/wait/`, `/result/`,
+/// `/submit`, `/version`, `/resolve-image`, `/secrets/*` and `POST /git/import`.
 pub fn allowed(method: &str, target: &str) -> bool {
     let path = target.split(['?', '#']).next().unwrap_or("");
-    if !path.starts_with('/') || path.contains("..") || path.contains("//") {
+    if !path.starts_with('/')
+        || path.contains("..")
+        || path.contains("//")
+        || path.contains(['%', '\\'])
+        || path.chars().any(|c| c.is_control() || c == ' ')
+    {
         return false;
     }
     match method {
