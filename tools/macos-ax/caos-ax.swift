@@ -751,6 +751,7 @@ case "-h", "--help", "help":
             "move-window --app <App> [--title <substr>] [--index <n>] --x <num> --y <num> [--width <w> --height <h>] [--animate-steps <1..60> --step-ms <10..100>]",
             "tree --app <App> [--depth <1..5>]",
             "press --app <App> [--role <AXRole>] --title <substr>",
+            "screenshot --out <path.png> [--display <cg_display_id> | --window-id <wid> | --app <App>] [--prompt]",
         ],
     ])
 default:
