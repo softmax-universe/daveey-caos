@@ -1519,6 +1519,8 @@ mod darwin {
     const PROC_PIDTBSDINFO: i32 = 3;
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
+    #[cfg(test)]
+    const F_GETFD: i32 = 1;
     const F_SETFD: i32 = 2;
     const FD_CLOEXEC: i32 = 1;
     const O_NONBLOCK: i32 = 4;
