@@ -293,7 +293,16 @@ async fn serve(options: Options) -> Result<(), String> {
     // two differ, and the ticket's set is the one clients act on. An empty one
     // means every client is relayed wherever it sits — worth saying out loud,
     // because the only other symptom is that everything is slow.
-    eprintln!("caos-iroh: serving {} as {}", server.to, endpoint.addr().id);
+    eprintln!(
+        "caos-iroh: serving {} as {}{}",
+        server.to,
+        endpoint.addr().id,
+        if server.runner_only {
+            " (runner-only: one request per stream, runner paths only)"
+        } else {
+            ""
+        }
+    );
     if direct.is_empty() {
         eprintln!("caos-iroh: ticket has no direct addresses — every client will be relayed");
     } else {
