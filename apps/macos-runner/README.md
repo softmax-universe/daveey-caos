@@ -31,8 +31,16 @@ swift build -c release     # produces .build/release/CAOSRunner
   of a pipe as the child's **stdin** and `CAOS_MACOS_PARENT_FD=0`, so if the app
   dies the daemon sees EOF and shuts down (no orphans).
 - SIGTERM / SIGINT run the same graceful path as Quit: SIGTERM the daemon, wait
-  up to 12s, exit 0 (which `KeepAlive { SuccessfulExit: false }` does not
-  respawn).
+  up to 12s (on a background thread, so the UI stays responsive), exit 0 (which
+  `KeepAlive { SuccessfulExit: false }` does not respawn).
+- If the daemon exits on its own it is respawned with exponential backoff
+  (`RestartPolicy`, 1s doubling to 30s; a run of 60s+ resets the streak). After 8
+  quick crashes in a row the app exits non-zero so launchd's `KeepAlive` restarts
+  it.
+- Battery auto-pause is sent over the control socket only and tracked by an
+  `auto-paused.marker` file, never by `settings.json`, so a crash or reboot while
+  auto-paused neither loses ownership (we still resume on AC) nor turns it into
+  a manual pause.
 - It polls `control.sock` (`snapshot`, `set_pause`, `cancel_slot`,
   `clear_cache`) once a second. Fleet topology stays read-only (it lives in the
   LaunchAgent plist); user toggles persist in `settings.json` (mode 0600).
