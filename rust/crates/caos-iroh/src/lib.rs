@@ -206,6 +206,14 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// An id-only ticket for the endpoint a secret key names. For tests, and for
+    /// callers that hold a key and want the address a listener on it would have.
+    pub fn for_secret_bytes(secret: &[u8; 32]) -> Self {
+        Self {
+            addr: EndpointAddr::new(SecretKey::from_bytes(secret).public()),
+        }
+    }
+
     /// The `caos://<endpoint ticket>` form that lives in a git remote's URL.
     /// The part after the scheme is exactly the ticket `dumbpipe` prints.
     pub fn to_url(&self) -> String {
