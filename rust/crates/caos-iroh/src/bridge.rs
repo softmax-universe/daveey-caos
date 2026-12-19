@@ -218,6 +218,16 @@ pub(crate) fn find_head_end(raw: &[u8]) -> Option<usize> {
 ///
 /// A token with a CR or LF in it is refused: it would end the header early and
 /// let the rest of the token be read as headers of its own.
+///
+/// The head is also rewritten to `Connection: close`: injection sees only the
+/// FIRST request on a TCP connection, so a keep-alive client's second request
+/// would otherwise go out with no token and fail as a 401 a long way from here.
+/// Closing after each response makes every request a first request. A caller's
+/// own `Connection` and `Keep-Alive` headers are replaced, not kept.
+///
+/// A head that is not strictly CRLF-framed (a bare `\n` or `\r`, a NUL) is
+/// refused: this parser and the server's could otherwise disagree about which
+/// header is which, and `Authorization` is the one that matters.
 pub(crate) fn inject_bearer(raw: &[u8], token: &str) -> Result<Vec<u8>, String> {
     if token.contains(['\r', '\n']) {
         return Err("a bearer token may not contain a line break".to_string());
@@ -225,19 +235,43 @@ pub(crate) fn inject_bearer(raw: &[u8], token: &str) -> Result<Vec<u8>, String> 
     let end = find_head_end(raw).ok_or("the request head is not complete")?;
     let head = &raw[..end];
     let text = std::str::from_utf8(head).map_err(|_| "the request head is not UTF-8")?;
-    let already = text.split("\r\n").skip(1).any(|line| {
-        line.split_once(':')
-            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
-    });
-    if already {
-        return Ok(raw.to_vec());
+    for (at, &byte) in head.iter().enumerate() {
+        let bad = match byte {
+            0 => true,
+            b'\r' => head.get(at + 1) != Some(&b'\n'),
+            b'\n' => at == 0 || head[at - 1] != b'\r',
+            _ => false,
+        };
+        if bad {
+            return Err("the request head has a bare CR, bare LF or NUL".to_string());
+        }
     }
-    // Insert before the terminating blank line: after the last header.
-    let insert_at = end - 2;
-    let mut out = Vec::with_capacity(raw.len() + token.len() + 32);
-    out.extend_from_slice(&raw[..insert_at]);
-    out.extend_from_slice(format!("Authorization: Bearer {token}\r\n").as_bytes());
-    out.extend_from_slice(&raw[insert_at..]);
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut already = false;
+    let mut out = Vec::with_capacity(raw.len() + token.len() + 48);
+    out.extend_from_slice(request_line.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let name = line.split_once(':').map(|(name, _)| name.trim());
+        match name {
+            Some(name) if name.eq_ignore_ascii_case("connection") => continue,
+            Some(name) if name.eq_ignore_ascii_case("keep-alive") => continue,
+            Some(name) if name.eq_ignore_ascii_case("authorization") => already = true,
+            _ => {}
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if !already {
+        out.extend_from_slice(format!("Authorization: Bearer {token}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    // Whatever followed the blank line (the start of a body) is carried through.
+    out.extend_from_slice(&raw[end..]);
     Ok(out)
 }
 
