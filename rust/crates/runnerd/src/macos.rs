@@ -1851,15 +1851,52 @@ mod darwin {
         }
     }
 
+    /// Where an active slot is in its job's life, as shown by `snapshot`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum SlotPhase {
+        Auth,
+        Fetch,
+        Running,
+        Uploading,
+    }
+
+    impl SlotPhase {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Auth => "auth",
+                Self::Fetch => "fetch",
+                Self::Running => "running",
+                Self::Uploading => "uploading",
+            }
+        }
+    }
+
     struct ActiveSlot {
         slot_id: u32,
         pgid: Option<i32>,
+        profile: String,
+        arg_tree: String,
+        nonce: String,
+        started_at: Instant,
+        started_at_unix: u64,
+        phase: SlotPhase,
+        cancel_requested: bool,
     }
 
     #[derive(Default)]
     struct SlotsState {
         slots: Vec<ActiveSlot>,
         requeueing: usize,
+        pause: PauseState,
+        recent: RecentRuns,
+    }
+
+    /// Last preflight result per profile name, for `snapshot`.
+    #[derive(Clone, Debug)]
+    pub(super) struct PreflightStatus {
+        pub(super) ok: bool,
+        pub(super) checked_unix: u64,
+        pub(super) summary: String,
     }
 
     pub(super) struct SlotRegistry {
@@ -1867,14 +1904,31 @@ mod darwin {
         cache_gc_lock: Mutex<()>,
         state: Mutex<SlotsState>,
         cv: Condvar,
+        // Leaf lock (never held while taking another).
+        preflight: Mutex<HashMap<String, PreflightStatus>>,
+    }
+
+    fn unix_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
     }
 
     impl SlotRegistry {
         pub(super) fn new() -> Self {
+            Self::with_pause(PauseState::default())
+        }
+
+        pub(super) fn with_pause(pause: PauseState) -> Self {
             Self {
                 cache_gc_lock: Mutex::new(()),
-                state: Mutex::new(SlotsState::default()),
+                state: Mutex::new(SlotsState {
+                    pause,
+                    ..SlotsState::default()
+                }),
                 cv: Condvar::new(),
+                preflight: Mutex::new(HashMap::new()),
             }
         }
 
@@ -1883,17 +1937,67 @@ mod darwin {
             st.slots.iter().map(|s| s.slot_id).collect()
         }
 
-        pub(super) fn register_or_requeue(&self, slot_id: u32) -> bool {
+        pub(super) fn is_paused(&self, profile: &str) -> bool {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.pause.is_paused(profile)
+        }
+
+        /// Update pause state and wake every slot parked in `wait_while_paused`
+        /// so a resume takes effect immediately.
+        pub(super) fn set_pause(&self, profile: Option<&str>, paused: bool) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.pause.set(profile, paused);
+            self.cv.notify_all();
+        }
+
+        /// Park the calling slot thread while `profile` is paused. Returns
+        /// early (still paused or not) when shutdown begins.
+        pub(super) fn wait_while_paused(&self, profile: &str) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            while st.pause.is_paused(profile) && !SHUTTING_DOWN.load(Ordering::Acquire) {
+                // Timed so a shutdown that raced the flag check is noticed.
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(st, WAIT_POLL_SLICE)
+                    .unwrap_or_else(|p| p.into_inner());
+                st = next;
+            }
+        }
+
+        /// Wake parked slots (used when shutdown begins).
+        pub(super) fn notify_waiters(&self) {
+            let _st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            self.cv.notify_all();
+        }
+
+        pub(super) fn register_or_requeue(
+            &self,
+            slot_id: u32,
+            profile: &str,
+            arg_tree: &str,
+            nonce: &str,
+        ) -> RegisterOutcome {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if SHUTTING_DOWN.load(Ordering::Acquire) {
                 st.requeueing += 1;
-                return false;
+                return RegisterOutcome::RequeueShutdown;
+            }
+            if st.pause.is_paused(profile) {
+                st.requeueing += 1;
+                return RegisterOutcome::RequeuePaused;
             }
             st.slots.push(ActiveSlot {
                 slot_id,
                 pgid: None,
+                profile: profile.to_string(),
+                arg_tree: arg_tree.to_string(),
+                nonce: nonce.to_string(),
+                started_at: Instant::now(),
+                started_at_unix: unix_now(),
+                phase: SlotPhase::Auth,
+                cancel_requested: false,
             });
-            true
+            RegisterOutcome::Registered
         }
 
         fn finish_early_requeue(&self) {
@@ -1909,10 +2013,152 @@ mod darwin {
             }
         }
 
+        fn set_phase(&self, slot_id: u32, phase: SlotPhase) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = st.slots.iter_mut().find(|s| s.slot_id == slot_id) {
+                slot.phase = phase;
+            }
+        }
+
+        pub(super) fn is_cancel_requested(&self, slot_id: u32) -> bool {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.slots
+                .iter()
+                .find(|s| s.slot_id == slot_id)
+                .is_some_and(|s| s.cancel_requested)
+        }
+
+        /// Mark `slot_id` cancelled and, when its worker already spawned, send a
+        /// non-blocking `SIGTERM` to its process group. Never sleeps. Returns
+        /// `false` when no such slot is running a job.
+        pub(super) fn request_cancel(&self, slot_id: u32) -> bool {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(slot) = st.slots.iter_mut().find(|s| s.slot_id == slot_id) else {
+                return false;
+            };
+            slot.cancel_requested = true;
+            if let Some(pgid) = slot.pgid.filter(|&p| p > 1) {
+                unsafe {
+                    let _ = killpg(pgid, SIGTERM);
+                }
+            }
+            true
+        }
+
+        pub(super) fn record_run(&self, rec: RunRecord) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.recent.push(rec);
+        }
+
+        pub(super) fn recent_run_count(&self) -> usize {
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.recent.len()
+        }
+
+        pub(super) fn set_preflight(&self, profile: &str, ok: bool, summary: &str) {
+            let mut map = self.preflight.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert(
+                profile.to_string(),
+                PreflightStatus {
+                    ok,
+                    checked_unix: unix_now(),
+                    summary: summary.to_string(),
+                },
+            );
+        }
+
         pub(super) fn remove_slot(&self, slot_id: u32) {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.slots.retain(|s| s.slot_id != slot_id);
             self.cv.notify_all();
+        }
+
+        /// Remove the slot AND push its `recent_runs` entry under one lock, so a
+        /// `snapshot` never shows a job as both finished and still active.
+        pub(super) fn finish_slot(
+            &self,
+            slot_id: u32,
+            exit_code: Option<i32>,
+            outcome: RunOutcome,
+            log: &str,
+        ) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = st.slots.iter().position(|s| s.slot_id == slot_id) {
+                let slot = st.slots.remove(pos);
+                st.recent.push(RunRecord {
+                    slot_id,
+                    profile: slot.profile,
+                    arg_tree: slot.arg_tree,
+                    nonce: slot.nonce,
+                    started_at_unix: slot.started_at_unix,
+                    duration_ms: slot.started_at.elapsed().as_millis() as u64,
+                    exit_code,
+                    outcome,
+                    log_tail: log_tail_of(log),
+                });
+            }
+            self.cv.notify_all();
+        }
+
+        /// JSON for the `snapshot` control command (the registry-owned part).
+        pub(super) fn snapshot_json(&self, config: &MacosConfig) -> serde_json::Value {
+            let preflight = self
+                .preflight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let profiles: Vec<serde_json::Value> = config
+                .profiles
+                .iter()
+                .map(|p| {
+                    let (state, checked, summary) = match (&p.preflight_cmd, preflight.get(&p.name))
+                    {
+                        (None, _) => ("none", 0, String::new()),
+                        (Some(_), None) => ("none", 0, String::new()),
+                        (Some(_), Some(s)) => (
+                            if s.ok { "ok" } else { "failing" },
+                            s.checked_unix,
+                            s.summary.clone(),
+                        ),
+                    };
+                    serde_json::json!({
+                        "name": p.name,
+                        "configured_slots": p.slots,
+                        "paused": st.pause.is_paused(&p.name),
+                        "preserve_home": p.preserve_home,
+                        "hmac_required": p.hmac_key.is_some(),
+                        "preflight_state": state,
+                        "preflight_last_checked_unix": checked,
+                        "preflight_summary": summary,
+                    })
+                })
+                .collect();
+            let active: Vec<serde_json::Value> = st
+                .slots
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "slot_id": s.slot_id,
+                        "profile": s.profile,
+                        "arg_tree": s.arg_tree,
+                        "nonce": s.nonce,
+                        "worker_pgid": s.pgid.unwrap_or(0),
+                        "started_at_unix": s.started_at_unix,
+                        "phase": s.phase.as_str(),
+                        "cancel_requested": s.cancel_requested,
+                    })
+                })
+                .collect();
+            let recent: Vec<serde_json::Value> =
+                st.recent.newest_first().iter().map(|r| r.to_json()).collect();
+            serde_json::json!({
+                "global_paused": st.pause.global,
+                "draining": SHUTTING_DOWN.load(Ordering::Acquire),
+                "profiles": profiles,
+                "active_slots": active,
+                "recent_runs": recent,
+            })
         }
 
         fn kill_all_and_wait(&self, timeout: Duration) {
