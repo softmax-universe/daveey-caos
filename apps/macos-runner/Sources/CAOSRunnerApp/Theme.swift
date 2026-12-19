@@ -54,7 +54,7 @@ extension EnvironmentValues {
 struct ThemedRoot<Content: View>: View {
     @ObservedObject var model: AppModel
     @Environment(\.colorScheme) private var systemScheme
-    @Environment(\.accessibilityContrast) private var contrast
+    @Environment(\.colorSchemeContrast) private var contrast
     let content: Content
 
     init(model: AppModel, @ViewBuilder content: () -> Content) {
