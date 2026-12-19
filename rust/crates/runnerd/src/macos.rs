@@ -4260,6 +4260,87 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn initial_pause_state_reads_profiles_and_global_flag() {
+        let mut envs = HashMap::new();
+        envs.insert(
+            "CAOS_MACOS_PAUSED_PROFILES".to_string(),
+            "gui, host://darwin-arm64/macbook ,".to_string(),
+        );
+        let st = initial_pause_state(|k| envs.get(k).cloned());
+        assert!(!st.global);
+        assert!(st.is_paused("host://darwin-arm64/gui"));
+        assert!(st.is_paused("host://darwin-arm64/macbook"));
+        assert!(!st.is_paused("host://darwin-arm64/xcode"));
+
+        envs.insert("CAOS_MACOS_START_PAUSED".to_string(), "1".to_string());
+        let st = initial_pause_state(|k| envs.get(k).cloned());
+        assert!(st.global && st.is_paused("host://darwin-arm64/xcode"));
+        assert!(!initial_pause_state(|_| None).global);
+    }
+
+    #[test]
+    fn pause_state_set_and_leaf_matching() {
+        let mut st = PauseState::default();
+        st.set(Some("host://darwin-arm64/xcode"), true);
+        assert!(st.is_paused("xcode"));
+        st.set(Some("xcode"), false);
+        assert!(!st.is_paused("host://darwin-arm64/xcode"));
+        st.set(None, true);
+        assert!(st.is_paused("anything"));
+    }
+
+    #[test]
+    fn parent_fd_accepts_only_stdin() {
+        assert_eq!(parse_parent_fd(None), Ok(None));
+        assert_eq!(parse_parent_fd(Some(" ")), Ok(None));
+        assert_eq!(parse_parent_fd(Some("0")), Ok(Some(0)));
+        assert!(parse_parent_fd(Some("3")).is_err());
+        assert!(parse_parent_fd(Some("x")).is_err());
+    }
+
+    #[test]
+    fn recent_runs_ring_buffer_caps_at_100_dropping_oldest() {
+        let mut ring = RecentRuns::default();
+        for i in 0..(RECENT_RUNS_CAP + 7) {
+            ring.push(RunRecord {
+                slot_id: 0,
+                profile: "p".into(),
+                arg_tree: format!("t{i}"),
+                nonce: "n".into(),
+                started_at_unix: 0,
+                duration_ms: 1,
+                exit_code: Some(0),
+                outcome: RunOutcome::Ok,
+                log_tail: String::new(),
+            });
+        }
+        assert_eq!(RECENT_RUNS_CAP, 100);
+        assert_eq!(ring.len(), 100);
+        let list = ring.newest_first();
+        assert_eq!(list[0].arg_tree, "t106");
+        assert_eq!(list[99].arg_tree, "t7");
+        assert_eq!(list[0].to_json()["outcome"], "ok");
+    }
+
+    #[test]
+    fn log_tail_keeps_suffix_on_char_boundary() {
+        assert_eq!(log_tail_of("short"), "short");
+        let long = format!("{}é{}", "a".repeat(RECENT_LOG_TAIL_BYTES), "z".repeat(10));
+        let tail = log_tail_of(&long);
+        assert!(tail.len() <= RECENT_LOG_TAIL_BYTES);
+        assert!(tail.ends_with("zzzzzzzzzz"));
+    }
+
+    #[test]
+    fn run_outcome_names_match_wire_protocol() {
+        assert_eq!(RunOutcome::Ok.as_str(), "ok");
+        assert_eq!(RunOutcome::Failed.as_str(), "failed");
+        assert_eq!(RunOutcome::TimedOut.as_str(), "timed_out");
+        assert_eq!(RunOutcome::Cancelled.as_str(), "cancelled");
+        assert_eq!(RunOutcome::AuthRejected.as_str(), "auth_rejected");
+    }
+
+    #[test]
     fn git_blob_oid_matches_git_hash_object() {
         assert_eq!(
             git_blob_oid(b""),
