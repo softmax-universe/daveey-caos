@@ -1,0 +1,4 @@
+# What this test reaches for (format `<path> <name>`).
+# `stack` is where stack/prune-dev-refs lives; a change to it re-runs this test.
+../../std/go go
+../../stack stack
