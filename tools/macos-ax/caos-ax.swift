@@ -200,6 +200,36 @@ private func activeScreensJSON() -> [[String: Any]] {
     }
 }
 
+// MARK: - Runner Settings Policy Gates (settings.json)
+
+// Real home directory via the passwd database (never $HOME or env vars, which a job could override).
+private func realHomeDirectory() -> String? {
+    guard let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir else { return nil }
+    return String(cString: dir)
+}
+
+// Reads ~/Library/Application Support/caos-runnerd/settings.json. Absent or unparseable -> empty,
+// so standalone CLI usage is unaffected and every toggle falls back to its default.
+private func loadRunnerSettings() -> [String: Any] {
+    guard let home = realHomeDirectory() else { return [:] }
+    let path = home + "/Library/Application Support/caos-runnerd/settings.json"
+    guard let data = FileManager.default.contents(atPath: path),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return [:]
+    }
+    return obj
+}
+
+private func runnerSettingBool(_ key: String, default defaultValue: Bool = true) -> Bool {
+    (loadRunnerSettings()[key] as? Bool) ?? defaultValue
+}
+
+private func requireAXActionsAllowed(command: String) {
+    guard runnerSettingBool("allow_ax_actions") else {
+        failJSON("ax_actions_disabled_by_runner_settings", code: 3, extra: ["command": command])
+    }
+}
+
 // MARK: - Subcommands
 
 
