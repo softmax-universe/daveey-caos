@@ -37,7 +37,9 @@ use iroh::SecretKey;
 const USAGE: &str = "\
 usage:
   caos-iroh serve --state <dir> --to <host:port> --relay <url>
-                  [--port <n>] [--advertise <host:port> ...]
+                  [--port <n>] [--advertise <host:port> ...] [--runner-only]
+  caos-iroh listen <caos://ticket> [--port <n>] [--bearer-file <path>]
+                   [--url-file <path>]
   caos-iroh ticket --state <dir>
   caos-iroh pipe <url>
   caos-iroh probe <url> [seconds]
