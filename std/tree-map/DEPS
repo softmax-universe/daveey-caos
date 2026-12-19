@@ -1,3 +1,6 @@
-# tree-map's dependency (format `<path> <name>`, path relative to this dir): the
-# Go script worker it runs on.
-../go go
+# tree-map's build (format `<path> <name>`, path relative to this dir): std/go-build
+# compiles worker.go, std/image-with-worker bakes it onto std/go-runtime (no Go
+# toolchain).
+../go-build go-build
+../image-with-worker image-with-worker
+../go-runtime go-runtime
