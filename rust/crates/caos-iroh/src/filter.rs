@@ -161,6 +161,26 @@ pub fn head_end(raw: &[u8]) -> Option<usize> {
 pub fn admit(head: &[u8]) -> Result<Admitted, Refusal> {
     let text = std::str::from_utf8(head)
         .map_err(|_| Refusal::new(400, "Bad Request", "the request head is not UTF-8"))?;
+    // The head is CRLF-framed and nothing else. A bare `\n` or `\r` (or a NUL)
+    // inside a line is how a header is hidden from this parser and found by a
+    // lenient one that splits on `\n` alone, so: any `\r` or `\n` not part of a
+    // `\r\n` pair, and any NUL, refuses the whole head.
+    let bytes = text.as_bytes();
+    for (at, &byte) in bytes.iter().enumerate() {
+        let bad = match byte {
+            0 => true,
+            b'\r' => bytes.get(at + 1) != Some(&b'\n'),
+            b'\n' => at == 0 || bytes[at - 1] != b'\r',
+            _ => false,
+        };
+        if bad {
+            return Err(Refusal::new(
+                400,
+                "Bad Request",
+                "the request head has a bare CR, bare LF or NUL",
+            ));
+        }
+    }
     let mut lines = text.split("\r\n");
     let request_line = lines.next().unwrap_or_default();
     let mut parts = request_line.split(' ');
