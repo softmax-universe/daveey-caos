@@ -221,13 +221,10 @@ pub(crate) fn inject_bearer(raw: &[u8], token: &str) -> Result<Vec<u8>, String> 
     let end = find_head_end(raw).ok_or("the request head is not complete")?;
     let head = &raw[..end];
     let text = std::str::from_utf8(head).map_err(|_| "the request head is not UTF-8")?;
-    let already = text
-        .split("\r\n")
-        .skip(1)
-        .any(|line| {
-            line.split_once(':')
-                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
-        });
+    let already = text.split("\r\n").skip(1).any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
+    });
     if already {
         return Ok(raw.to_vec());
     }
