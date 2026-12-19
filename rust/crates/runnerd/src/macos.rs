@@ -3787,7 +3787,7 @@ mod darwin {
             registry.remove_slot(0);
 
             // 4. Bounded job timeout kills hung child PGID and returns `timed_out = true`.
-            assert!(registry.register_or_requeue(0));
+            assert!(reg_slot(&registry, 0));
             let timeout_job_dir =
                 prepare_job_dir(&canon_work, "nonce-timeout-1", Some(&slot0)).unwrap();
             let slow_script = base.join("slow-caos.sh");
