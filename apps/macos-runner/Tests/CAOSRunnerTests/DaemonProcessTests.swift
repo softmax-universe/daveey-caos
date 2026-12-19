@@ -215,10 +215,9 @@ final class DaemonProcessTests: XCTestCase {
             daemon.drainAndStop(timeout: 0.5)
             done.fulfill()
         }
-        // The calling (test/main) thread is not blocked by the drain.
-        let t0 = Date()
-        XCTAssertEqual(Thread.isMainThread, true)
-        XCTAssertLessThan(Date().timeIntervalSince(t0), 0.2)
+        // While the background drain is in flight (SIGTERM is ignored, so it takes
+        // >= the 0.5s timeout) the calling thread is free to do other work.
+        XCTAssertEqual(daemon.state, .draining)
         wait(for: [done], timeout: 15)
         XCTAssertEqual(daemon.state, .stopped)
     }
