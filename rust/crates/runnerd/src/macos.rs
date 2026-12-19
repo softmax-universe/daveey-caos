@@ -2712,7 +2712,7 @@ mod darwin {
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
-        let (status, captured, timed_out) = std::thread::scope(|scope| {
+        let (status, captured, timed_out, cancelled) = std::thread::scope(|scope| {
             let drain_out = scope.spawn(move || {
                 let mut buf = Vec::new();
                 if let Some(mut out) = stdout_pipe {
