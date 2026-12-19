@@ -233,11 +233,15 @@ path:
 
 1. The objects are already written and verified in a staging directory on the
    same filesystem.
-2. `syncfs` once, so every staged byte is durable.
+2. fsync each staged file (not `syncfs`: that flushes every dirty page of
+   every writer on the volume and makes their fsyncs queue behind it), so
+   every staged byte is durable.
 3. Rename each object into `objects/` in children-first order: a depth-first
    walk that renames an object only after every object it references that is
    also in staging.
-4. `syncfs` once more, then return.
+4. fsync each fan-out directory renamed into (and `objects/` itself if a
+   fan-out directory was created), then return. `CAOS_LOOSE_TIMING=1` makes
+   the hook print how long each phase took.
 
 A reader can then never see a parent without its children, and on ext4 a
 crash leaves a closure-complete subset (section 3). The closure check stays as
