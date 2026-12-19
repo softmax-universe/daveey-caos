@@ -240,7 +240,7 @@ Mirror `SoftmaxDesignTokens` so `CAOS Runner` and `Softmax` share one cohesive f
    - Extend `SlotRegistry` with per-slot metadata (`profile`, `arg_tree`, `nonce`, `started_at`, `phase`, `cancel_requested`), per-profile + global pause state (`CAOS_MACOS_PAUSED_PROFILES`, `CAOS_MACOS_START_PAUSED`, `Condvar` wait, and 3-state `RegisterOutcome::{ Registered, RequeueShutdown, RequeuePaused }` so `RequeuePaused` keeps `slot_loop` alive), `preflight_status`, and a 100-entry `recent_runs` ring buffer.
    - Add `CAOS_MACOS_CONTROL_SOCKET` Unix domain socket server (`std::os::unix::net`, `0600`) implementing `snapshot`, `set_pause`, `cancel_slot` (settling server via `post_macos_failure`), and `clear_cache`.
    - Unit + integration tests in `macos.rs` covering parent-death EOF shutdown, `runnerd.lock`, pause + in-flight `RequeuePaused` without losing slot threads, pre-spawn & in-loop `cancel_slot` with `post_macos_failure`, ring buffer cap, and cache clear lock ordering.
-2. **Phase 2 — `caos-ax` Screen Recording & `settings.json` Policy Gates (`tools/macos-ax/caos-ax.swift`)**:
+2. **Phase 2 — `caos-ax` Screen Recording & `settings.json` Policy Gates (`tools/macos-ax/caos-ax.swift`)** *(implemented)*:
    - Add `caos-ax screenshot --out <path> [--display <cg_display_id> | --window-id <wid> | --app <bundle-id>] [--prompt]` using `CGPreflightScreenCaptureAccess()`, `CGDisplayBounds` (`-R`), and `/usr/sbin/screencapture -x`.
    - Read `~/Library/Application Support/caos-runnerd/settings.json` via `getpwuid(getuid())->pw_dir` to enforce `allow_screen_capture` and `allow_ax_actions` (`press`, `move-window`, `open-url`).
 3. **Phase 3 — Native SwiftUI Menu Bar App (`apps/macos-runner/`)**:
