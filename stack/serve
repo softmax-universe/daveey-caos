@@ -477,11 +477,20 @@ if [ "${CAOS_STACK_RUNNER_TICKETS:-no}" = yes ]; then
     for addr in ${CAOS_STACK_IROH_ADVERTISE:-}; do
       advertise+=(--advertise "${addr%:*}:$port")
     done
+    # Only the SERVER endpoint is filtered: it is the one that answers HTTP the
+    # server could mistake for a client's (`/mcp`, `/secrets/push`). The registry
+    # and redis endpoints reach a different protocol on a different port, which
+    # the runner-only HTTP filter would refuse outright.
+    local filter=()
+    if [ "$service" = server ]; then
+      filter=(--runner-only)
+    fi
     start "caos-iroh-runner-$service" "$CAOS_STACK_BIN/caos-iroh" serve \
       --state "$state" \
       --port "$port" \
       --to "$to" \
       --relay "$CAOS_IROH_RELAY" \
+      "${filter[@]}" \
       "${advertise[@]}"
   }
   start_runner_endpoint server 11205 127.0.0.1:80
