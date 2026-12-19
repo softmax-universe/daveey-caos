@@ -390,6 +390,7 @@ echo "== a started call loses nothing to the Stop right behind its ticket ==" >&
 # When a Stop closed a request, the job then failed with "no active request" --
 # and kept failing, for its ticket is the call's id. A Stop closes nothing now.
 started="mcp-start-$(date +%s)-$$"
+made_sessions+=("$started")
 hook "{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"$started\",\"prompt\":\"start slow\"}"
 started_ref="refs/caos/v4/sessions/$(printf 'cc/%s' "$started" | od -An -tx1 | tr -d ' \n')/head"
 started_gate=$(new_gate)
