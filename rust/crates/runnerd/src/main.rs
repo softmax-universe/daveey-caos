@@ -26,7 +26,10 @@
 //! entrypoint/command.
 //!
 //! Configuration (env): `CAOS_SERVER_URL` (default `http://caos-server`; also
-//! injected into the containers), `CAOS_RUNNER_TOKEN` (bearer token, if the
+//! injected into the containers; under `--backend=macos` it may instead be a
+//! `caos://<ticket>`, served to workers as a loopback URL by an in-process
+//! bridge, or be read from the file `CAOS_SERVER_URL_FILE` names -- see
+//! `server_url`), `CAOS_RUNNER_TOKEN` (bearer token, if the
 //! server requires one), `CAOS_RUNNER_SLOTS` (default 8), `CAOS_DOCKER_NETWORK`
 //! (default `caos-net`), `CAOS_DOCKER_BIN` (default `docker`),
 //! `CAOS_DOCKER_ARGS` (global flags before `run`, e.g.
@@ -59,6 +62,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod macos;
+mod server_url;
 
 /// The caos binary inside every compute image, forced as the entrypoint.
 const CAOS_BIN: &str = "/bin/caos";
@@ -369,8 +373,6 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let raw_server_url = env_or("CAOS_SERVER_URL", "http://caos-server");
-    let server_url = resolve_server_url(&raw_server_url, backend);
     let env_token = std::env::var("CAOS_RUNNER_TOKEN").ok();
     let env_token_file = std::env::var("CAOS_RUNNER_TOKEN_FILE").ok();
     let token = match resolve_runner_token(env_token.as_deref(), env_token_file.as_deref()) {
@@ -382,12 +384,36 @@ fn main() {
     };
 
     if backend == Backend::Macos {
-        if let Err(e) = macos::run(server_url, token) {
+        // `CAOS_SERVER_URL_FILE` and a `caos://` ticket are macOS-backend
+        // spellings (see `server_url`): the host runner reaches the server over a
+        // loopback bridge that this process owns, instead of a separate tunnel
+        // LaunchAgent. `resolved` is held to the end of `main` so the bridge
+        // outlives every slot.
+        let resolved = match server_url::resolve(
+            std::env::var("CAOS_SERVER_URL_FILE").ok().as_deref(),
+            std::env::var("CAOS_SERVER_URL").ok().as_deref(),
+            "http://caos-server",
+            token.as_deref(),
+        ) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                eprintln!("caos-runnerd: {e}");
+                std::process::exit(1);
+            }
+        };
+        // The runner still attaches its token to its own requests; the bridge
+        // leaves an `Authorization` it was sent alone and adds one to requests
+        // that carry none, which is what lets a worker (handed the URL, not the
+        // token) reach the server the same way the runner does.
+        if let Err(e) = macos::run(resolved.url.clone(), token) {
             eprintln!("caos-runnerd: {e}");
             std::process::exit(1);
         }
+        drop(resolved);
         return;
     }
+    let raw_server_url = env_or("CAOS_SERVER_URL", "http://caos-server");
+    let server_url = resolve_server_url(&raw_server_url, backend);
 
     install_termination_handlers();
     let required = required_args(&env_or("CAOS_RUNNER_REQUIRE", ""));

@@ -243,6 +243,74 @@ over a ticket than over a docker network.
   Linux the host `caos-cli` *is* the workspace build. A one-time re-bake, on the
   host and again inside the stack container, and a larger builder image.
 
+## Runner tickets are filtered, and a runner can bridge one
+
+A client ticket reaches everything the server serves, `/mcp` and `/secrets/push`
+included. A runner on another machine needs far less: the job queue
+(`/runner/*`), objects, refs, and git. So the SERVER runner endpoint
+(`CAOS_STACK_RUNNER_TICKETS`, UDP 11205) is started with
+`caos-iroh serve --runner-only`:
+
+- **One request per stream.** The listener reads the request head and checks
+  `method + path` against an allow list (`caos_iroh::filter::allowed`). A refused
+  request is answered `403` by the listener; the server never sees a byte of it.
+- **No second request can ride behind the first.** The head is rewritten to
+  `Connection: close`, only `Content-Length` bytes of body are forwarded, and
+  anything that frames a body another way (`Transfer-Encoding`, a repeated or
+  non-numeric `Content-Length`, a folded header, `Upgrade`) is refused. That is
+  the whole smuggling surface: the filter and the server cannot disagree about
+  where the one request ends.
+- **Chunked request bodies are refused (`411`).** git sends a large push chunked
+  only when it cannot buffer it, and a runner pushes through `/object/`, which is
+  length-framed. The registry and redis endpoints are not HTTP and are not
+  filtered.
+
+The other end is `caos_iroh::LoopbackBridge`: a loopback port whose every
+connection is a stream on one iroh connection to a ticket. It is the single
+implementation behind
+
+- `git-remote-caos` (git's HTTP helper talks to it),
+- `caos-iroh listen <caos://ticket> [--bearer-file F] [--url-file F]`, a
+  long-lived port for any program that can only dial `http://127.0.0.1:<port>`,
+- `runnerd --backend=macos`, which accepts `CAOS_SERVER_URL=caos://<ticket>` or
+  `CAOS_SERVER_URL_FILE=<path>` (first line: an `http://` URL or a `caos://`
+  ticket) and bridges it in-process.
+
+A bridge given a bearer token adds `Authorization: Bearer <token>` to a request
+that carries none, and never overwrites one that does. That is how a worker,
+which is handed the URL and not the runner token, reaches a server that wants one.
+Injection sees only the first request on a TCP connection, so the bridge rewrites
+that head to `Connection: close` too: a keep-alive client just opens a new
+connection, which is a new first request, and none goes out without the token.
+
+**Trust boundary.** A bridge with a token lends that token's authority to every
+process on the machine that can open the loopback port: a loopback port has no
+peer authentication, and a local process that sends no `Authorization` gets the
+bridge's. That is the price of keeping the token out of the runner's own
+environment, and it is right only on a host whose local processes are already
+trusted with the runner. Pair it with a `--runner-only` ticket, so the token buys
+the runner endpoints and nothing more.
+
+**What the filter is built from.** The allow list is the server's route table
+(`server/src/main.rs` `handle`/`route`, `server/src/git.rs` `is_git_path`),
+narrowed to what a runner, its workers and git's helper call; the unit test
+`every_entry_is_a_route_the_server_has` pairs each with a route and lists the
+client-only routes that stay refused (`/mcp`, `/metrics`, `/runner/pools`,
+`/start`, `/wait`, `/result`, `/submit`, `/secrets/*`, `/git/import`).
+`transport.rs` drives a whole runner cycle through `Server::runner_only`. A path
+containing `%`, `\`, `..`, `//` or a control character is refused, as is a head
+that is not strictly CRLF-framed, so the filter and the server cannot read one
+request two ways. A head must arrive within 30s and a body may idle for at most
+120s, and a body over 1 GiB is refused (`413`).
+
+A `--url-file` that holds an `http://` URL is read once: restart `runnerd` if the
+bridge behind it is restarted on a different port (a `caos://` ticket is the
+stable form).
+
+This replaces the macOS tunnel LaunchAgents (`com.softmax.caos.tunnel` and the
+legacy `com.athena.caos-tunnel`): there is no separate process to supervise, and
+`scripts/install-macos-runner-app.sh` removes both on install.
+
 ## Remaining work
 
 1. **Only `caos-cli` installs the transport.** Anything else that talks to a

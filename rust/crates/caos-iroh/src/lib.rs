@@ -45,7 +45,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod bridge;
+pub mod filter;
 pub mod http;
+
+pub use bridge::LoopbackBridge;
 
 use iroh::endpoint::{presets, Connection, Incoming};
 /// The stream halves callers splice; re-exported so they need no iroh dependency
@@ -53,7 +57,7 @@ use iroh::endpoint::{presets, Connection, Incoming};
 pub use iroh::endpoint::{RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// The ALPN dumbpipe names, which is what makes a ticket from here a dumbpipe
@@ -202,6 +206,14 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// An id-only ticket for the endpoint a secret key names. For tests, and for
+    /// callers that hold a key and want the address a listener on it would have.
+    pub fn for_secret_bytes(secret: &[u8; 32]) -> Self {
+        Self {
+            addr: EndpointAddr::new(SecretKey::from_bytes(secret).public()),
+        }
+    }
+
     /// The `caos://<endpoint ticket>` form that lives in a git remote's URL.
     /// The part after the scheme is exactly the ticket `dumbpipe` prints.
     pub fn to_url(&self) -> String {
@@ -542,9 +554,28 @@ pub struct Server {
     /// `host:port` of the caos server's own HTTP listener. Every stream is a TCP
     /// connection to it.
     pub to: String,
+    /// Answer only the requests a runner needs, one per stream (see
+    /// [`filter`]). Off, a stream is a raw splice to `to`.
+    pub runner_only: bool,
 }
 
 impl Server {
+    /// A plain forwarder: every stream is a TCP connection to `to`.
+    pub fn new(to: impl Into<String>) -> Self {
+        Self {
+            to: to.into(),
+            runner_only: false,
+        }
+    }
+
+    /// A forwarder that only lets a runner's requests through.
+    pub fn runner_only(to: impl Into<String>) -> Self {
+        Self {
+            to: to.into(),
+            runner_only: true,
+        }
+    }
+
     /// Answer one connection's streams until the peer closes it.
     ///
     /// MANY STREAMS PER CONNECTION, each spawned: a client opens one per request
@@ -587,6 +618,9 @@ impl Server {
         if &hello != HELLO {
             return Err(format!("unexpected handshake {hello:?}, not `hello`"));
         }
+        if self.runner_only {
+            return self.answer_filtered(send, recv).await;
+        }
         let stream = match TcpStream::connect(&self.to).await {
             Ok(stream) => stream,
             Err(error) => {
@@ -607,6 +641,141 @@ impl Server {
         let (read, write) = stream.into_split();
         splice(send, recv, read, write).await
     }
+
+    /// `--runner-only`: ONE request per stream, checked before the backend sees it.
+    ///
+    /// Reads the request head, runs it through [`filter::admit`], and either
+    /// answers the refusal itself or connects, sends the rewritten head and
+    /// exactly `Content-Length` bytes of body, and splices the response back.
+    /// Bytes past the declared body are never forwarded, so a second request
+    /// pipelined behind the first cannot reach the backend unchecked.
+    async fn answer_filtered(
+        &self,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> Result<(), String> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        // ONE deadline for the whole head, not per read: a peer that dribbles a
+        // byte at a time must not be able to keep resetting it.
+        let deadline = tokio::time::Instant::now() + filter::HEAD_TIMEOUT;
+        let end = loop {
+            if let Some(end) = filter::head_end(&raw) {
+                break end;
+            }
+            if raw.len() > filter::MAX_HEAD {
+                let refusal = filter::Refusal {
+                    status: 431,
+                    reason: "Request Header Fields Too Large",
+                    message: "the request head is too large".to_string(),
+                };
+                return refuse(&mut send, &refusal).await;
+            }
+            // The TOKIO `read`, spelled out: the stream's inherent one has a
+            // different signature (see `http::read_more`).
+            let read = match tokio::time::timeout_at(
+                deadline,
+                AsyncReadExt::read(&mut recv, &mut buf),
+            )
+            .await
+            {
+                Ok(read) => read.map_err(|e| format!("reading the request head: {e}"))?,
+                Err(_) => {
+                    let refusal = filter::Refusal {
+                        status: 408,
+                        reason: "Request Timeout",
+                        message: "the request head did not arrive in time".to_string(),
+                    };
+                    return refuse(&mut send, &refusal).await;
+                }
+            };
+            match read {
+                // The peer finished before sending a whole head: nothing to answer.
+                0 => return Err("the stream ended inside a request head".to_string()),
+                read => raw.extend_from_slice(&buf[..read]),
+            }
+        };
+        let admitted = match filter::admit(&raw[..end]) {
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                eprintln!("caos-iroh: refused: {}", refusal.message);
+                return refuse(&mut send, &refusal).await;
+            }
+        };
+        let mut stream = match TcpStream::connect(&self.to).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                let message = format!("caos-iroh: connecting to {}: {error}\n", self.to);
+                eprintln!("{message}");
+                let refusal = filter::Refusal {
+                    status: 502,
+                    reason: "Bad Gateway",
+                    message: message.trim_end().to_string(),
+                };
+                return refuse(&mut send, &refusal).await;
+            }
+        };
+        stream
+            .write_all(&admitted.head)
+            .await
+            .map_err(|e| format!("writing the request head: {e}"))?;
+        // Body bytes that arrived with the head, capped at the declared length.
+        let already = &raw[end..];
+        let first = already.len().min(admitted.content_length);
+        stream
+            .write_all(&already[..first])
+            .await
+            .map_err(|e| format!("writing the request body: {e}"))?;
+        let remaining = (admitted.content_length - first) as u64;
+        let (mut backend_read, mut backend_write) = stream.into_split();
+        let up = async move {
+            // IDLE timeout per read, so a slow link carrying a big body is fine
+            // and a stream that goes quiet while a body is owed is dropped.
+            let mut left = remaining;
+            let mut chunk = vec![0u8; 64 * 1024];
+            while left > 0 {
+                let want = chunk.len().min(left as usize);
+                let read = tokio::time::timeout(
+                    filter::BODY_IDLE_TIMEOUT,
+                    AsyncReadExt::read(&mut recv, &mut chunk[..want]),
+                )
+                .await
+                .map_err(|_| "the request body went idle".to_string())?
+                .map_err(|e| format!("reading the request body: {e}"))?;
+                if read == 0 {
+                    return Err("the stream ended inside a request body".to_string());
+                }
+                backend_write
+                    .write_all(&chunk[..read])
+                    .await
+                    .map_err(|e| format!("copying the request body: {e}"))?;
+                left -= read as u64;
+            }
+            // The whole request is sent: end the backend's input so it answers.
+            backend_write
+                .shutdown()
+                .await
+                .map_err(|e| format!("closing the backend's input: {e}"))?;
+            Ok::<(), String>(())
+        };
+        let down = async move {
+            tokio::io::copy(&mut backend_read, &mut send)
+                .await
+                .map_err(|e| format!("copying the response: {e}"))?;
+            send.finish().map_err(|e| format!("finishing: {e}"))?;
+            Ok::<(), String>(())
+        };
+        tokio::try_join!(up, down).map(|_| ())
+    }
+}
+
+/// Answer a stream with a refusal and finish it.
+async fn refuse(send: &mut SendStream, refusal: &filter::Refusal) -> Result<(), String> {
+    send.write_all(&refusal.to_response())
+        .await
+        .map_err(|e| format!("writing the refusal: {e}"))?;
+    send.finish().map_err(|e| format!("finishing: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]

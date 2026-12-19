@@ -4,7 +4,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROLE=""
 REMOTE_HOST=""
+# http://host:port, or caos://<ticket> (runnerd bridges it itself).
 SERVER_URL="${CAOS_SERVER_URL:-http://127.0.0.1:19090}"
+# A file whose first line is that URL; wins over SERVER_URL when set.
+SERVER_URL_FILE="${CAOS_SERVER_URL_FILE:-}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 IPHONE_WORKER1_OID="${CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED:-}"
 IPHONE_UDID="${CAOS_MACOS_IPHONE_UDID:-}"
@@ -18,6 +21,9 @@ while [ $# -gt 0 ]; do
     --remote) REMOTE_HOST="${2:-}"; shift 2 ;;
     --remote=*) REMOTE_HOST="${1#*=}"; shift ;;
     --server-url) SERVER_URL="${2:-}"; shift 2 ;;
+    --server-url=*) SERVER_URL="${1#*=}"; shift ;;
+    --server-url-file) SERVER_URL_FILE="${2:-}"; shift 2 ;;
+    --server-url-file=*) SERVER_URL_FILE="${1#*=}"; shift ;;
     --identity) CODESIGN_IDENTITY="${2:-}"; shift 2 ;;
     --iphone-paired-worker1-oid) IPHONE_WORKER1_OID="${2:-}"; shift 2 ;;
     --iphone-paired-worker1-oid=*) IPHONE_WORKER1_OID="${1#*=}"; shift ;;
@@ -25,7 +31,7 @@ while [ $# -gt 0 ]; do
     --iphone-udid=*) IPHONE_UDID="${1#*=}"; shift ;;
     --skip-launchctl) SKIP_LAUNCHCTL=1; shift ;;
     *)
-      echo "usage: $0 --role <mini|macbook> [--remote <ssh-host>] [--iphone-paired-worker1-oid <40-hex>] [--iphone-udid <udid>] [--server-url <url>] [--identity <codesign-id>] [--skip-launchctl]" >&2
+      echo "usage: $0 --role <mini|macbook> [--remote <ssh-host>] [--iphone-paired-worker1-oid <40-hex>] [--iphone-udid <udid>] [--server-url <http-url|caos://ticket>] [--server-url-file <path>] [--identity <codesign-id>] [--skip-launchctl]" >&2
       exit 2
       ;;
   esac
@@ -124,10 +130,12 @@ import json, os, pathlib, plistlib, pwd, re, shutil, subprocess, sys, tempfile, 
 BUNDLE_ID = "com.softmax.caos.runner.macos"
 RUN_LABEL = "com.softmax.caos.runnerd"
 LEGACY_RUN_LABEL = "com.athena.caos-runnerd"
+# Labels of the tunnel LaunchAgent this installer REMOVES (see below); nothing
+# installs one.
 TUNNEL_LABEL = "com.softmax.caos.tunnel"
 LEGACY_TUNNEL_LABEL = "com.athena.caos-tunnel"
 
-role, server_url, iphone_oid, iphone_udid, override_preflight, skip_launchctl_s, tar_file, remove_tar_s = sys.argv[1:9]
+role, server_url, iphone_oid, iphone_udid, override_preflight, skip_launchctl_s, tar_file, remove_tar_s, server_url_file = sys.argv[1:10]
 skip_launchctl = skip_launchctl_s == "1"
 tar_path = pathlib.Path(tar_file)
 
@@ -255,6 +263,12 @@ try:
         "CAOS_SERVER_URL": server_url,
         "CAOS_RUNNER_TOKEN_FILE": str(token_file),
     }
+    # A server URL FILE, when one was asked for or is already installed. runnerd
+    # reads the URL (http:// or caos://<ticket>) from its first line and waits for
+    # it to appear, so whatever writes it need not start first.
+    url_file = server_url_file or existing_env.get("CAOS_SERVER_URL_FILE", "").strip()
+    if url_file:
+        env["CAOS_SERVER_URL_FILE"] = url_file
     gh_helper = home / ".hermes/bin/gh-installation.py"
     if gh_helper.is_file():
         env.update({
@@ -303,23 +317,16 @@ try:
     os.chmod(tmp, 0o644)
     os.replace(tmp, plist_path)
 
-    # Migrate legacy com.athena.caos-tunnel.plist -> com.softmax.caos.tunnel.plist if present.
-    legacy_tunnel = launch_dir / f"{LEGACY_TUNNEL_LABEL}.plist"
-    new_tunnel = launch_dir / f"{TUNNEL_LABEL}.plist"
-    if legacy_tunnel.is_file():
-        with legacy_tunnel.open("rb") as f:
-            tunnel_pl = plistlib.load(f)
-        tunnel_pl["Label"] = TUNNEL_LABEL
-        ttmp = new_tunnel.with_suffix(".plist.tmp")
-        with ttmp.open("wb") as f:
-            plistlib.dump(tunnel_pl, f, sort_keys=True)
-        os.chmod(ttmp, 0o644)
-        os.replace(ttmp, new_tunnel)
+    # There is no tunnel LaunchAgent any more: runnerd reaches a `caos://` server
+    # itself (a loopback bridge it owns, rust/crates/runnerd/src/server_url.rs), so
+    # a separate process holding a port open -- and the label that supervised it --
+    # is gone. Stop and delete both generations of it, so an upgrade does not leave
+    # an orphan fighting runnerd for the machine's relay connection.
+    for tunnel_label in (TUNNEL_LABEL, LEGACY_TUNNEL_LABEL):
+        tunnel_plist = launch_dir / f"{tunnel_label}.plist"
         if not skip_launchctl:
-            bootout_and_wait(gui_domain, LEGACY_TUNNEL_LABEL)
-        legacy_tunnel.unlink(missing_ok=True)
-        if not skip_launchctl:
-            bootstrap_service(gui_domain, TUNNEL_LABEL, new_tunnel)
+            bootout_and_wait(gui_domain, tunnel_label)
+        tunnel_plist.unlink(missing_ok=True)
 
     if not skip_launchctl:
         bootstrap_service(gui_domain, RUN_LABEL, plist_path)
@@ -338,10 +345,10 @@ if [ -n "$REMOTE_HOST" ]; then
   echo "==> Deploying signed CAOS Runner.app to remote host '$REMOTE_HOST' (--role $ROLE)..."
   REMOTE_TAR="/tmp/caos-runner-app.$$.tar.gz"
   scp -q "$STAGE_TAR" "${REMOTE_HOST}:${REMOTE_TAR}"
-  REMOTE_CMD="/usr/bin/python3 - $(printf '%q ' "$ROLE" "$SERVER_URL" "$IPHONE_WORKER1_OID" "$IPHONE_UDID" "$OVERRIDE_IPHONE_PREFLIGHT" "$SKIP_LAUNCHCTL" "$REMOTE_TAR" "1")"
+  REMOTE_CMD="/usr/bin/python3 - $(printf '%q ' "$ROLE" "$SERVER_URL" "$IPHONE_WORKER1_OID" "$IPHONE_UDID" "$OVERRIDE_IPHONE_PREFLIGHT" "$SKIP_LAUNCHCTL" "$REMOTE_TAR" "1" "$SERVER_URL_FILE")"
   run_target_installer_py | ssh "$REMOTE_HOST" "$REMOTE_CMD"
 else
   run_target_installer_py | /usr/bin/python3 - \
-    "$ROLE" "$SERVER_URL" "$IPHONE_WORKER1_OID" "$IPHONE_UDID" "$OVERRIDE_IPHONE_PREFLIGHT" "$SKIP_LAUNCHCTL" "$STAGE_TAR" "0"
+    "$ROLE" "$SERVER_URL" "$IPHONE_WORKER1_OID" "$IPHONE_UDID" "$OVERRIDE_IPHONE_PREFLIGHT" "$SKIP_LAUNCHCTL" "$STAGE_TAR" "0" "$SERVER_URL_FILE"
   codesign -dv --verbose=2 "$HOME/Applications/CAOS Runner.app" 2>&1 | grep -E '^(Executable|Identifier|TeamIdentifier|Authority|Runtime Version)' || true
 fi

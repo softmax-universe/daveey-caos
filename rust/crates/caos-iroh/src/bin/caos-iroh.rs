@@ -2,10 +2,18 @@
 //! by hand.
 //!
 //! ```text
-//! caos-iroh serve --state <dir> --to <host:port> --relay <url> [--port <n>]
+//! caos-iroh serve --state <dir> --to <host:port> --relay <url> [--port <n>] [--runner-only]
+//! caos-iroh listen <url> [--port <n>] [--bearer-file <path>] [--url-file <path>]
 //! caos-iroh ticket --state <dir>
 //! caos-iroh pipe <url>
 //! ```
+//!
+//! `serve --runner-only` is the ticket for a runner on another machine: each
+//! stream is ONE HTTP/1.1 request, checked against the paths a runner and its
+//! workers use (see `caos_iroh::filter`) and refused with a 403 otherwise, so the
+//! ticket does not reach `/mcp` or `/secrets/push`. `listen` is its other end: a
+//! loopback port that forwards to a ticket (a `caos_iroh::LoopbackBridge`), for
+//! a program that can dial `http://127.0.0.1:<port>` and nothing else.
 //!
 //! `serve` runs beside a caos server — as a member of the stack group, so it
 //! shares the server's lifetime and its log directory. It speaks dumbpipe's
@@ -29,7 +37,9 @@ use iroh::SecretKey;
 const USAGE: &str = "\
 usage:
   caos-iroh serve --state <dir> --to <host:port> --relay <url>
-                  [--port <n>] [--advertise <host:port> ...]
+                  [--port <n>] [--advertise <host:port> ...] [--runner-only]
+  caos-iroh listen <caos://ticket> [--port <n>] [--bearer-file <path>]
+                   [--url-file <path>]
   caos-iroh ticket --state <dir>
   caos-iroh pipe <url>
   caos-iroh probe <url> [seconds]
@@ -44,6 +54,17 @@ usage:
           --advertise REPLACES the addresses it finds for itself with ones it
           cannot discover — a published container port, say. Repeatable; it
           never removes the relays, so a client always has a way in.
+          --runner-only answers ONE HTTP/1.1 request per stream and only the
+          paths a runner and its workers use (/runner/*, /object, /ref, /run,
+          /eval, /status, /sub-run, /trace/*, git smart HTTP); anything else
+          is a 403 and never reaches the server. Mint a ticket for a runner
+          host with it, so that host cannot reach /mcp or /secrets/push.
+  listen  bind a loopback port (default: any free one) and forward every
+          connection to the ticket, so a program that only dials
+          http://127.0.0.1:<port> reaches the server. --bearer-file adds
+          `Authorization: Bearer <contents>` to requests that carry none.
+          --url-file writes the bridge's http:// URL there once it is bound
+          (0600), for whatever is waiting on it. Runs until killed.
   ticket  print the ticket, for handing to a client.
   probe   report how a client reaches that server, once a second: a RELAY path
           costs a round trip to the relay on every request.
@@ -64,6 +85,10 @@ async fn run() -> Result<(), String> {
     match args.next().as_deref() {
         Some("serve") => serve(Options::parse(args)?).await,
         Some("ticket") => ticket(Options::parse(args)?),
+        Some("listen") => {
+            let url = args.next().ok_or_else(|| USAGE.to_string())?;
+            listen(&url, ListenOptions::parse(args)?).await
+        }
         Some("probe") => {
             let url = args.next().ok_or_else(|| USAGE.to_string())?;
             let seconds = match args.next() {
@@ -95,6 +120,8 @@ struct Options {
     /// The relay clients reach this endpoint through. Required for `serve`; see
     /// `caos_iroh::endpoint_builder` for why it has no default.
     relay: Option<iroh::RelayUrl>,
+    /// `serve --runner-only`: answer only a runner's requests, one per stream.
+    runner_only: bool,
 }
 
 impl Options {
@@ -109,6 +136,7 @@ impl Options {
             match arg.as_str() {
                 "--state" => options.state = Some(value()?.into()),
                 "--to" => options.to = Some(value()?),
+                "--runner-only" => options.runner_only = true,
                 "--relay" => {
                     let raw = value()?;
                     let url = raw
@@ -261,11 +289,14 @@ fn mint_ticket(
 
 async fn serve(options: Options) -> Result<(), String> {
     let key = options.identity()?;
-    let server = Arc::new(Server {
-        to: options
-            .to
-            .clone()
-            .ok_or_else(|| format!("--to is required\n{USAGE}"))?,
+    let to = options
+        .to
+        .clone()
+        .ok_or_else(|| format!("--to is required\n{USAGE}"))?;
+    let server = Arc::new(if options.runner_only {
+        Server::runner_only(to)
+    } else {
+        Server::new(to)
     });
     let (endpoint, relay) = bind_endpoint(&options, key, ALPN).await?;
     let (ticket, direct, relays) = mint_ticket(&options, &endpoint, relay)?;
@@ -273,7 +304,16 @@ async fn serve(options: Options) -> Result<(), String> {
     // two differ, and the ticket's set is the one clients act on. An empty one
     // means every client is relayed wherever it sits — worth saying out loud,
     // because the only other symptom is that everything is slow.
-    eprintln!("caos-iroh: serving {} as {}", server.to, endpoint.addr().id);
+    eprintln!(
+        "caos-iroh: serving {} as {}{}",
+        server.to,
+        endpoint.addr().id,
+        if server.runner_only {
+            " (runner-only: one request per stream, runner paths only)"
+        } else {
+            ""
+        }
+    );
     if direct.is_empty() {
         eprintln!("caos-iroh: ticket has no direct addresses — every client will be relayed");
     } else {
@@ -329,6 +369,75 @@ fn ticket(options: Options) -> Result<(), String> {
         addr: iroh::EndpointAddr::new(key.public()),
     };
     println!("{}", ticket.to_url());
+    Ok(())
+}
+
+/// Flags for `listen`.
+#[derive(Default)]
+struct ListenOptions {
+    /// Loopback port; 0 asks the kernel.
+    port: u16,
+    /// A file holding the bearer token to inject into requests that carry none.
+    bearer_file: Option<PathBuf>,
+    /// Where to write the bridge's `http://` URL once it is bound.
+    url_file: Option<PathBuf>,
+}
+
+impl ListenOptions {
+    fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut options = ListenOptions::default();
+        let mut args = args;
+        while let Some(arg) = args.next() {
+            let mut value = || {
+                args.next()
+                    .ok_or_else(|| format!("{arg} needs a value\n{USAGE}"))
+            };
+            match arg.as_str() {
+                "--port" => {
+                    let raw = value()?;
+                    options.port = raw
+                        .parse()
+                        .map_err(|error| format!("--port {raw:?}: {error}\n{USAGE}"))?;
+                }
+                "--bearer-file" => options.bearer_file = Some(value()?.into()),
+                "--url-file" => options.url_file = Some(value()?.into()),
+                other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// `listen <url>`: a loopback port that is the ticket, until killed.
+///
+/// The bearer token is read from a FILE, never an argument, so it does not show
+/// in `ps`; and read once, at start, so a rotated token needs a restart (which
+/// launchd or the stack supervisor does for a process that exits).
+async fn listen(url: &str, options: ListenOptions) -> Result<(), String> {
+    let ticket = Ticket::parse(url)?;
+    let bearer = match &options.bearer_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let token = text.trim().to_string();
+            if token.is_empty() {
+                return Err(format!("{} is empty", path.display()));
+            }
+            Some(token)
+        }
+        None => None,
+    };
+    let bridge = caos_iroh::LoopbackBridge::bind(ticket, options.port, bearer).await?;
+    let bridge_url = bridge.url();
+    // WRITTEN AFTER THE BIND, so whatever waits on the file finds a port that is
+    // already accepting. 0600 and replaced, like the ticket file.
+    if let Some(path) = &options.url_file {
+        caos_iroh::write_private(path, &format!("{bridge_url}\n"), true)?;
+    }
+    eprintln!("caos-iroh: listening on {bridge_url}");
+    // The accept loop runs on the runtime; this just keeps the process alive.
+    std::future::pending::<()>().await;
+    drop(bridge);
     Ok(())
 }
 
