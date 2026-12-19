@@ -3430,10 +3430,11 @@ mod darwin {
                 let config = Arc::clone(&config);
                 let profile = profile.clone();
                 let registry = Arc::clone(&registry);
+                let poll_err = Arc::clone(&last_poll_error);
                 let id = slot_id;
                 slot_id += 1;
                 handles.push(std::thread::spawn(move || {
-                    slot_loop(&config, &profile, id, &registry);
+                    slot_loop(&config, &profile, id, &registry, &poll_err);
                 }));
             }
         }
