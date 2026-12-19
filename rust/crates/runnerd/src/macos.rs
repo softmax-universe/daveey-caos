@@ -3403,21 +3403,7 @@ mod darwin {
                 config: Arc::clone(&config),
                 registry: Arc::clone(&registry),
                 started_at_unix: unix_now(),
-                last_poll_error: Mutex::new(None),
-            });
-            // `ControlContext` owns its own cell; mirror slot-loop errors into it.
-            let mirror_ctx = Arc::clone(&ctx);
-            let mirror_src = Arc::clone(&last_poll_error);
-            std::thread::spawn(move || loop {
-                if SHUTTING_DOWN.load(Ordering::Acquire) {
-                    return;
-                }
-                let cur = mirror_src.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                *mirror_ctx
-                    .last_poll_error
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = cur;
-                std::thread::sleep(Duration::from_millis(250));
+                last_poll_error: Arc::clone(&last_poll_error),
             });
             spawn_control_server(listener, ctx);
             eprintln!("caos-runnerd: control socket at {sock}");
