@@ -601,6 +601,7 @@ private func cmdPress(args: [String]) -> Never {
         default: reader.unknown(a)
         }
     }
+    requireAXActionsAllowed(command: "press")
     let (appQuery, matches) = requireRunningApps(appSpec, command: "press")
     guard let needle = titleQuery?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !needle.isEmpty else {
         failJSON("press requires --title <substring>")
