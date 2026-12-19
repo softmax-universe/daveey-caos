@@ -68,7 +68,11 @@ impl LoopbackBridge {
     /// Like [`bind`](Self::bind), but over a client the caller has already
     /// connected -- for a caller (a test) that dials on an endpoint of its own
     /// rather than the one `Client::connect` builds.
-    pub async fn bind_on(client: Client, port: u16, bearer: Option<String>) -> Result<Self, String> {
+    pub async fn bind_on(
+        client: Client,
+        port: u16,
+        bearer: Option<String>,
+    ) -> Result<Self, String> {
         let cell = OnceCell::new();
         let _ = cell.set(client);
         Self::bind_with(Dialer::Connected(Arc::new(cell)), port, bearer).await
