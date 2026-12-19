@@ -297,3 +297,200 @@ async fn a_chunked_response_completes_without_the_server_closing() {
     assert_eq!(response.status, 200);
     assert_eq!(response.body, b"hello over a ticket");
 }
+
+/// A backend that records the raw bytes of every connection it is given, then
+/// answers `200` with a fixed body. The record is how the runner-only tests tell
+/// what REACHED the backend, which is the whole question for a filter.
+async fn recording_http_server() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the recording server");
+    let addr = listener.local_addr().expect("local addr").to_string();
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let record = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let record = record.clone();
+            tokio::spawn(async move {
+                // Read until the peer ends its half (the filter does, after the
+                // body) or the head plus declared body has arrived.
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            let text = String::from_utf8_lossy(&raw).into_owned();
+                            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                                let want = head
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if body.len() >= want {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                record
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).into_owned());
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+async fn one_request(client: &Client, request: &[u8]) -> String {
+    let (mut send, mut recv) = client.open().await.expect("open a stream");
+    send.write_all(request).await.expect("write the request");
+    send.finish().expect("finish");
+    let mut answer = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        recv.read_to_end(1 << 20).await.map(|bytes| answer = bytes),
+    )
+    .await
+    .expect("the filter answers")
+    .ok();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// `--runner-only`: a runner's request is forwarded, with `Connection: close`.
+#[tokio::test]
+async fn runner_only_forwards_an_allowed_request() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener_with(Server::runner_only(to)).await;
+    let client = client_for(&fixture.ticket).await;
+
+    let answer = one_request(
+        &client,
+        b"POST /runner/poll HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\
+          Content-Length: 2\r\n\r\n{}",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].starts_with("POST /runner/poll HTTP/1.1\r\n"), "{}", seen[0]);
+    assert!(seen[0].contains("Connection: close\r\n"), "{}", seen[0]);
+    assert!(!seen[0].contains("keep-alive"), "{}", seen[0]);
+    assert!(seen[0].ends_with("\r\n\r\n{}"), "{}", seen[0]);
+}
+
+/// `--runner-only`: a client-only path is answered 403 by the listener and the
+/// backend never sees it.
+#[tokio::test]
+async fn runner_only_refuses_a_client_path_without_reaching_the_backend() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener_with(Server::runner_only(to)).await;
+    let client = client_for(&fixture.ticket).await;
+
+    for path in ["/mcp", "/secrets/push", "/submit"] {
+        let request = format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+        let answer = one_request(&client, request.as_bytes()).await;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{path}: {answer}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "the backend was reached");
+}
+
+/// `--runner-only`: a second request pipelined behind an allowed one is not
+/// forwarded -- it is the smuggling shape the single-request rule exists for.
+#[tokio::test]
+async fn runner_only_does_not_forward_a_pipelined_second_request() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener_with(Server::runner_only(to)).await;
+    let client = client_for(&fixture.ticket).await;
+
+    let answer = one_request(
+        &client,
+        b"POST /runner/result HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}\
+          POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(!seen[0].contains("/mcp"), "{}", seen[0]);
+}
+
+/// `--runner-only`: a chunked request body is refused, because the filter frames
+/// a body by `Content-Length` alone.
+#[tokio::test]
+async fn runner_only_refuses_a_chunked_body() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener_with(Server::runner_only(to)).await;
+    let client = client_for(&fixture.ticket).await;
+
+    let answer = one_request(
+        &client,
+        b"POST /object/ HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n\
+          0\r\n\r\n",
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 411"), "{answer}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// `--runner-only`: a large body is carried in full, in order.
+#[tokio::test]
+async fn runner_only_carries_a_large_body() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener_with(Server::runner_only(to)).await;
+    let client = client_for(&fixture.ticket).await;
+
+    const SIZE: usize = 512 * 1024;
+    let mut request = format!(
+        "POST /object/ HTTP/1.1\r\nHost: x\r\nContent-Length: {SIZE}\r\n\r\n"
+    )
+    .into_bytes();
+    request.extend(std::iter::repeat_n(b'z', SIZE));
+    let answer = one_request(&client, &request).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].matches('z').count(), SIZE);
+}
+
+/// The bridge: a plain HTTP client on a loopback port reaches the server through
+/// the ticket, and `Authorization: Bearer` is added when the caller sent none.
+#[tokio::test]
+async fn a_loopback_bridge_carries_http_and_injects_the_bearer() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener(to).await;
+    let bridge = caos_iroh::LoopbackBridge::bind(fixture.ticket.clone(), 0, Some("sekrit".into()))
+        .await
+        .expect("bind the bridge");
+
+    let mut socket = tokio::net::TcpStream::connect(bridge.addr())
+        .await
+        .expect("connect to the bridge");
+    socket
+        .write_all(b"POST /runner/poll HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}")
+        .await
+        .expect("write");
+    let mut answer = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        socket.read_to_string(&mut answer),
+    )
+    .await
+    .expect("the bridge answers")
+    .expect("read");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("Authorization: Bearer sekrit\r\n"), "{}", seen[0]);
+    assert!(seen[0].ends_with("\r\n\r\n{}"), "{}", seen[0]);
+    assert!(bridge.url().starts_with("http://127.0.0.1:"));
+}
