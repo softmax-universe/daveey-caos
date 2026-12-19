@@ -2764,6 +2764,11 @@ mod darwin {
                     Err(e) => break Err(e),
                 }
             };
+            // `request_cancel` SIGTERMs the group itself, so the child can exit before
+            // this loop ever observes the flag: the registry flag is the truth.
+            if !timed_out && !SHUTTING_DOWN.load(Ordering::Acquire) {
+                cancelled = cancelled || registry.is_cancel_requested(slot_id);
+            }
             // Sweep and drain any remaining descendants in `pgid` immediately so inherited
             // pipe FDs and SQLite/build.db vnodes close before slot release.
             kill_and_drain_pgid(pgid);
