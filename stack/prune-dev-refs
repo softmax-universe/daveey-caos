@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# stack/prune-dev-refs <git-dir> [--alone] — drop the refs a dev stack's runs
+# stack/prune-dev-refs <git-dir> [--alone|--pack-only] — drop the refs a dev stack's runs
 # leave behind in the shared dev repo.
 #
 # EVERY PUSH PAYS FOR EVERY REF. receive-pack advertises the whole ref list and
