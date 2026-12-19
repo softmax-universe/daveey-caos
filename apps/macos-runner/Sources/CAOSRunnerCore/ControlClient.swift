@@ -14,7 +14,8 @@ public enum ControlRequest: Equatable, Sendable {
         case .snapshot:
             return ["cmd": "snapshot"]
         case let .setPause(profile, paused):
-            return ["cmd": "set_pause", "profile": profile as Any? ?? NSNull(), "paused": paused]
+            let target: Any = profile.map { $0 as Any } ?? NSNull()
+            return ["cmd": "set_pause", "profile": target, "paused": paused]
         case let .cancelSlot(slotID):
             return ["cmd": "cancel_slot", "slot_id": slotID]
         case .clearCache:
