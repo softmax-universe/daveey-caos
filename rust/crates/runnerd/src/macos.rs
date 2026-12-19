@@ -3849,6 +3849,7 @@ mod darwin {
             assert_eq!(call("not json")["ok"], false);
             registry.remove_slot(5);
             let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_dir_all(&sock_dir);
         }
 
         #[test]
