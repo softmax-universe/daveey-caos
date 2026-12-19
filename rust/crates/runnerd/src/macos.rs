@@ -2779,12 +2779,20 @@ mod darwin {
         job: &MacosJob,
         registry: &SlotRegistry,
     ) -> bool {
-        if !registry.register_or_requeue(slot_id) {
+        let outcome = registry.register_or_requeue(slot_id, &profile.name, &job.arg_tree, &job.nonce);
+        if outcome != RegisterOutcome::Registered {
+            let why = if outcome == RegisterOutcome::RequeuePaused {
+                "paused"
+            } else {
+                "shutdown"
+            };
             if let Err(e) = post_requeue(config, &job.arg_tree, &job.nonce) {
-                eprintln!("runnerd slot {slot_id}: shutdown requeue failed: {e}");
+                eprintln!("runnerd slot {slot_id}: {why} requeue failed: {e}");
             }
             registry.finish_early_requeue();
-            return false;
+            // Only shutdown ends the slot thread; a pause keeps it alive so it
+            // parks on the pause Condvar and resumes with full capacity.
+            return outcome == RegisterOutcome::RequeuePaused;
         }
 
         eprintln!(
