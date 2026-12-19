@@ -2837,11 +2837,20 @@ mod darwin {
             false
         };
 
-        let fail_early = |msg: String| -> bool {
+        let fail_early_as = |msg: String, outcome: RunOutcome| -> bool {
             remove_dir_all_force(&job_dir);
-            registry.remove_slot(slot_id);
+            registry.finish_slot(slot_id, None, outcome, &msg);
             let _ = post_macos_failure(config, job, &msg, "");
             true
+        };
+        let fail_early = |msg: String| -> bool { fail_early_as(msg, RunOutcome::Failed) };
+
+        // A `cancel_slot` during `auth` / `fetch` settles the nonce as failed
+        // (never requeued: that would re-dispatch the cancelled job).
+        let cancelled_early = |consumed_tag: Option<[u8; 32]>| -> bool {
+            unrecord_auth_tag(config, consumed_tag);
+            eprintln!("runnerd slot {slot_id}: arg_tree {}: cancelled by user", job.arg_tree);
+            fail_early_as("cancelled by user".to_string(), RunOutcome::Cancelled)
         };
 
         let consumed_auth_tag = match verify_job_host_auth_with(
