@@ -191,33 +191,6 @@ fn sweep_temporaries_older_than(objects: &Path, grace: std::time::Duration) -> u
     removed
 }
 
-/// Flush every pending write on the filesystem holding `path`: one flush for a
-/// whole batch, instead of one per object.
-fn sync_filesystem(path: &Path) -> io::Result<()> {
-    let file = File::open(path)?;
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        extern "C" {
-            // libc, resolved against what std already links.
-            fn syncfs(fd: std::ffi::c_int) -> std::ffi::c_int;
-        }
-        if unsafe { syncfs(file.as_raw_fd()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        extern "C" {
-            fn sync();
-        }
-        drop(file);
-        unsafe { sync() };
-        Ok(())
-    }
-}
-
 /// The objects `data` references that must be stored before it: a tree's
 /// entries (gitlinks excepted: they name separate histories), a commit's tree
 /// and parents, a tag's target.
