@@ -122,7 +122,13 @@
 #                             service a remote runner and its workers use, each
 #                             with its own key and ticket under
 #                             $CAOS_STACK_STATE/iroh-runner/<service>:
-#                               server    UDP 11205 -> the server (:80)
+#                               server    UDP 11205 -> the server (:80),
+#                                         --runner-only: ONE HTTP request per
+#                                         stream, runner paths only (/runner/*,
+#                                         /object, /ref, /run, /eval, /status,
+#                                         /sub-run, /trace/*, git smart HTTP);
+#                                         /mcp, /secrets/* and the rest are a
+#                                         403 that never reaches the server
 #                               registry  UDP 11206 -> the registry (:5000)
 #                               redis     UDP 11207 -> redis
 #                             Advertised at CAOS_STACK_IROH_ADVERTISE's hosts on
