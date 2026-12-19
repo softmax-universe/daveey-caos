@@ -46,6 +46,35 @@ subjects() { git log --format=%s "$1" | tr '\n' ' '; }
 
 stamp="$(date +%s)-$$"
 
+# SESSION REFS THIS TEST MAKES ARE DELETED ON EXIT (design/suite-speed/NOTES.md,
+# Night 2, "session refs"): every prompt creates a session head ref and a
+# creator membership ref on the shared dev server's repo, and nothing else
+# removes them. Only the sessions THIS worker generated are named here, by
+# their hex key, so a real session sharing the stack is never touched. Best
+# effort: a failed cleanup must not fail (or mask the failure of) the test.
+# $a $f $b $g $o $p are the session ids the script below assigns (each is
+# recorded as cc/<id>); $y is never recorded, so it is not swept.
+cleanup_session_refs() {
+  local s k ref refs=() ids=()
+  for s in a f b g o p; do
+    [ -n "${!s:-}" ] && ids+=("${!s}")
+  done
+  [ ${#ids[@]} -gt 0 ] || return 0
+  for s in "${ids[@]}"; do
+    k=$(printf 'cc/%s' "$s" | od -An -tx1 | tr -d ' \n')
+    while read -r _ ref; do
+      [ -n "$ref" ] && refs+=("$ref")
+    done < <(git ls-remote --refs caos \
+      "refs/caos/v4/sessions/$k/*" "refs/caos/v4/users/*/sessions/*/$k" 2>/dev/null || true)
+  done
+  [ ${#refs[@]} -gt 0 ] || return 0
+  git push -q caos --delete "${refs[@]}" >/dev/null 2>&1 || true
+}
+on_exit() {
+  cleanup_session_refs
+}
+trap on_exit EXIT
+
 echo "== a finished session to pick up ==" >&2
 a="resume-a-$stamp"
 prompt "$a" "first prompt of the original" >/dev/null
