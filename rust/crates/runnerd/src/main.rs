@@ -26,7 +26,10 @@
 //! entrypoint/command.
 //!
 //! Configuration (env): `CAOS_SERVER_URL` (default `http://caos-server`; also
-//! injected into the containers), `CAOS_RUNNER_TOKEN` (bearer token, if the
+//! injected into the containers; under `--backend=macos` it may instead be a
+//! `caos://<ticket>`, served to workers as a loopback URL by an in-process
+//! bridge, or be read from the file `CAOS_SERVER_URL_FILE` names -- see
+//! `server_url`), `CAOS_RUNNER_TOKEN` (bearer token, if the
 //! server requires one), `CAOS_RUNNER_SLOTS` (default 8), `CAOS_DOCKER_NETWORK`
 //! (default `caos-net`), `CAOS_DOCKER_BIN` (default `docker`),
 //! `CAOS_DOCKER_ARGS` (global flags before `run`, e.g.
