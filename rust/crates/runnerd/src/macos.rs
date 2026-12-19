@@ -1921,6 +1921,7 @@ mod darwin {
     }
 
     impl SlotRegistry {
+        #[cfg(test)]
         pub(super) fn new() -> Self {
             Self::with_pause(PauseState::default())
         }
