@@ -467,9 +467,15 @@ async fn runner_only_carries_a_large_body() {
 async fn a_loopback_bridge_carries_http_and_injects_the_bearer() {
     let (to, seen) = recording_http_server().await;
     let fixture = listener(to).await;
-    let bridge = caos_iroh::LoopbackBridge::bind(fixture.ticket.clone(), 0, Some("sekrit".into()))
-        .await
-        .expect("bind the bridge");
+    // On the relay-less client the other tests use: `LoopbackBridge::bind` dials
+    // with `Client::connect`, which wants the OS trust store.
+    let bridge = caos_iroh::LoopbackBridge::bind_on(
+        client_for(&fixture.ticket).await,
+        0,
+        Some("sekrit".into()),
+    )
+    .await
+    .expect("bind the bridge");
 
     let mut socket = tokio::net::TcpStream::connect(bridge.addr())
         .await
