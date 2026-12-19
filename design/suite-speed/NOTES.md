@@ -132,6 +132,20 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
 - Go stages: `go run` compiles+links in every fresh container, ~0.5s idle per
   Go job (exec of the built binary: 3ms). Build each Go tool once, as
   std/rustc does for Rust tools.
+  **Started (night 3):** `std/go-runtime` is a toolchain-free, non-resident
+  image (git, coreutils, bash, CA certs, no `/worker`); a tool's expression is
+  `std/go-build` -> `std/image-with-worker` onto it, so the program is compiled
+  once per source edit and a job execs it. Migrated first, by frequency:
+  `tree-map` and `rgrep/level` (one job per directory per grep, plus joins:
+  the bulk of the 684 Go runs) and `move-sed`. A migrated tool must not need
+  the `go` toolchain at run time, and must not read `worker1` (there is none;
+  tree-map's `self` now only carries `worker1` when it has one).
+  Not yet migrated: the git tools (`stack-*`, `ci-status`, `import-source`,
+  `publish-source`, `create-squashed-stack`) and `github`, which hold or reach
+  the `github-token` grant (a grant is a test on the tool's tree, so moving
+  them changes what a reader must approve: do those together with a
+  `secrets-push`), and the test workers, which are scripts curried onto
+  `std/go` by their `.caos-expr`.
 - Edit loop: a new caos binary -> new cache namespace -> every Rust std tool
   (llm-step, llm-call, file tools, bash-tool...) rebuilt from unchanged
   sources, ~20s each. A test naming several waited for them one at a time:

@@ -141,6 +141,7 @@ property of the container. A tool that has to fetch something can.
 | `git-runner` | An opt-in git runtime for compiled workers, for the one thing caos has no verb for. |
 | `llm-step-runtime` | The resident image `llm-step` runs on: git and CA certificates, and no worker of its own. |
 | `go-build` | Compile a Go worker (one file, or a directory) inside the `go` prelude module and return the static binary alone, for `image-with-worker`. What rustc's `--output=binary` is for Rust. |
+| `go-runtime` | The non-resident image a compiled Go worker is baked onto (`image-with-worker`): git, coreutils, bash and CA certificates, no Go toolchain and no `/worker`. A job on it execs a prebuilt binary (~3ms) where a script on `go` pays `go run` (~0.5s). `move-sed`, `tree-map` and `rgrep/level` are built this way. |
 | `image-with-worker` | Put a compiled worker into an image, as a layer of it, where a worker must not be an argument. |
 | `llm-step` | The agent harness: one turn of a session, and the registry of tools it offers a model. It calls no model itself: every round is a request to a model worker, `model-http` unless its caller binds `model-request`. |
 | `model-http` | The model as a worker: takes a Messages API request body as `message`, posts it and returns the response. Resident, keyed by the session, and the image the `anthropic-api-key` secret is granted to. |

@@ -106,7 +106,14 @@ func forwarded() []string {
 // self is this tree-map, rebound to what the next position needs. `base` is the
 // IMAGE, not this job's ArgTree, so nothing carries over unless it is named.
 func self(extra ...string) string {
-	a := []string{"curry", "--base:@=" + args + "/base", "--worker1:@=" + args + "/worker1", "--run:@=" + args + "/run"}
+	a := []string{"curry", "--base:@=" + args + "/base"}
+	// A tree-map that is a script on an interpreter image has a `worker1`; a
+	// compiled one (std/go-build baked onto std/go-runtime) IS its image and
+	// has none, so there is nothing to carry.
+	if w.Exists(args + "/worker1") {
+		a = append(a, "--worker1:@="+args+"/worker1")
+	}
+	a = append(a, "--run:@="+args+"/run")
 	return w.Caos(append(append(a, forwarded()...), extra...)...)
 }
 

@@ -30,7 +30,8 @@ func next(stage string) string {
 	return w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
 		"--stage="+stage, "--test-salt:@=/cas/args/test-salt",
 		"--go-build:@=/cas/args/go-build", "--image-with-worker:@=/cas/args/image-with-worker",
-		"--runtime:@=/cas/args/runtime", "--greeter:@=/cas/args/greeter", "--multi:@=/cas/args/multi")
+		"--runtime:@=/cas/args/runtime", "--go-runtime:@=/cas/args/go-runtime",
+		"--greeter:@=/cas/args/greeter", "--multi:@=/cas/args/multi")
 }
 
 // then runs a request and checks it in stage `stage`.
@@ -84,6 +85,29 @@ func main() {
 			got := w.Read("/cas/args/result")
 			w.True(got == "hello, caos, from a compiled Go worker\n", "the baked worker answered %q", got)
 			w.Step("ok: the binary is the image's worker")
+
+			// The same binary on std/go-runtime, the non-resident image the
+			// std tools are baked onto (move-sed, tree-map, rgrep/level): it has
+			// no Go toolchain and no /worker of its own. (This stage's own
+			// `result` is the baked image's answer, so build the binary again:
+			// the memoized build is a hit.)
+			w.Step("build it again, for std/go-runtime")
+			build("/cas/args/greeter", "rebuilt")
+
+		case "rebuilt":
+			binary := built()
+			w.Step("bake it onto std/go-runtime")
+			then("baked-go", w.Caos("prepare-request", "--base:@=/cas/args/image-with-worker",
+				"--image:@=/cas/args/go-runtime", "--worker:@="+binary))
+
+		case "baked-go":
+			w.Step("run the image baked onto std/go-runtime")
+			then("ran-go", w.Caos("prepare-request", "--base:@=/cas/args/result", "--name=runtime"))
+
+		case "ran-go":
+			got := w.Read("/cas/args/result")
+			w.True(got == "hello, runtime, from a compiled Go worker\n", "the worker on go-runtime answered %q", got)
+			w.Step("ok: the binary runs on std/go-runtime")
 
 			w.Step("build a directory")
 			build("/cas/args/multi", "multi")
