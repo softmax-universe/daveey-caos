@@ -57,7 +57,12 @@
     --log-driver none (run11): phase 386, noise.
     --transient-store + runroot on /dev/shm: hand test under load run+rm 1-2.5s -> 0.3-0.5s. run12 testing.
 20. session-protocol compiled 18x per suite (183s CPU) via per-crate decomposition. Wall time small. Left.
-21. 6617 loose refs, no packed-refs; connectivity check 0.45s -> 0.3s if packed. Not done.
+21. 6617 loose refs, no packed-refs; connectivity check 0.45s -> 0.3s if packed.
+    `stack/prune-dev-refs` now always finishes with `git pack-refs --all` (before, only
+    `--alone` did, so the common non-alone bring-up left every ref loose), rejects
+    unknown flags with a usage error (exit 2), and has `--pack-only`, which drops
+    nothing and only packs. Script-only: no background loop in dev/stack-up (a loop
+    would inherit the flock fd and needs its own care) and no Go test yet.
 
 ## Probes (probes/)
 - runsuite.sh: `CAOS_PROBE_DIR=<dir> probes/runsuite.sh <name> [caos-test args]` — salted cold run + samplers.
