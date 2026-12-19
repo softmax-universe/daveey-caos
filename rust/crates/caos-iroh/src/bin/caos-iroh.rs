@@ -109,6 +109,8 @@ struct Options {
     /// The relay clients reach this endpoint through. Required for `serve`; see
     /// `caos_iroh::endpoint_builder` for why it has no default.
     relay: Option<iroh::RelayUrl>,
+    /// `serve --runner-only`: answer only a runner's requests, one per stream.
+    runner_only: bool,
 }
 
 impl Options {
