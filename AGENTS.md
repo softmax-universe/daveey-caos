@@ -511,4 +511,5 @@ concurrency.
   background-task identifiers, and `OSLog` subsystems in CAOS runners and tools
   live under `com.softmax.caos.<component>` (for example,
   `com.softmax.caos.runner.macos`, `com.softmax.caos.runner.ios`,
-  `com.softmax.caos.runnerd`, `com.softmax.caos.tunnel`).
+  `com.softmax.caos.runnerd`). There is no tunnel LaunchAgent: `runnerd
+  --backend=macos` bridges a `caos://` server itself.
