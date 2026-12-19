@@ -202,6 +202,7 @@ private func activeScreensJSON() -> [[String: Any]] {
 
 // MARK: - Subcommands
 
+
 private func cmdStatus(args: [String]) -> Never {
     var prompt = false
     for arg in args {
