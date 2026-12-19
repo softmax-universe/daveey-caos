@@ -227,7 +227,7 @@ public struct LeafProcess: Equatable, Sendable {
         guard fields.count == 4,
             let pid = Int32(fields[0]), let cpu = Double(fields[1]), let rss = UInt64(fields[2])
         else { return nil }
-        return ProcessInfo2(
+        return LeafProcess(
             pid: pid, cpuPercent: cpu, rssKB: rss,
             command: fields[3].trimmingCharacters(in: .whitespaces))
     }
