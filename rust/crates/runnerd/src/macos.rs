@@ -3750,7 +3750,7 @@ mod darwin {
 
             // 3. Cross-slot `< 8 GiB` purge evicts idle slot-1 (not active slot-2) and recreates
             //    0700 subdirectories in slot-1 so symlinks never dangle.
-            assert!(registry.register_or_requeue(2));
+            assert!(reg_slot(&registry, 2));
             let slot1 = slot_cache_dir_for(&canon_cache, 1);
             let slot2 = slot_cache_dir_for(&canon_cache, 2);
             ensure_slot_cache_dirs(&slot1).unwrap();
