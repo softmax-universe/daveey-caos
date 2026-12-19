@@ -42,7 +42,7 @@ async fn listener_with(server: Server) -> Fixture {
         .await
         .expect("bind the listener");
     let bound = *endpoint.bound_sockets().first().expect("a bound socket");
-    let server = Arc::new(Server { to });
+    let server = Arc::new(server);
     let accepting = endpoint.clone();
     tokio::spawn(async move {
         while let Some(incoming) = accepting.accept().await {
