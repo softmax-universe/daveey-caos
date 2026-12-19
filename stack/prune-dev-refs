@@ -76,6 +76,8 @@ fi
 # only if unchanged since), so a concurrent push either lands before and is
 # packed, or after and stays loose. Readers see the ref in one place or the
 # other. `--all` is what packs refs/heads and refs/caos too; the default packs
-# tags only.
+# tags only. A ref writer that skips packed-refs.lock (an old build of the
+# server) could still race a pack; the worst case is a ref re-created on its
+# next write, and every ref this packs is one a run recreates by itself.
 git --git-dir="$git_dir" pack-refs --all
 echo "prune-dev-refs: dropped $count ref(s), packed the rest" >&2
