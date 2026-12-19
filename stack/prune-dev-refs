@@ -21,7 +21,7 @@
 # untouched: GC is off, and dropping a ref deletes nothing.
 #
 # --alone: no other stack is up (stack-up holds the exclusive lock), so nothing
-# is mid-run and every ref in those namespaces goes, and the rest are packed.
+# is mid-run and every ref in those namespaces goes.
 # Without it, only LOOSE refs older than an hour go (a run takes minutes, and a
 # packed ref has no age to judge it by), and NEVER a session's: a dev stack can
 # be serving a real cloud session (dev/README.md), idle for hours, while another
