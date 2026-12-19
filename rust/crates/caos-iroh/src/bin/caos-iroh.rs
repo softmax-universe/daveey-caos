@@ -2,10 +2,18 @@
 //! by hand.
 //!
 //! ```text
-//! caos-iroh serve --state <dir> --to <host:port> --relay <url> [--port <n>]
+//! caos-iroh serve --state <dir> --to <host:port> --relay <url> [--port <n>] [--runner-only]
+//! caos-iroh listen <url> [--port <n>] [--bearer-file <path>] [--url-file <path>]
 //! caos-iroh ticket --state <dir>
 //! caos-iroh pipe <url>
 //! ```
+//!
+//! `serve --runner-only` is the ticket for a runner on another machine: each
+//! stream is ONE HTTP/1.1 request, checked against the paths a runner and its
+//! workers use (see `caos_iroh::filter`) and refused with a 403 otherwise, so the
+//! ticket does not reach `/mcp` or `/secrets/push`. `listen` is its other end: a
+//! loopback port that forwards to a ticket (a `caos_iroh::LoopbackBridge`), for
+//! a program that can dial `http://127.0.0.1:<port>` and nothing else.
 //!
 //! `serve` runs beside a caos server — as a member of the stack group, so it
 //! shares the server's lifetime and its log directory. It speaks dumbpipe's
