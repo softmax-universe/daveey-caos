@@ -312,6 +312,7 @@ done < <($TOOL parents --repo /tmp/repo --head "$head2" \
 [ "$harvest_complete_count" -eq 1 ] \
   || fail "parent has $harvest_complete_count harvest completion commits"
 
+: > /tmp/subagent-final
 pass llm-subagent
 ;;
 
