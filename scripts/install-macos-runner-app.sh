@@ -345,7 +345,7 @@ if [ -n "$REMOTE_HOST" ]; then
   echo "==> Deploying signed CAOS Runner.app to remote host '$REMOTE_HOST' (--role $ROLE)..."
   REMOTE_TAR="/tmp/caos-runner-app.$$.tar.gz"
   scp -q "$STAGE_TAR" "${REMOTE_HOST}:${REMOTE_TAR}"
-  REMOTE_CMD="/usr/bin/python3 - $(printf '%q ' "$ROLE" "$SERVER_URL" "$IPHONE_WORKER1_OID" "$IPHONE_UDID" "$OVERRIDE_IPHONE_PREFLIGHT" "$SKIP_LAUNCHCTL" "$REMOTE_TAR" "1")"
+  REMOTE_CMD="/usr/bin/python3 - $(printf '%q ' "$ROLE" "$SERVER_URL" "$IPHONE_WORKER1_OID" "$IPHONE_UDID" "$OVERRIDE_IPHONE_PREFLIGHT" "$SKIP_LAUNCHCTL" "$REMOTE_TAR" "1" "$SERVER_URL_FILE")"
   run_target_installer_py | ssh "$REMOTE_HOST" "$REMOTE_CMD"
 else
   run_target_installer_py | /usr/bin/python3 - \
