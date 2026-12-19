@@ -41,11 +41,11 @@ libc = "=0.2.183"
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync"] }
 
-# cpufeatures 0.2.17 `assert_eq!(rc, 0)`s on a failing `sysctlbyname`, and its
-# `check!("dit")` calls that for `hw.optional.arm.FEAT_DIT`, a sysctl that does
-# not exist on every iOS device/simulator OS this app supports. The assert turns
-# "feature absent" into an abort during the first crypto call. The vendored copy
-# (vendor/cpufeatures) answers `false` instead. See vendor/cpufeatures/PATCHES.md.
+# cpufeatures (0.3.2 in this lock) runs inside the first crypto call on iOS and
+# probes `hw.optional.*` sysctls that do not exist on every OS release the app
+# supports; the older 0.2 line aborted on a missing node. The copy in
+# vendor/cpufeatures pins that source in-tree and states the contract (a missing
+# node means "feature absent", never a panic). See vendor/cpufeatures/PATCHES.md.
 [patch.crates-io]
 cpufeatures = { path = "vendor/cpufeatures" }
 
