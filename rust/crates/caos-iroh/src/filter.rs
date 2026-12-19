@@ -329,10 +329,8 @@ mod tests {
     /// disagree about where this request ends.
     #[test]
     fn ambiguous_framing_is_refused() {
-        let chunked = admit_str(
-            "POST /object/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
-        )
-        .unwrap_err();
+        let chunked =
+            admit_str("POST /object/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap_err();
         assert_eq!(chunked.status, 411);
 
         let twice = admit_str(
