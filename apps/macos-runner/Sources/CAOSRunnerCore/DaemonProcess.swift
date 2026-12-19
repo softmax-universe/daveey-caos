@@ -121,7 +121,8 @@ public final class DaemonProcess: @unchecked Sendable {
                 }
             }
             child.terminationHandler = { [weak self] proc in
-                self?.queue.async { self?.childExited(proc) }
+                guard let owner = self else { return }
+                owner.queue.async { owner.childExited(proc) }
             }
             stopRequested = false
             do { try child.run() } catch { return false }
