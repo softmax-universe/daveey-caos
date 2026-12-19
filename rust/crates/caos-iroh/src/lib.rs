@@ -660,14 +660,15 @@ impl Server {
                 };
                 return refuse(&mut send, &refusal).await;
             }
-            match recv
-                .read(&mut buf)
+            // The TOKIO `read`, spelled out: the stream's inherent one has a
+            // different signature (see `http::read_more`).
+            match AsyncReadExt::read(&mut recv, &mut buf)
                 .await
                 .map_err(|e| format!("reading the request head: {e}"))?
             {
-                Some(read) => raw.extend_from_slice(&buf[..read]),
                 // The peer finished before sending a whole head: nothing to answer.
-                None => return Err("the stream ended inside a request head".to_string()),
+                0 => return Err("the stream ended inside a request head".to_string()),
+                read => raw.extend_from_slice(&buf[..read]),
             }
         };
         let admitted = match filter::admit(&raw[..end]) {
