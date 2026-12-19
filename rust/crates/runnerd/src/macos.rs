@@ -2050,11 +2050,7 @@ mod darwin {
             true
         }
 
-        pub(super) fn record_run(&self, rec: RunRecord) {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.recent.push(rec);
-        }
-
+        #[cfg(test)]
         pub(super) fn recent_run_count(&self) -> usize {
             let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.recent.len()
