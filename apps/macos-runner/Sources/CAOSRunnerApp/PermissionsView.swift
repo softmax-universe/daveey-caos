@@ -1,3 +1,4 @@
+import AppKit
 import CAOSRunnerCore
 import SwiftUI
 
@@ -47,10 +48,57 @@ struct PermissionsView: View {
                 row(kind)
             }
             RowDivider()
+            SettingRow(
+                "Not listed in System Settings?",
+                detail: "Drag CAOS Runner directly into the System Settings list, or reveal it in Finder."
+            ) {
+                HStack(spacing: 8) {
+                    draggableAppBadge
+                    Button("Reveal in Finder") { permissions.revealAppInFinder() }
+                        .buttonStyle(ThemedButtonStyle())
+                }
+            }
+            RowDivider()
             SettingRow("Already turned it on?") {
                 Button("Relaunch CAOS Runner") { AppDelegate.shared?.relaunch() }
                     .buttonStyle(ThemedButtonStyle())
             }
+        }
+    }
+
+    private var draggableAppBadge: some View {
+        let appURL = Bundle.main.bundleURL
+        let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+        return HStack(spacing: 6) {
+            Image(nsImage: icon)
+                .resizable()
+                .frame(width: 18, height: 18)
+            Text(appURL.lastPathComponent)
+                .font(theme.body(.medium))
+            Image(systemName: "hand.draw")
+                .font(.system(size: 11))
+                .foregroundColor(theme.muted)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(theme.background)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(theme.border, lineWidth: 1)
+        )
+        .help("Drag into System Settings → Privacy & Security")
+        .draggable(appURL) {
+            HStack(spacing: 6) {
+                Image(nsImage: icon)
+                    .resizable()
+                    .frame(width: 24, height: 24)
+                Text(appURL.lastPathComponent)
+                    .font(theme.body(.semibold))
+            }
+            .padding(8)
         }
     }
 

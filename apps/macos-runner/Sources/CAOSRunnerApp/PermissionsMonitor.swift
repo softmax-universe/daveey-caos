@@ -3,6 +3,7 @@ import ApplicationServices
 import CAOSRunnerCore
 import CoreGraphics
 import Foundation
+import ScreenCaptureKit
 
 /// Real TCC probes. All of these are non-prompting.
 struct SystemPermissionProbe: PermissionProbe {
@@ -89,6 +90,10 @@ final class PermissionsMonitor: ObservableObject {
             _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
         case .screenRecording:
             _ = CGRequestScreenCaptureAccess()
+            // On macOS 15+, CGRequestScreenCaptureAccess alone may not register the
+            // app in Screen & System Audio Recording; querying SCShareableContent
+            // forces TCC to add the entry so the toggle appears in System Settings.
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { _, _ in }
         case .automation, .fullDiskAccess, .developerTools:
             break
         }
@@ -97,6 +102,10 @@ final class PermissionsMonitor: ObservableObject {
 
     func openSettings(_ kind: PermissionKind) {
         if let url = kind.settingsURL { NSWorkspace.shared.open(url) }
+    }
+
+    func revealAppInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
 
     /// "Grant Missing Permissions": prompts for every missing core permission.
