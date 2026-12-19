@@ -177,42 +177,32 @@ final class AppModel: ObservableObject {
         persist()
     }
 
+    /// Runs a blocking control-socket command off the main actor, surfaces any
+    /// error, then refreshes the snapshot.
+    private func command(_ work: @escaping @Sendable (ControlClient) throws -> Void) {
+        let client = self.client
+        Task { [weak self] in
+            let result = await Task.detached { Result { try work(client) } }.value
+            if case let .failure(error) = result { self?.controlError = AppModel.describe(error) }
+            self?.refresh()
+        }
+    }
+
     func setPaused(profile: String?, paused: Bool) {
         update { s in
             if let profile { s.setPaused(profile: profile, paused: paused) } else { s.globalPaused = paused }
         }
-        let client = self.client
-        Task.detached { [weak self] in
-            let result = Result { try client.setPause(profile: profile, paused: paused) }
-            await MainActor.run {
-                if case let .failure(error) = result { self?.controlError = AppModel.describe(error) }
-                self?.refresh()
-            }
-        }
+        command { try $0.setPause(profile: profile, paused: paused) }
     }
 
     func toggleGlobalPause() { setPaused(profile: nil, paused: !allPaused) }
 
     func cancel(slot: UInt32) {
-        let client = self.client
-        Task.detached { [weak self] in
-            let result = Result { try client.cancelSlot(slot) }
-            await MainActor.run {
-                if case let .failure(error) = result { self?.controlError = AppModel.describe(error) }
-                self?.refresh()
-            }
-        }
+        command { try $0.cancelSlot(slot) }
     }
 
     func clearCaches() {
-        let client = self.client
-        Task.detached { [weak self] in
-            let result = Result { try client.clearCache() }
-            await MainActor.run {
-                if case let .failure(error) = result { self?.controlError = AppModel.describe(error) }
-                self?.refresh()
-            }
-        }
+        command { try $0.clearCache() }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
