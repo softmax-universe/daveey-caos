@@ -3,7 +3,7 @@ import CAOSRunnerCore
 import SwiftUI
 
 extension Color {
-    init(_ rgb: RGBColor) {
+    init(_ rgb: TokenColor) {
         self.init(.sRGB, red: rgb.red, green: rgb.green, blue: rgb.blue, opacity: 1)
     }
 }
