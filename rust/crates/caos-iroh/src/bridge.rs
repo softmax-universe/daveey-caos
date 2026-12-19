@@ -341,6 +341,7 @@ mod tests {
     #[test]
     fn a_header_that_merely_mentions_authorization_does_not_count() {
         let raw = b"GET / HTTP/1.1\r\nX-Note: authorization: Bearer x\r\n\r\n";
+        // (`X-Note`'s value merely contains the words: the header is not one.)
         let out = String::from_utf8(inject_bearer(raw, "mine").unwrap()).unwrap();
         assert!(out.contains("Authorization: Bearer mine\r\n"), "{out}");
     }
