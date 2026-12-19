@@ -2,7 +2,7 @@
 
 Signed Apple Silicon `.app` bundle (`~/Applications/CAOS Runner.app`,
 `CFBundleIdentifier = com.softmax.caos.runner.macos`) and LaunchAgent installer
-for running `CAOSRunner --backend=macos` directly inside the logged-in user's
+for running `CAOSRunner` (which supervises `caos-runnerd --backend=macos`) directly inside the logged-in user's
 `Aqua` GUI session — without an intermediate `/bin/bash` wrapper — so macOS TCC
 (`Accessibility`, `Automation`, `Screen Recording`) permanently remembers grants
 across rebuilds via Apple's Developer ID designated requirement.
@@ -54,7 +54,11 @@ standalone process, for a program that is not `CAOSRunner`.
 
 ## Bundle Contents & Helpers
 
-- `Contents/MacOS/CAOSRunner` (`runnerd --backend=macos`, reads `0600` `CAOS_RUNNER_TOKEN_FILE`)
+- `Contents/MacOS/CAOSRunner` (SwiftUI + AppKit menu bar app from `apps/macos-runner`;
+  the LaunchAgent's only program, supervises `caos-runnerd`)
+- `Contents/Helpers/caos-runnerd` (`runnerd --backend=macos`, spawned by `CAOSRunner`,
+  reads `0600` `CAOS_RUNNER_TOKEN_FILE`, `com.softmax.caos.runner.macos.caos-runnerd`)
+- `Contents/Resources/AppIcon.icns` (compiled with `iconutil` at install time)
 - `Contents/Helpers/caos` (`caos runner`, `com.softmax.caos.runner.macos.caos`)
 - `Contents/Helpers/caos-worker-runner` (`worker-runner`, `com.softmax.caos.runner.macos.caos-worker-runner`)
 - `Contents/Helpers/caos-ax` (native Swift Accessibility & browser helper CLI,

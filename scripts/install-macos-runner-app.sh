@@ -54,6 +54,7 @@ if [ -z "$CODESIGN_IDENTITY" ]; then
 fi
 
 ENTITLEMENTS="$REPO_ROOT/integrations/macos/CAOSRunner.entitlements"
+APP_PKG="$REPO_ROOT/apps/macos-runner"
 
 echo "==> Building native macOS CAOS binaries (runnerd, caos, worker-runner)..."
 cargo build --manifest-path "$REPO_ROOT/rust/Cargo.toml" --release --locked \
@@ -61,17 +62,81 @@ cargo build --manifest-path "$REPO_ROOT/rust/Cargo.toml" --release --locked \
   -p runnerd --bin runnerd \
   -p worker-runner --bin worker-runner
 
+echo "==> Building native SwiftUI menu bar app (apps/macos-runner -> CAOSRunner)..."
+swift build --package-path "$APP_PKG" -c release --product CAOSRunner
+APP_BIN_DIR="$(swift build --package-path "$APP_PKG" -c release --show-bin-path)"
+if [ ! -x "$APP_BIN_DIR/CAOSRunner" ]; then
+  echo "error: swift build did not produce $APP_BIN_DIR/CAOSRunner" >&2
+  exit 1
+fi
+
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/caos-runner-app.XXXXXX")"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
 STAGE_APP="$STAGE_ROOT/CAOS Runner.app"
-mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Helpers"
+mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Helpers" "$STAGE_APP/Contents/Resources"
 
 echo "==> Compiling native Swift Accessibility helper (caos-ax)..."
 swiftc -O "$REPO_ROOT/tools/macos-ax/caos-ax.swift" -o "$STAGE_APP/Contents/Helpers/caos-ax"
 
-install -m 0755 "$REPO_ROOT/rust/target/release/runnerd" "$STAGE_APP/Contents/MacOS/CAOSRunner"
+# The SwiftUI app is the bundle's main executable (Contents/MacOS/CAOSRunner); the
+# Rust daemon is its supervised child, found at Contents/Helpers/caos-runnerd.
+install -m 0755 "$APP_BIN_DIR/CAOSRunner" "$STAGE_APP/Contents/MacOS/CAOSRunner"
+install -m 0755 "$REPO_ROOT/rust/target/release/runnerd" "$STAGE_APP/Contents/Helpers/caos-runnerd"
 install -m 0755 "$REPO_ROOT/rust/target/release/caos" "$STAGE_APP/Contents/Helpers/caos"
 install -m 0755 "$REPO_ROOT/rust/target/release/worker-runner" "$STAGE_APP/Contents/Helpers/caos-worker-runner"
+
+echo "==> Compiling AppIcon.icns via iconutil..."
+ICON_WORK="$STAGE_ROOT/icon-work"
+mkdir -p "$ICON_WORK"
+# Draw a rounded-square glyph at every size iconutil needs, using AppKit via swiftc
+# (no binary icon asset is checked in).
+ICONSET="$ICON_WORK/AppIcon.iconset"
+mkdir -p "$ICONSET"
+cat > "$ICON_WORK/make-icon.swift" <<'SWIFT'
+import AppKit
+
+let outDir = CommandLine.arguments[1]
+// (point size, scale) pairs required by iconutil for an .iconset.
+let variants: [(Int, Int)] = [
+    (16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2),
+    (256, 1), (256, 2), (512, 1), (512, 2),
+]
+for (points, scale) in variants {
+    let px = points * scale
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+    else { exit(1) }
+    rep.size = NSSize(width: px, height: px)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    let s = CGFloat(px)
+    let inset = s * 0.06
+    let rect = NSRect(x: inset, y: inset, width: s - 2 * inset, height: s - 2 * inset)
+    let bg = NSBezierPath(roundedRect: rect, xRadius: s * 0.225, yRadius: s * 0.225)
+    // Softmax dark surface (#11131C) with an accent (#B5A4FF) ring and glyph.
+    NSColor(srgbRed: 0x11 / 255, green: 0x13 / 255, blue: 0x1C / 255, alpha: 1).setFill()
+    bg.fill()
+    NSColor(srgbRed: 0xB5 / 255, green: 0xA4 / 255, blue: 0xFF / 255, alpha: 1).setStroke()
+    bg.lineWidth = max(1, s * 0.03)
+    bg.stroke()
+    let glyph = NSBezierPath(ovalIn: rect.insetBy(dx: s * 0.28, dy: s * 0.28))
+    glyph.lineWidth = max(1, s * 0.07)
+    glyph.stroke()
+    let dot = NSBezierPath(ovalIn: rect.insetBy(dx: s * 0.43, dy: s * 0.43))
+    NSColor(srgbRed: 0xB5 / 255, green: 0xA4 / 255, blue: 0xFF / 255, alpha: 1).setFill()
+    dot.fill()
+    NSGraphicsContext.restoreGraphicsState()
+    guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
+    let name = scale == 1 ? "icon_\(points)x\(points).png" : "icon_\(points)x\(points)@2x.png"
+    try png.write(to: URL(fileURLWithPath: outDir).appendingPathComponent(name))
+}
+SWIFT
+swiftc -O "$ICON_WORK/make-icon.swift" -o "$ICON_WORK/make-icon"
+"$ICON_WORK/make-icon" "$ICONSET"
+iconutil -c icns "$ICONSET" -o "$STAGE_APP/Contents/Resources/AppIcon.icns"
+rm -rf "$ICON_WORK"
 
 cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -84,6 +149,8 @@ cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
   <string>CAOS Runner</string>
   <key>CFBundleExecutable</key>
   <string>CAOSRunner</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>com.softmax.caos.runner.macos</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -117,7 +184,7 @@ sign_target() {
 }
 
 echo "==> Signing CAOS Runner.app inside-out with '$CODESIGN_IDENTITY'..."
-for helper in caos caos-worker-runner caos-ax; do
+for helper in caos-runnerd caos caos-worker-runner caos-ax; do
   sign_target --identifier "com.softmax.caos.runner.macos.${helper}" "$STAGE_APP/Contents/Helpers/$helper"
 done
 sign_target "$STAGE_APP"
@@ -296,15 +363,32 @@ try:
         env["CAOS_MACOS_HMAC_KEY_FILE_IPHONE_PAIRED"] = f"{support_dir}/iphone-paired-hmac-key"
         env["CAOS_MACOS_WORKER1_OID_IPHONE_PAIRED"] = iphone_oid
 
+    # Launch at Login is owned by the app's General tab, which only flips RunAtLoad
+    # in this plist; keep whatever the user chose across redeploys (default on).
+    run_at_load = True
+    for candidate in (plist_path, legacy_plist_path):
+        if candidate.is_file():
+            try:
+                with candidate.open("rb") as f:
+                    value = plistlib.load(f).get("RunAtLoad")
+                if isinstance(value, bool):
+                    run_at_load = value
+                    break
+            except Exception:
+                pass
+
     plist_obj = {
         "Label": RUN_LABEL,
         "AssociatedBundleIdentifiers": [BUNDLE_ID],
         "ProcessType": "Interactive",
         "LimitLoadToSessionType": ["Aqua"],
-        "ProgramArguments": [f"{app_dest}/Contents/MacOS/CAOSRunner", "--backend=macos"],
+        # CAOSRunner (the SwiftUI app) spawns Contents/Helpers/caos-runnerd
+        # --backend=macos itself, so no arguments are passed here.
+        "ProgramArguments": [f"{app_dest}/Contents/MacOS/CAOSRunner"],
         "EnvironmentVariables": env,
-        "RunAtLoad": True,
-        "KeepAlive": True,
+        "RunAtLoad": run_at_load,
+        # Quit (exit 0) must stay quit; crashes (non-zero exit) are restarted.
+        "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": 5,
         "ExitTimeOut": 15,
         "StandardOutPath": f"{home}/Library/Logs/caos-runnerd.out.log",

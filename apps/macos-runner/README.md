@@ -45,6 +45,15 @@ swift build -c release     # produces .build/release/CAOSRunner
   `clear_cache`) once a second. Fleet topology stays read-only (it lives in the
   LaunchAgent plist); user toggles persist in `settings.json` (mode 0600).
 
+## Packaging
+
+`scripts/install-macos-runner-app.sh` runs `swift build -c release` here, installs
+the result as `CAOS Runner.app/Contents/MacOS/CAOSRunner`, puts the Rust `runnerd`
+at `Contents/Helpers/caos-runnerd`, compiles `AppIcon.icns` with `iconutil`, signs
+every helper and then the bundle inside-out, and writes the LaunchAgent plist
+(`ProgramArguments` = the app only, `KeepAlive = {SuccessfulExit: false}`,
+existing `RunAtLoad` preserved on redeploy).
+
 ## Development overrides
 
 `CAOS_RUNNERD_PATH` points the app at a `caos-runnerd` outside the bundle
@@ -52,7 +61,6 @@ swift build -c release     # produces .build/release/CAOSRunner
 
 ## Not in this package yet
 
-- `scripts/install-macos-runner-app.sh` bundling/signing (Phase 4).
 - The `runnerd` side of `control.sock`, `CAOS_MACOS_PARENT_FD` and `runnerd.lock`
   (Phase 1). Until it lands the app shows "Control socket not available" and an
   empty Activity tab, and `runnerd --backend=macos` keeps working standalone.
