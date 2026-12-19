@@ -201,6 +201,9 @@ async fn carry(
 async fn read_head_and_inject(socket: &mut TcpStream, token: &str) -> Result<Vec<u8>, String> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
+    // One deadline for the whole head, so a local peer that dribbles bytes cannot
+    // hold a task open for ever.
+    let deadline = tokio::time::Instant::now() + crate::filter::HEAD_TIMEOUT;
     loop {
         if find_head_end(&raw).is_some() {
             break;
@@ -208,9 +211,9 @@ async fn read_head_and_inject(socket: &mut TcpStream, token: &str) -> Result<Vec
         if raw.len() > MAX_HEAD {
             return Err(format!("a request head over {MAX_HEAD} bytes"));
         }
-        let read = socket
-            .read(&mut buf)
+        let read = tokio::time::timeout_at(deadline, socket.read(&mut buf))
             .await
+            .map_err(|_| "the request head did not arrive in time".to_string())?
             .map_err(|e| format!("reading the request head: {e}"))?;
         if read == 0 {
             return Err("the connection ended inside a request head".to_string());
