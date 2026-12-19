@@ -91,6 +91,7 @@ func newRepo(name string, n int) (repo, commit string) {
 		add(fmt.Sprintf("refs/heads/actors/%d", i))
 	}
 	cmdU := exec.Command("git", "--git-dir="+repo, "update-ref", "--stdin")
+	cmdU.Env = append(os.Environ(), "HOME=/tmp")
 	cmdU.Stdin = strings.NewReader(updates.String())
 	var stderr bytes.Buffer
 	cmdU.Stderr = &stderr
