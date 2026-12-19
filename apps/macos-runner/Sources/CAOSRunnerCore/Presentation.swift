@@ -222,7 +222,7 @@ public struct LeafProcess: Equatable, Sendable {
         self.command = command
     }
 
-    public static func parse(line: String) -> ProcessInfo2? {
+    public static func parse(line: String) -> LeafProcess? {
         let fields = line.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: true)
         guard fields.count == 4,
             let pid = Int32(fields[0]), let cpu = Double(fields[1]), let rss = UInt64(fields[2])
