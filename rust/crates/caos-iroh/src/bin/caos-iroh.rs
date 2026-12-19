@@ -54,6 +54,17 @@ usage:
           --advertise REPLACES the addresses it finds for itself with ones it
           cannot discover — a published container port, say. Repeatable; it
           never removes the relays, so a client always has a way in.
+          --runner-only answers ONE HTTP/1.1 request per stream and only the
+          paths a runner and its workers use (/runner/*, /object, /ref, /run,
+          /eval, /status, /sub-run, /trace/*, git smart HTTP); anything else
+          is a 403 and never reaches the server. Mint a ticket for a runner
+          host with it, so that host cannot reach /mcp or /secrets/push.
+  listen  bind a loopback port (default: any free one) and forward every
+          connection to the ticket, so a program that only dials
+          http://127.0.0.1:<port> reaches the server. --bearer-file adds
+          `Authorization: Bearer <contents>` to requests that carry none.
+          --url-file writes the bridge's http:// URL there once it is bound
+          (0600), for whatever is waiting on it. Runs until killed.
   ticket  print the ticket, for handing to a client.
   probe   report how a client reaches that server, once a second: a RELAY path
           costs a round trip to the relay on every request.
