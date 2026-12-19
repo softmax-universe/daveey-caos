@@ -169,8 +169,10 @@ public struct SettingsStore: Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(settings)
         let tmp = paths.supportDirectory.appendingPathComponent("settings.json.tmp.\(getpid())")
-        try data.write(to: tmp, options: [])
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+        // Create the temp file 0600 from the start (no window at the default umask).
+        guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw SettingsStoreError.unreadable("cannot create \(tmp.lastPathComponent)")
+        }
         if rename(tmp.path, paths.settingsFile.path) != 0 {
             let message = String(cString: strerror(errno))
             try? fm.removeItem(at: tmp)
