@@ -32,7 +32,6 @@
 //!   panics and reports `CAOS_IROH_PANIC`. (The release profile also aborts on
 //!   panic; the catch makes the test and debug builds behave.)
 
-use std::collections::HashMap;
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
