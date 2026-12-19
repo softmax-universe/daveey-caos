@@ -2726,6 +2726,7 @@ mod darwin {
             // Sole owner of `Child::wait()`: coordinator never calls waitpid.
             let deadline = Instant::now() + config.job_timeout;
             let mut timed_out = false;
+            let mut cancelled = false;
             let status = loop {
                 match child.try_wait() {
                     Ok(Some(st)) => break Ok(st),
@@ -2735,6 +2736,22 @@ mod darwin {
                             timed_out = !shutting_down;
                             kill_child_pgrp(&mut child, pgid);
                             break child.wait();
+                        }
+                        if registry.is_cancel_requested(slot_id) {
+                            cancelled = true;
+                            match term_sent_at {
+                                None => {
+                                    unsafe {
+                                        let _ = killpg(pgid, SIGTERM);
+                                    }
+                                    term_sent_at = Some(Instant::now());
+                                }
+                                Some(t) if t.elapsed() >= CANCEL_TERM_GRACE => {
+                                    kill_child_pgrp(&mut child, pgid);
+                                    break child.wait();
+                                }
+                                Some(_) => {}
+                            }
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
