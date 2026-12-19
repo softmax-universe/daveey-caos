@@ -7,6 +7,12 @@ edition = "2021"
 minreq = { version = "2", default-features = false }
 serde_json = "1"
 sha1 = "0.10"
+# A `caos://` CAOS_SERVER_URL is served to workers as a loopback http:// URL by a
+# `caos_iroh::LoopbackBridge` (src/server_url.rs). Depended on HERE, not in
+# `caos`: that is the worker binary, and cargo would unify the QUIC stack into
+# every worker image (see caos-iroh's Cargo.toml).
+caos-iroh = { path = "../caos-iroh" }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
 
 [dependencies.caos-world]
 path = "../caos-world"
