@@ -129,7 +129,6 @@ fn runnerd_macos_exits_when_parent_pipe_closes_and_refuses_second_daemon() {
 
 #[test]
 fn runnerd_macos_control_socket_pauses_polling_and_resumes() {
-    use std::os::unix::net::UnixStream;
     let root = std::env::temp_dir().join(format!("runnerd-it-ctl-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let work_root = root.join("runs");
