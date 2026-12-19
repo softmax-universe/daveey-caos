@@ -235,7 +235,7 @@ Mirror `SoftmaxDesignTokens` so `CAOS Runner` and `Softmax` share one cohesive f
 
 ## 5. Implementation & Rollout Plan (`softmax-universe/daveey-caos`)
 
-1. **Phase 1 — Rust `runnerd` Control Socket, Pause, Cancel & Parent-Death Safety (`rust/crates/runnerd/src/macos.rs`)**:
+1. **Phase 1 — Rust `runnerd` Control Socket, Pause, Cancel & Parent-Death Safety (`rust/crates/runnerd/src/macos.rs`)** *(implemented; tests in `macos.rs` and `tests/macos_control.rs`)*:
    - Add unconditional `<cache_root>/../runnerd.lock` (`extern "C" fn flock`, zero `Cargo.lock` changes) and `CAOS_MACOS_PARENT_FD=0` (`FD_CLOEXEC` + EOF watcher thread feeding `SHUTTING_DOWN` + `WAKE_WRITE_FD`).
    - Extend `SlotRegistry` with per-slot metadata (`profile`, `arg_tree`, `nonce`, `started_at`, `phase`, `cancel_requested`), per-profile + global pause state (`CAOS_MACOS_PAUSED_PROFILES`, `CAOS_MACOS_START_PAUSED`, `Condvar` wait, and 3-state `RegisterOutcome::{ Registered, RequeueShutdown, RequeuePaused }` so `RequeuePaused` keeps `slot_loop` alive), `preflight_status`, and a 100-entry `recent_runs` ring buffer.
    - Add `CAOS_MACOS_CONTROL_SOCKET` Unix domain socket server (`std::os::unix::net`, `0600`) implementing `snapshot`, `set_pause`, `cancel_slot` (settling server via `post_macos_failure`), and `clear_cache`.
