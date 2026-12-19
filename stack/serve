@@ -451,7 +451,7 @@ if [ "${CAOS_STACK_IROH:-no}" = yes ]; then
     --state "$IROH_STATE" \
     --to "127.0.0.1:80" \
     --relay "$CAOS_IROH_RELAY" \
-    "${iroh_advertise[@]}"
+    ${iroh_advertise[@]+"${iroh_advertise[@]}"}
 fi
 
 # --- runner tickets: the same stack, for runners on other machines -----------
