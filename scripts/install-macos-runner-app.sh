@@ -54,6 +54,7 @@ if [ -z "$CODESIGN_IDENTITY" ]; then
 fi
 
 ENTITLEMENTS="$REPO_ROOT/integrations/macos/CAOSRunner.entitlements"
+APP_PKG="$REPO_ROOT/apps/macos-runner"
 
 echo "==> Building native macOS CAOS binaries (runnerd, caos, worker-runner)..."
 cargo build --manifest-path "$REPO_ROOT/rust/Cargo.toml" --release --locked \
@@ -61,17 +62,81 @@ cargo build --manifest-path "$REPO_ROOT/rust/Cargo.toml" --release --locked \
   -p runnerd --bin runnerd \
   -p worker-runner --bin worker-runner
 
+echo "==> Building native SwiftUI menu bar app (apps/macos-runner -> CAOSRunner)..."
+swift build --package-path "$APP_PKG" -c release --product CAOSRunner
+APP_BIN_DIR="$(swift build --package-path "$APP_PKG" -c release --show-bin-path)"
+if [ ! -x "$APP_BIN_DIR/CAOSRunner" ]; then
+  echo "error: swift build did not produce $APP_BIN_DIR/CAOSRunner" >&2
+  exit 1
+fi
+
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/caos-runner-app.XXXXXX")"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
 STAGE_APP="$STAGE_ROOT/CAOS Runner.app"
-mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Helpers"
+mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Helpers" "$STAGE_APP/Contents/Resources"
 
 echo "==> Compiling native Swift Accessibility helper (caos-ax)..."
 swiftc -O "$REPO_ROOT/tools/macos-ax/caos-ax.swift" -o "$STAGE_APP/Contents/Helpers/caos-ax"
 
-install -m 0755 "$REPO_ROOT/rust/target/release/runnerd" "$STAGE_APP/Contents/MacOS/CAOSRunner"
+# The SwiftUI app is the bundle's main executable (Contents/MacOS/CAOSRunner); the
+# Rust daemon is its supervised child, found at Contents/Helpers/caos-runnerd.
+install -m 0755 "$APP_BIN_DIR/CAOSRunner" "$STAGE_APP/Contents/MacOS/CAOSRunner"
+install -m 0755 "$REPO_ROOT/rust/target/release/runnerd" "$STAGE_APP/Contents/Helpers/caos-runnerd"
 install -m 0755 "$REPO_ROOT/rust/target/release/caos" "$STAGE_APP/Contents/Helpers/caos"
 install -m 0755 "$REPO_ROOT/rust/target/release/worker-runner" "$STAGE_APP/Contents/Helpers/caos-worker-runner"
+
+echo "==> Compiling AppIcon.icns via iconutil..."
+ICON_WORK="$STAGE_ROOT/icon-work"
+mkdir -p "$ICON_WORK"
+# Render the iconset with the system python (Cocoa/AppKit via PyObjC is not
+# guaranteed), falling back to swift: draw a rounded-square glyph at each size.
+ICONSET="$ICON_WORK/AppIcon.iconset"
+mkdir -p "$ICONSET"
+cat > "$ICON_WORK/make-icon.swift" <<'SWIFT'
+import AppKit
+
+let outDir = CommandLine.arguments[1]
+// (point size, scale) pairs required by iconutil for an .iconset.
+let variants: [(Int, Int)] = [
+    (16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2),
+    (256, 1), (256, 2), (512, 1), (512, 2),
+]
+for (points, scale) in variants {
+    let px = points * scale
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+    else { exit(1) }
+    rep.size = NSSize(width: px, height: px)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    let s = CGFloat(px)
+    let inset = s * 0.06
+    let rect = NSRect(x: inset, y: inset, width: s - 2 * inset, height: s - 2 * inset)
+    let bg = NSBezierPath(roundedRect: rect, xRadius: s * 0.225, yRadius: s * 0.225)
+    // Softmax dark surface (#11131C) with an accent (#B5A4FF) ring and glyph.
+    NSColor(srgbRed: 0x11 / 255, green: 0x13 / 255, blue: 0x1C / 255, alpha: 1).setFill()
+    bg.fill()
+    NSColor(srgbRed: 0xB5 / 255, green: 0xA4 / 255, blue: 0xFF / 255, alpha: 1).setStroke()
+    bg.lineWidth = max(1, s * 0.03)
+    bg.stroke()
+    let glyph = NSBezierPath(ovalIn: rect.insetBy(dx: s * 0.28, dy: s * 0.28))
+    glyph.lineWidth = max(1, s * 0.07)
+    glyph.stroke()
+    let dot = NSBezierPath(ovalIn: rect.insetBy(dx: s * 0.43, dy: s * 0.43))
+    NSColor(srgbRed: 0xB5 / 255, green: 0xA4 / 255, blue: 0xFF / 255, alpha: 1).setFill()
+    dot.fill()
+    NSGraphicsContext.restoreGraphicsState()
+    guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
+    let name = scale == 1 ? "icon_\(points)x\(points).png" : "icon_\(points)x\(points)@2x.png"
+    try png.write(to: URL(fileURLWithPath: outDir).appendingPathComponent(name))
+}
+SWIFT
+swiftc -O "$ICON_WORK/make-icon.swift" -o "$ICON_WORK/make-icon"
+"$ICON_WORK/make-icon" "$ICONSET"
+iconutil -c icns "$ICONSET" -o "$STAGE_APP/Contents/Resources/AppIcon.icns"
+rm -rf "$ICON_WORK"
 
 cat > "$STAGE_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
