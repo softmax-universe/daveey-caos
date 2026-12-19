@@ -401,9 +401,10 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        // The token is NOT passed on when a bridge injects it: the bridge adds the
-        // header to every request, and a worker given the URL alone then reaches
-        // the server the same way the runner does.
+        // The runner still attaches its token to its own requests; the bridge
+        // leaves an `Authorization` it was sent alone and adds one to requests
+        // that carry none, which is what lets a worker (handed the URL, not the
+        // token) reach the server the same way the runner does.
         if let Err(e) = macos::run(resolved.url.clone(), token) {
             eprintln!("caos-runnerd: {e}");
             std::process::exit(1);
