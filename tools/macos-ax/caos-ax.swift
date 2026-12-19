@@ -740,6 +740,7 @@ case "windows": cmdWindows(args: rest)
 case "move-window": cmdMoveWindow(args: rest)
 case "tree": cmdTree(args: rest)
 case "press": cmdPress(args: rest)
+case "screenshot": cmdScreenshot(args: rest)
 case "-h", "--help", "help":
     emitJSON([
         "ok": true,
