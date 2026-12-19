@@ -36,7 +36,9 @@ public enum DaemonEnvironment {
         } else {
             env[pausedProfilesKey] = paused.joined(separator: ",")
         }
-        if settings.globalPaused {
+        // `autoPaused` is the battery auto-pause marker: it pauses the daemon for
+        // this run without ever being written to settings.json as a manual pause.
+        if AutoPausePolicy.startPaused(settings: settings, markerSet: autoPaused) {
             env[startPausedKey] = "1"
         } else {
             env.removeValue(forKey: startPausedKey)
