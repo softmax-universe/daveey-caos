@@ -33,7 +33,7 @@ const (
 // LATER STAGE READS IS FORWARDED: `base` is the reserved base entry, not this
 // job's ArgTree.
 func next(stage string) string {
-	return w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+	return w.Caos("curry", "--base:@=/cas/args/base",
 		"--stage="+stage, "--test-salt:@=/cas/args/test-salt",
 		"--update:@=/cas/args/update", "--flake:@=/cas/args/flake")
 }
