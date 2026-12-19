@@ -1,4 +1,4 @@
-# The `caos-session` tool (SPEC, "Tools"): the std/go worker image with
+# The `caos-session` tool (SPEC, "Tools"): the COMPILED std/go worker image (std/go-build baked onto std/go-runtime) with
 # this directory's script curried onto it, plus the `help` the agent registers
 # it by. Like caos-test-result it reads BY HASH and touches no source tree, so
 # it needs no `@in`.

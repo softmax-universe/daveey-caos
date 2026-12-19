@@ -1,4 +1,4 @@
-# The `caos-session-list` tool (SPEC, "Tools"): the std/go worker image
+# The `caos-session-list` tool (SPEC, "Tools"): the COMPILED std/go worker image (std/go-build baked onto std/go-runtime)
 # with this directory's script curried onto it, plus the `help` the agent
 # registers it by. The sibling of caos-session, which reads ONE session
 # by the hash of its tip: this finds the hashes. Like it, it touches no source
