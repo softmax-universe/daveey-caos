@@ -18,7 +18,7 @@
   # bundle (Go trusts nothing without it) and TMPDIR. The Go toolchain's
   # variables (GOCACHE, GOFLAGS, ...) are gone with the toolchain: a tool that
   # shelled out to `go` is not a candidate for this image.
-  description = "caos std/go-runtime — the non-resident image a compiled Go worker is baked onto";
+  description = "caos std/go-runtime - the non-resident image a compiled Go worker is baked onto";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
