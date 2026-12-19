@@ -108,10 +108,21 @@ impl Drop for LoopbackBridge {
     }
 }
 
+/// How the bridge gets its one iroh connection.
+enum Dialer {
+    /// Dial this ticket when the first request arrives.
+    Ticket(Ticket),
+    /// Already connected.
+    Connected(Arc<OnceCell<Client>>),
+}
+
 /// Accept connections and give each its own stream.
-async fn forward(listener: TcpListener, ticket: Ticket, bearer: Option<String>) {
-    let client: Arc<OnceCell<Client>> = Arc::new(OnceCell::new());
-    let ticket = Arc::new(ticket);
+async fn forward(listener: TcpListener, dialer: Dialer, bearer: Option<String>) {
+    // ONE cell for the life of the bridge, shared by every connection.
+    let (client, ticket): (Arc<OnceCell<Client>>, Option<Arc<Ticket>>) = match dialer {
+        Dialer::Ticket(ticket) => (Arc::new(OnceCell::new()), Some(Arc::new(ticket))),
+        Dialer::Connected(cell) => (cell, None),
+    };
     let bearer = Arc::new(bearer);
     loop {
         let (socket, _) = match listener.accept().await {
@@ -123,7 +134,7 @@ async fn forward(listener: TcpListener, ticket: Ticket, bearer: Option<String>) 
         };
         let (client, ticket, bearer) = (client.clone(), ticket.clone(), bearer.clone());
         tokio::spawn(async move {
-            if let Err(error) = carry(socket, &client, &ticket, bearer.as_deref()).await {
+            if let Err(error) = carry(socket, &client, ticket.as_deref(), bearer.as_deref()).await {
                 eprintln!("caos-iroh: bridge: {error}");
             }
         });
@@ -134,7 +145,7 @@ async fn forward(listener: TcpListener, ticket: Ticket, bearer: Option<String>) 
 async fn carry(
     mut socket: TcpStream,
     client: &OnceCell<Client>,
-    ticket: &Ticket,
+    ticket: Option<&Ticket>,
     bearer: Option<&str>,
 ) -> Result<(), String> {
     // READ AND REWRITE THE HEAD BEFORE DIALLING when there is a token, so a
