@@ -329,12 +329,10 @@ impl Staging {
         for id in &order {
             let (_, staged) = object_path(&self.dir, id);
             let (dir, path) = object_path(objects, id);
-            if made.insert(dir.clone()) {
-                if !dir.exists() {
-                    fs::create_dir_all(&dir)?;
-                    // A new fan-out directory's own name lives in `objects`.
-                    made.insert(objects.to_path_buf());
-                }
+            if made.insert(dir.clone()) && !dir.exists() {
+                fs::create_dir_all(&dir)?;
+                // A new fan-out directory's own name lives in `objects`.
+                made.insert(objects.to_path_buf());
             }
             // Replacing an object already stored replaces identical content,
             // and heals a zero-length leftover of a crash.
