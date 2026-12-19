@@ -1,3 +1,7 @@
-# The grep of one directory's files, as a Go worker on std/go. Run by
-# ../.caos-expr's tree-map, never on its own.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go
+# The grep of one directory's files, as a COMPILED Go worker (std/go-build baked
+# onto std/go-runtime by std/image-with-worker), so each of the many per-directory
+# jobs execs a prebuilt binary instead of `go run` compiling it in a fresh
+# container (design/suite-speed/NOTES.md, night 2). Run by ../.caos-expr's
+# tree-map, never on its own.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
