@@ -158,9 +158,13 @@ async fn carry(
     // ONE connection for the life of the bridge, dialled by whichever request
     // comes first; every other request is a stream on it.
     let client = client
-        .get_or_try_init(|| Client::connect(ticket))
-        .await
-        .map_err(|e| e.to_string())?;
+        .get_or_try_init(|| async {
+            match ticket {
+                Some(ticket) => Client::connect(ticket).await,
+                None => Err("the bridge has no connection and no ticket to dial".to_string()),
+            }
+        })
+        .await?;
     let (mut send, recv) = client.open().await?;
     if let Some(head) = head {
         send.write_all(&head)
