@@ -705,7 +705,7 @@ impl Server {
         let remaining = (admitted.content_length - first) as u64;
         let (mut backend_read, mut backend_write) = stream.into_split();
         let up = async move {
-            let mut body = (&mut recv).take(remaining);
+            let mut body = AsyncReadExt::take(&mut recv, remaining);
             tokio::io::copy(&mut body, &mut backend_write)
                 .await
                 .map_err(|e| format!("copying the request body: {e}"))?;
