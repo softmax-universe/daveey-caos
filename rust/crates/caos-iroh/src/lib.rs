@@ -633,6 +633,106 @@ impl Server {
         let (read, write) = stream.into_split();
         splice(send, recv, read, write).await
     }
+
+    /// `--runner-only`: ONE request per stream, checked before the backend sees it.
+    ///
+    /// Reads the request head, runs it through [`filter::admit`], and either
+    /// answers the refusal itself or connects, sends the rewritten head and
+    /// exactly `Content-Length` bytes of body, and splices the response back.
+    /// Bytes past the declared body are never forwarded, so a second request
+    /// pipelined behind the first cannot reach the backend unchecked.
+    async fn answer_filtered(
+        &self,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> Result<(), String> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        let end = loop {
+            if let Some(end) = filter::head_end(&raw) {
+                break end;
+            }
+            if raw.len() > filter::MAX_HEAD {
+                let refusal = filter::Refusal {
+                    status: 431,
+                    reason: "Request Header Fields Too Large",
+                    message: "the request head is too large".to_string(),
+                };
+                return refuse(&mut send, &refusal).await;
+            }
+            match recv
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("reading the request head: {e}"))?
+            {
+                Some(read) => raw.extend_from_slice(&buf[..read]),
+                // The peer finished before sending a whole head: nothing to answer.
+                None => return Err("the stream ended inside a request head".to_string()),
+            }
+        };
+        let admitted = match filter::admit(&raw[..end]) {
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                eprintln!("caos-iroh: refused: {}", refusal.message);
+                return refuse(&mut send, &refusal).await;
+            }
+        };
+        let mut stream = match TcpStream::connect(&self.to).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                let message = format!("caos-iroh: connecting to {}: {error}\n", self.to);
+                eprintln!("{message}");
+                let refusal = filter::Refusal {
+                    status: 502,
+                    reason: "Bad Gateway",
+                    message: message.trim_end().to_string(),
+                };
+                return refuse(&mut send, &refusal).await;
+            }
+        };
+        stream
+            .write_all(&admitted.head)
+            .await
+            .map_err(|e| format!("writing the request head: {e}"))?;
+        // Body bytes that arrived with the head, capped at the declared length.
+        let already = &raw[end..];
+        let first = already.len().min(admitted.content_length);
+        stream
+            .write_all(&already[..first])
+            .await
+            .map_err(|e| format!("writing the request body: {e}"))?;
+        let remaining = (admitted.content_length - first) as u64;
+        let (mut backend_read, mut backend_write) = stream.into_split();
+        let up = async move {
+            let mut body = (&mut recv).take(remaining);
+            tokio::io::copy(&mut body, &mut backend_write)
+                .await
+                .map_err(|e| format!("copying the request body: {e}"))?;
+            // The whole request is sent: end the backend's input so it answers.
+            backend_write
+                .shutdown()
+                .await
+                .map_err(|e| format!("closing the backend's input: {e}"))?;
+            Ok::<(), String>(())
+        };
+        let down = async move {
+            tokio::io::copy(&mut backend_read, &mut send)
+                .await
+                .map_err(|e| format!("copying the response: {e}"))?;
+            send.finish().map_err(|e| format!("finishing: {e}"))?;
+            Ok::<(), String>(())
+        };
+        tokio::try_join!(up, down).map(|_| ())
+    }
+}
+
+/// Answer a stream with a refusal and finish it.
+async fn refuse(send: &mut SendStream, refusal: &filter::Refusal) -> Result<(), String> {
+    send.write_all(&refusal.to_response())
+        .await
+        .map_err(|e| format!("writing the refusal: {e}"))?;
+    send.finish().map_err(|e| format!("finishing: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]
