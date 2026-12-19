@@ -232,7 +232,17 @@ pub fn admit(head: &[u8]) -> Result<Admitted, Refusal> {
                 format!("malformed header line {line:?}"),
             ));
         };
-        let (name, value) = (name.trim(), value.trim());
+        // A header NAME is a token: no whitespace before the colon (a server
+        // that trims it and this parser disagree about which header it is), and
+        // nothing empty.
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c.is_control()) {
+            return Err(Refusal::new(
+                400,
+                "Bad Request",
+                format!("malformed header name {name:?}"),
+            ));
+        }
+        let value = value.trim();
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err(Refusal::new(
                 411,
