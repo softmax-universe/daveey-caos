@@ -38,9 +38,26 @@ final class AppModel: ObservableObject {
         self.settings = SettingsStore(paths: paths).load()
         self.launchAtLogin = LaunchAgentPlist(url: paths.launchAgentPlist).runAtLoad()
         self.permissions = permissions ?? PermissionsMonitor()
-        self.supervisor = RunnerSupervisor(paths: paths) { [weak self] state in
-            Task { @MainActor in self?.daemonState = state }
-        }
+        self.autoPauseMarker = AutoPauseMarker(paths: paths)
+        self.supervisor = RunnerSupervisor(
+            paths: paths,
+            onStateChange: { [weak self] state in
+                Task { @MainActor in self?.daemonState = state }
+            },
+            onGaveUp: { [weak self] failures in
+                Task { @MainActor in self?.daemonGaveUp(failures: failures) }
+            })
+    }
+
+    /// The daemon kept crashing and the supervisor stopped respawning it. The
+    /// delegate exits non-zero so launchd's `KeepAlive { SuccessfulExit: false }`
+    /// restarts the whole app (and with it a fresh daemon); when run standalone,
+    /// the error is at least visible in the UI first.
+    var onDaemonGaveUp: ((Int) -> Void)?
+
+    private func daemonGaveUp(failures: Int) {
+        controlError = "caos-runnerd crashed \(failures) times in a row"
+        onDaemonGaveUp?(failures)
     }
 
     // MARK: lifecycle
