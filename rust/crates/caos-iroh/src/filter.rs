@@ -333,10 +333,9 @@ mod tests {
             admit_str("POST /object/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap_err();
         assert_eq!(chunked.status, 411);
 
-        let twice = admit_str(
-            "POST /object/ HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
-        )
-        .unwrap_err();
+        let twice =
+            admit_str("POST /object/ HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")
+                .unwrap_err();
         assert_eq!(twice.status, 400);
 
         for bad in ["-1", "+1", "1 2", "0x10", ""] {
