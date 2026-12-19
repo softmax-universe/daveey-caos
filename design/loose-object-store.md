@@ -270,7 +270,8 @@ repository runs for this server's pushes.
 `loose::write_durable` fsyncs each object and its directory: 5.9 ms an object
 single-threaded and 767 objects/s at 8 writers on ext4 (section 2.5). That is
 the same two fsyncs `sync_loose_object` paid per object before; the batch
-paths (push, import, locator) flush once per batch with `syncfs`. If it shows
+paths (push, import, locator) fsync each staged file and each touched fan-out
+directory (no `syncfs`: it waits for every other writer on the volume). If it shows
 up, the fix is group commit in `storage.rs`: concurrent writes share one
 `syncfs` per few milliseconds and each request is answered only after its
 sync.
