@@ -18,13 +18,15 @@ exactly (`=1.4.1`) for iOS.
 
 ## Why cpufeatures is vendored
 
-Upstream's Apple `sysctlbyname` helper `assert!`s the `hw.optional.*` lookup
-succeeded. Those sysctls are absent on some iOS/simulator OS releases (e.g.
-`hw.optional.arm.FEAT_DIT`), so the first crypto feature probe, i.e. the first
-iroh connection, aborts the process. The vendored copy answers "feature absent".
-Cargo's `[patch.crates-io]` applies it to every dependent (aes, sha2, blake3,
-curve25519-dalek, ...). `build-xcframework.sh` fails if it is not the copy in the
-graph.
+On iOS the first iroh connection runs `cpufeatures` probes of `hw.optional.*`
+sysctls from inside crypto, and not every iOS / simulator release has every node
+(e.g. `hw.optional.arm.FEAT_DIT`). The 0.2 line `assert!`ed on a missing node,
+which aborts the app; 0.3.x (resolved here) treats it as "feature absent". The
+vendored copy pins that source in-tree with the contract documented and one
+type fix (see `vendor/cpufeatures/PATCHES.md`, which is explicit that the
+behavioural delta from upstream 0.3.2 is nil today). Cargo's `[patch.crates-io]`
+applies it to every dependent (aes, sha2, blake3, curve25519-dalek, ...), and
+`build-xcframework.sh` fails if it is not the copy in the graph.
 
 ## API (`include/caos_iroh.h`)
 
