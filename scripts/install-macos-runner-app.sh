@@ -88,8 +88,8 @@ install -m 0755 "$REPO_ROOT/rust/target/release/worker-runner" "$STAGE_APP/Conte
 echo "==> Compiling AppIcon.icns via iconutil..."
 ICON_WORK="$STAGE_ROOT/icon-work"
 mkdir -p "$ICON_WORK"
-# Render the iconset with the system python (Cocoa/AppKit via PyObjC is not
-# guaranteed), falling back to swift: draw a rounded-square glyph at each size.
+# Draw a rounded-square glyph at every size iconutil needs, using AppKit via swiftc
+# (no binary icon asset is checked in).
 ICONSET="$ICON_WORK/AppIcon.iconset"
 mkdir -p "$ICONSET"
 cat > "$ICON_WORK/make-icon.swift" <<'SWIFT'
