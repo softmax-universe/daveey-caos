@@ -180,7 +180,33 @@ stop_daemon() {
   if [ -n "$daemon_pid" ]; then kill "$daemon_pid" 2>/dev/null || true; fi
   daemon_pid=""
 }
-trap stop_daemon EXIT
+# SESSION REFS THIS TEST MAKES ARE DELETED ON EXIT (design/suite-speed/NOTES.md,
+# Night 2, "session refs"): every hook below creates a session head ref and a
+# creator membership ref on the shared dev server's repo, and nothing else ever
+# removes them. Only the sessions THIS worker generated are named here
+# ($session, $held, $started, $behind), by their hex key, so a real session
+# sharing the stack is never touched. Best effort: a failed cleanup must not
+# fail (or mask the failure of) the test.
+made_sessions=()
+session_key() { printf 'cc/%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+cleanup_session_refs() {
+  local s k ref refs=()
+  [ ${#made_sessions[@]} -gt 0 ] || return 0
+  for s in "${made_sessions[@]}"; do
+    k=$(session_key "$s")
+    while read -r _ ref; do
+      [ -n "$ref" ] && refs+=("$ref")
+    done < <(git -C /tmp/client ls-remote --refs caos \
+      "refs/caos/v4/sessions/$k/*" "refs/caos/v4/users/*/sessions/*/$k" 2>/dev/null || true)
+  done
+  [ ${#refs[@]} -gt 0 ] || return 0
+  git -C /tmp/client push -q caos --delete "${refs[@]}" >/dev/null 2>&1 || true
+}
+on_exit() {
+  stop_daemon
+  cleanup_session_refs
+}
+trap on_exit EXIT
 for _ in 1 2 3 4 5; do
   git_port=$((20000 + RANDOM % 20000))
   git daemon --reuseaddr --export-all --listen=0.0.0.0 --port="$git_port" \
