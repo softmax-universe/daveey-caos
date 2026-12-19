@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
     private var signals: SignalForwarder?
     private var activateObserver: NSObjectProtocol?
+    private var windowObservers: [NSObjectProtocol] = []
     private var terminating = false
 
     // MARK: launch
