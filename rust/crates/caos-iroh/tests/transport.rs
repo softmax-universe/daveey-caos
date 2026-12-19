@@ -355,14 +355,13 @@ async fn one_request(client: &Client, request: &[u8]) -> String {
     let (mut send, mut recv) = client.open().await.expect("open a stream");
     send.write_all(request).await.expect("write the request");
     send.finish().expect("finish");
-    let mut answer = Vec::new();
-    tokio::time::timeout(
+    let answer = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        recv.read_to_end(1 << 20).await.map(|bytes| answer = bytes),
+        recv.read_to_end(1 << 20),
     )
     .await
     .expect("the filter answers")
-    .ok();
+    .unwrap_or_default();
     String::from_utf8_lossy(&answer).into_owned()
 }
 
