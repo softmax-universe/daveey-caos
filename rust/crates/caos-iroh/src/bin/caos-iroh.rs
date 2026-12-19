@@ -125,6 +125,7 @@ impl Options {
             match arg.as_str() {
                 "--state" => options.state = Some(value()?.into()),
                 "--to" => options.to = Some(value()?),
+                "--runner-only" => options.runner_only = true,
                 "--relay" => {
                     let raw = value()?;
                     let url = raw
