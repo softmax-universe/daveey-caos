@@ -129,7 +129,7 @@ LEGACY_RUN_LABEL = "com.athena.caos-runnerd"
 TUNNEL_LABEL = "com.softmax.caos.tunnel"
 LEGACY_TUNNEL_LABEL = "com.athena.caos-tunnel"
 
-role, server_url, iphone_oid, iphone_udid, override_preflight, skip_launchctl_s, tar_file, remove_tar_s = sys.argv[1:9]
+role, server_url, iphone_oid, iphone_udid, override_preflight, skip_launchctl_s, tar_file, remove_tar_s, server_url_file = sys.argv[1:10]
 skip_launchctl = skip_launchctl_s == "1"
 tar_path = pathlib.Path(tar_file)
 
