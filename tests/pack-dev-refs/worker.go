@@ -73,7 +73,7 @@ func newRepo(name string, n int) (repo, commit string) {
 	tree := git(repo, "hash-object", "-t", "tree", "-w", "--stdin") // empty stdin: the empty tree
 	cmd := exec.Command("git", "--git-dir="+repo, "-c", "user.name=caos", "-c", "user.email=dev@caos",
 		"commit-tree", tree, "-m", "fixture")
-	cmd.Env = append(os.Environ(), "GIT_AUTHOR_DATE=@0 +0000", "GIT_COMMITTER_DATE=@0 +0000")
+	cmd.Env = append(os.Environ(), "HOME=/tmp", "GIT_AUTHOR_DATE=@0 +0000", "GIT_COMMITTER_DATE=@0 +0000")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	w.Must(cmd.Run())
