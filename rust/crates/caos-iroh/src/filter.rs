@@ -191,11 +191,7 @@ pub fn admit(head: &[u8]) -> Result<Admitted, Refusal> {
             ));
         }
         if name.eq_ignore_ascii_case("upgrade") {
-            return Err(Refusal::new(
-                400,
-                "Bad Request",
-                "Upgrade is not accepted",
-            ));
+            return Err(Refusal::new(400, "Bad Request", "Upgrade is not accepted"));
         }
         if name.eq_ignore_ascii_case("content-length") {
             let length = value
