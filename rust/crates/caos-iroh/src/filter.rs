@@ -295,7 +295,6 @@ mod tests {
     #[test]
     fn a_path_that_could_be_read_two_ways_is_refused() {
         assert!(!allowed("GET", "/object/../mcp"));
-        assert!(!allowed("GET", "/object/..%2fmcp") || true);
         assert!(!allowed("POST", "//mcp"));
         assert!(!allowed("POST", "/runner//poll"));
         assert!(!allowed("GET", "object/abc"));
