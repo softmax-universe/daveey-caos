@@ -3780,7 +3780,11 @@ mod darwin {
             let config = Arc::new(test_config(&base));
             let (_w, cache_root) = resolve_and_init_roots(&config.work_root, Some(&config.cache_root)).unwrap();
             let registry = Arc::new(SlotRegistry::new());
-            let sock = base.join("control.sock");
+            // `SUN_LEN` is ~104 bytes on macOS and `$TMPDIR` can be long: bind
+            // under a short unique /tmp directory instead.
+            let sock_dir = PathBuf::from(format!("/tmp/rd-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&sock_dir);
+            let sock = sock_dir.join("c.sock");
             let listener = bind_control_socket(&sock).unwrap();
             assert_eq!(
                 std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
