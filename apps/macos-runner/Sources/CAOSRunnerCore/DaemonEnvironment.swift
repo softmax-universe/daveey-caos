@@ -20,7 +20,8 @@ public enum DaemonEnvironment {
         base: [String: String],
         plistEnvironment: [String: String],
         settings: RunnerSettings,
-        controlSocketPath: String
+        controlSocketPath: String,
+        autoPaused: Bool = false
     ) -> [String: String] {
         var env = plistEnvironment
         for (key, value) in base { env[key] = value }
