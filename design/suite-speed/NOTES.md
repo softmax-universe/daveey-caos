@@ -57,7 +57,10 @@
     --log-driver none (run11): phase 386, noise.
     --transient-store + runroot on /dev/shm: hand test under load run+rm 1-2.5s -> 0.3-0.5s. run12 testing.
 20. session-protocol compiled 18x per suite (183s CPU) via per-crate decomposition. Wall time small. Left.
-21. 6617 loose refs, no packed-refs; connectivity check 0.45s -> 0.3s if packed. Not done.
+21. 6617 loose refs, no packed-refs; connectivity check 0.45s -> 0.3s if packed.
+    Done: stack/prune-dev-refs always ends in `pack-refs --all` (also when a peer
+    stack is up), and dev/stack-up re-packs every 2 min with `--pack-only` while
+    the suite runs. tests/pack-dev-refs asserts packed-refs exists and no ref stays loose.
 
 ## Probes (probes/)
 - runsuite.sh: `CAOS_PROBE_DIR=<dir> probes/runsuite.sh <name> [caos-test args]` — salted cold run + samplers.

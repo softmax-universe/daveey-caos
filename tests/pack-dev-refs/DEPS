@@ -1,0 +1,5 @@
+# What this test reaches for (format `<path> <name>`).
+../../std/go go
+# The subject: stack/prune-dev-refs. Deepening mounts it at DEEP-DEPS/stack, which
+# the test's .caos-expr binds as `--stack`.
+../../stack stack
