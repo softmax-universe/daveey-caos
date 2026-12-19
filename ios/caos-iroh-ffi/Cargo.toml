@@ -49,9 +49,16 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "ne
 [patch.crates-io]
 cpufeatures = { path = "vendor/cpufeatures" }
 
+# NO CROSS-CRATE LTO. With `lto = true` rustc leaves LLVM *bitcode* in the
+# staticlib, written by rustc's LLVM, and Xcode's own `nm`/`ld` (an older LLVM)
+# refuse it ("Unknown attribute kind", "Not an int attribute"): the archive
+# links only if the app's toolchain happens to match rustc's. Native objects
+# (`lto = false`, bitcode not embedded) link with any Xcode. The price is size,
+# which the app's own link-time dead-stripping (`-dead_strip`) takes back.
 [profile.release]
 opt-level = "z"
-lto = true
-codegen-units = 1
+lto = false
+codegen-units = 16
 panic = "abort"
-strip = true
+strip = "debuginfo"
+embed-bitcode = false
