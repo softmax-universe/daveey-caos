@@ -2,7 +2,7 @@
 
 Signed Apple Silicon `.app` bundle (`~/Applications/CAOS Runner.app`,
 `CFBundleIdentifier = com.softmax.caos.runner.macos`) and LaunchAgent installer
-for running `CAOSRunner --backend=macos` directly inside the logged-in user's
+for running `CAOSRunner` (which supervises `caos-runnerd --backend=macos`) directly inside the logged-in user's
 `Aqua` GUI session — without an intermediate `/bin/bash` wrapper — so macOS TCC
 (`Accessibility`, `Automation`, `Screen Recording`) permanently remembers grants
 across rebuilds via Apple's Developer ID designated requirement.
