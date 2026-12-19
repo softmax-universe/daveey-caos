@@ -1,2 +1,6 @@
-# This tool's worker image (format `<path> <name>`): the program runs on std/go.
-../go go
+# This tool's build (format `<path> <name>`): std/go-build compiles the
+# program, std/image-with-worker bakes it onto std/go-runtime, which carries no
+# Go toolchain.
+../go-build go-build
+../image-with-worker image-with-worker
+../go-runtime go-runtime
