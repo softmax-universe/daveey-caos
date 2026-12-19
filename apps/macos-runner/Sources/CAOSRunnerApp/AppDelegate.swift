@@ -117,7 +117,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             win.isReleasedWhenClosed = false
             win.center()
             window = win
+            // The hosting controller is retained, so SwiftUI `onDisappear` does not
+            // fire when the window is closed: stop the 1s `ps` polling from the
+            // window's own visibility instead.
+            let center = NotificationCenter.default
+            for name in [NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification] {
+                windowObservers.append(
+                    center.addObserver(forName: name, object: win, queue: .main) { [weak self] _ in
+                        Task { @MainActor in self?.model.activityWindowVisible = false }
+                    })
+            }
+            windowObservers.append(
+                center.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: win, queue: .main) {
+                    [weak self] _ in
+                    Task { @MainActor in
+                        if self?.model.selectedTab == .activity { self?.model.activityWindowVisible = true }
+                    }
+                })
         }
+        if model.selectedTab == .activity { model.activityWindowVisible = true }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
