@@ -3289,7 +3289,11 @@ mod darwin {
         profile: &HostProfile,
         slot_id: u32,
         registry: &SlotRegistry,
+        last_poll_error: &Mutex<Option<String>>,
     ) {
+        let set_poll_error = |e: Option<String>| {
+            *last_poll_error.lock().unwrap_or_else(|p| p.into_inner()) = e;
+        };
         let mut preflight_failing = false;
         while !SHUTTING_DOWN.load(Ordering::Acquire) {
             // Parked here while paused: no preflight, no poll, so no long-poll
