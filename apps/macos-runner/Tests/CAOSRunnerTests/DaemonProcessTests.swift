@@ -114,9 +114,7 @@ final class DaemonProcessTests: XCTestCase {
 
     func testStdinIsParentDeathPipeAndEOFEndsChild() throws {
         let dir = try tempDir()
-        let marker = dir.appendingPathComponent("saw-eof")
-        // Blocks on stdin like the daemon's parent watcher; records EOF.
-        let exe = try script("cat >/dev/null; echo eof > '\(marker.path)'", in: dir)
+        let exe = try script("cat >/dev/null", in: dir)
         let daemon = DaemonProcess()
         XCTAssertTrue(daemon.start(.init(executable: exe, arguments: [], environment: [:])))
         let pid = try XCTUnwrap(daemon.pid)
