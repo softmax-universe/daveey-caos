@@ -93,7 +93,7 @@ var cases = []testCase{
 func salt() string { return strings.TrimSpace(w.Read("/cas/args/test-salt")) }
 
 func next(s int) string {
-	return w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+	return w.Caos("curry", "--base:@=/cas/args/base",
 		"--stage="+strconv.Itoa(s), "--test-salt:@=/cas/args/test-salt",
 		"--merge:@=/cas/args/merge")
 }
