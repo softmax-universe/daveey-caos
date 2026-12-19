@@ -108,6 +108,7 @@ stop "$f" "forked and done"
 echo "== a head left open is used as it is ==" >&2
 # A session that died mid-turn: its prompt was recorded, its Stop never fired.
 b="resume-b-$stamp"
+made_sessions+=("$b")
 prompt "$b" "a turn that never finished" >/dev/null
 head_b=$(head_of "cc/$b")
 [ -n "$head_b" ] || fail "the open session was never recorded"
