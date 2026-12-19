@@ -369,8 +369,6 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let raw_server_url = env_or("CAOS_SERVER_URL", "http://caos-server");
-    let server_url = resolve_server_url(&raw_server_url, backend);
     let env_token = std::env::var("CAOS_RUNNER_TOKEN").ok();
     let env_token_file = std::env::var("CAOS_RUNNER_TOKEN_FILE").ok();
     let token = match resolve_runner_token(env_token.as_deref(), env_token_file.as_deref()) {
@@ -382,12 +380,35 @@ fn main() {
     };
 
     if backend == Backend::Macos {
-        if let Err(e) = macos::run(server_url, token) {
+        // `CAOS_SERVER_URL_FILE` and a `caos://` ticket are macOS-backend
+        // spellings (see `server_url`): the host runner reaches the server over a
+        // loopback bridge that this process owns, instead of a separate tunnel
+        // LaunchAgent. `resolved` is held to the end of `main` so the bridge
+        // outlives every slot.
+        let resolved = match server_url::resolve(
+            std::env::var("CAOS_SERVER_URL_FILE").ok().as_deref(),
+            std::env::var("CAOS_SERVER_URL").ok().as_deref(),
+            "http://caos-server",
+            token.as_deref(),
+        ) {
+            Ok(resolved) => resolved,
+            Err(e) => {
+                eprintln!("caos-runnerd: {e}");
+                std::process::exit(1);
+            }
+        };
+        // The token is NOT passed on when a bridge injects it: the bridge adds the
+        // header to every request, and a worker given the URL alone then reaches
+        // the server the same way the runner does.
+        if let Err(e) = macos::run(resolved.url.clone(), token) {
             eprintln!("caos-runnerd: {e}");
             std::process::exit(1);
         }
+        drop(resolved);
         return;
     }
+    let raw_server_url = env_or("CAOS_SERVER_URL", "http://caos-server");
+    let server_url = resolve_server_url(&raw_server_url, backend);
 
     install_termination_handlers();
     let required = required_args(&env_or("CAOS_RUNNER_REQUIRE", ""));
