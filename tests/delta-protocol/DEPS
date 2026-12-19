@@ -1,4 +1,4 @@
-../../std/go go
+# What this test reaches for (format `<path> <name>`).
 ../../integrations/delta connector
 ../../std/go-build go-build
 ../../std/image-with-worker image-with-worker
