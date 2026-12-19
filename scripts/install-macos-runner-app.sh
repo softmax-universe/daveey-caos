@@ -184,7 +184,7 @@ sign_target() {
 }
 
 echo "==> Signing CAOS Runner.app inside-out with '$CODESIGN_IDENTITY'..."
-for helper in caos caos-worker-runner caos-ax; do
+for helper in caos-runnerd caos caos-worker-runner caos-ax; do
   sign_target --identifier "com.softmax.caos.runner.macos.${helper}" "$STAGE_APP/Contents/Helpers/$helper"
 done
 sign_target "$STAGE_APP"
