@@ -2226,6 +2226,7 @@ mod darwin {
             break;
         }
         eprintln!("caos-runnerd: shutdown signal received; draining active macOS slots");
+        registry.notify_waiters();
         registry.kill_all_and_wait(SHUTDOWN_TIMEOUT);
         std::process::exit(0);
     }
