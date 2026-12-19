@@ -42,7 +42,8 @@ final class RunnerSupervisor: @unchecked Sendable {
                 DispatchQueue.main.async { onStateChange?(state) }
             },
             onExit: { [weak self] kind in
-                self?.queue.async { self?.handleExit(kind) }
+                guard let owner = self else { return }
+                owner.queue.async { owner.handleExit(kind) }
             })
     }
 
