@@ -52,7 +52,12 @@ pub(crate) fn read_url_file(path: &Path, wait: Duration) -> Result<String, Strin
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("reading CAOS_SERVER_URL_FILE {}: {e}", path.display())),
+            Err(e) => {
+                return Err(format!(
+                    "reading CAOS_SERVER_URL_FILE {}: {e}",
+                    path.display()
+                ))
+            }
         }
         if Instant::now() >= deadline {
             return Err(format!(
