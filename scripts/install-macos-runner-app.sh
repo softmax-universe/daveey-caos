@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
     --iphone-udid=*) IPHONE_UDID="${1#*=}"; shift ;;
     --skip-launchctl) SKIP_LAUNCHCTL=1; shift ;;
     *)
-      echo "usage: $0 --role <mini|macbook> [--remote <ssh-host>] [--iphone-paired-worker1-oid <40-hex>] [--iphone-udid <udid>] [--server-url <url>] [--identity <codesign-id>] [--skip-launchctl]" >&2
+      echo "usage: $0 --role <mini|macbook> [--remote <ssh-host>] [--iphone-paired-worker1-oid <40-hex>] [--iphone-udid <udid>] [--server-url <http-url|caos://ticket>] [--server-url-file <path>] [--identity <codesign-id>] [--skip-launchctl]" >&2
       exit 2
       ;;
   esac
