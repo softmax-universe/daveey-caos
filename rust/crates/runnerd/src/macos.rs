@@ -3675,7 +3675,7 @@ mod darwin {
             // 2. Pre-job LRU cap, lockfile sweep (sparing Cargo.lock/flake.lock), and symlink survival
             //    across `remove_dir_all_force(&job_dir)`.
             let registry = SlotRegistry::new();
-            assert!(registry.register_or_requeue(0));
+            assert!(reg_slot(&registry, 0));
             let slot0 = prepare_slot_cache_with_free_fn(&canon_cache, 0, &registry, |_| {
                 Some(50 * 1024 * 1024 * 1024)
             })
