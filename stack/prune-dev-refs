@@ -41,8 +41,25 @@ case "$alone" in
   *) echo "prune-dev-refs: unknown flag '$alone' (want --alone or --pack-only)" >&2; exit 2 ;;
 esac
 
+# Pure bash, no grep/find/wc: tests/pack-dev-refs runs this in std/go, whose
+# image has bash, coreutils and git and nothing else.
 ephemeral() { # the refnames this may drop, one per line, from stdin
-  grep -E '^refs/caos/(res|req|v3|v4)/|^refs/heads/' | grep -vE '^refs/heads/caos-test(/|-workspace$)' || true
+  local ref
+  while IFS= read -r ref; do
+    case "$ref" in
+      refs/heads/caos-test/*|refs/heads/caos-test-workspace) ;;
+      refs/caos/res/*|refs/caos/req/*|refs/caos/v3/*|refs/caos/v4/*|refs/heads/*) printf '%s\n' "$ref" ;;
+    esac
+  done
+}
+
+# Loose ref files older than an hour: `find -mmin +60` without find.
+old_loose_refs() {
+  local f
+  for f in $(cd "$git_dir" && git ls-files --others 2>/dev/null; true); do :; done
+  ( cd "$git_dir" && shopt -s globstar nullglob && for f in refs/**; do
+      [ -f "$f" ] && [ -n "$(find_old "$f")" ] && printf '%s\n' "$f"
+    done )
 }
 
 if [ "$alone" = --pack-only ]; then
