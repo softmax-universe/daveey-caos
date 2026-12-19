@@ -30,7 +30,8 @@ func next(stage string) string {
 	return w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
 		"--stage="+stage, "--test-salt:@=/cas/args/test-salt",
 		"--go-build:@=/cas/args/go-build", "--image-with-worker:@=/cas/args/image-with-worker",
-		"--runtime:@=/cas/args/runtime", "--greeter:@=/cas/args/greeter", "--multi:@=/cas/args/multi")
+		"--runtime:@=/cas/args/runtime", "--go-runtime:@=/cas/args/go-runtime",
+		"--greeter:@=/cas/args/greeter", "--multi:@=/cas/args/multi")
 }
 
 // then runs a request and checks it in stage `stage`.
