@@ -87,6 +87,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in self?.show(self?.model.selectedTab ?? .activity) }
         }
 
+        // The daemon kept crashing: exit non-zero so launchd's
+        // `KeepAlive { SuccessfulExit: false }` restarts the app with a fresh daemon.
+        model.onDaemonGaveUp = { [weak self] _ in
+            self?.appLock.release()
+            exit(1)
+        }
         model.startDaemon(environment: environment)
         // Surface the Permissions tab on first run when a core grant is missing.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
