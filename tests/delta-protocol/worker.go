@@ -34,7 +34,7 @@ func main() {
 		// stays account/network independent even when a caller has reader keys.
 		request := w.Caos("prepare-request", "--base:@="+image, "--op=unsupported",
 			"--request-id=delta-protocol-errors-"+salt)
-		next := []string{"curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+		next := []string{"curry", "--base:@=/cas/args/base",
 			"--stage=verify-error"}
 		if w.Exists("/cas/args/test-salt") {
 			next = append(next, "--test-salt:@=/cas/args/test-salt")
