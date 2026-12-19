@@ -121,7 +121,9 @@ pub struct Admitted {
 
 /// Offset just past the blank line ending the head, if the head is complete.
 pub fn head_end(raw: &[u8]) -> Option<usize> {
-    raw.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4)
+    raw.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| at + 4)
 }
 
 /// Check a COMPLETE request head (`raw[..head_end]`) against the runner-only
