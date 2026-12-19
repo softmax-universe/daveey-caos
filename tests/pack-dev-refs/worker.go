@@ -131,7 +131,7 @@ func main() {
 			"--alone: kept refs are not exactly %v", kept)
 
 		w.Step("--pack-only: nothing dropped, everything packed")
-		repo, commit := newRepo("packonly", 50)
+		repo, commit = newRepo("packonly", 50)
 		before := git(repo, "for-each-ref", "--format=%(refname) %(objectname)")
 		prune(repo, "--pack-only")
 		packed("--pack-only", repo, commit, kept)
