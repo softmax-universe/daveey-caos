@@ -169,5 +169,9 @@ func main() {
 			"no root: %v %q", noRoot.failed, noRoot.text)
 		w.True(noPattern.failed && strings.Contains(noPattern.text, "needs a string `pattern`"),
 			"no pattern: %v %q", noPattern.failed, noPattern.text)
+
+		// std/go's /worker script leaves an empty /cas/out when a script wrote
+		// none; a compiled worker has no such wrapper, so it reports.
+		w.Report("std-grep: ALL PASS\n")
 	})
 }
