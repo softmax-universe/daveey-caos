@@ -2,7 +2,10 @@ import Foundation
 
 /// An sRGB color expressed without any UI framework dependency so token values
 /// are unit-testable in `CAOSRunnerCore`. The app target converts to `Color`.
-public struct RGBColor: Equatable, Sendable {
+///
+/// (Named `TokenColor`, not `RGBColor`, because AppKit's ApplicationServices
+/// umbrella exports a Carbon `RGBColor` that makes the name ambiguous.)
+public struct TokenColor: Equatable, Sendable {
     public let red: Double
     public let green: Double
     public let blue: Double
@@ -41,17 +44,17 @@ public enum ColorSchemeKind: Equatable, Sendable {
 /// and Softmax.app share one first-party macOS visual language
 /// (design/macos-runner-ui.md section 4.1).
 public struct DesignPalette: Equatable, Sendable {
-    public let background: RGBColor
-    public let surface: RGBColor
-    public let border: RGBColor
-    public let ink: RGBColor
-    public let muted: RGBColor
-    public let accent: RGBColor
-    public let danger: RGBColor
+    public let background: TokenColor
+    public let surface: TokenColor
+    public let border: TokenColor
+    public let ink: TokenColor
+    public let muted: TokenColor
+    public let accent: TokenColor
+    public let danger: TokenColor
 
     public init(
-        background: RGBColor, surface: RGBColor, border: RGBColor, ink: RGBColor,
-        muted: RGBColor, accent: RGBColor, danger: RGBColor
+        background: TokenColor, surface: TokenColor, border: TokenColor, ink: TokenColor,
+        muted: TokenColor, accent: TokenColor, danger: TokenColor
     ) {
         self.background = background
         self.surface = surface
@@ -65,23 +68,23 @@ public struct DesignPalette: Equatable, Sendable {
 
 public enum SoftmaxDesignTokens {
     public static let dark = DesignPalette(
-        background: RGBColor(hex: 0x11131C),
-        surface: RGBColor(hex: 0x1A1D2B),
-        border: RGBColor(hex: 0x424862),
-        ink: RGBColor(hex: 0xF0F1FA),
-        muted: RGBColor(hex: 0xB6BDD5),
-        accent: RGBColor(hex: 0xB5A4FF),
-        danger: RGBColor(hex: 0xFFA4AC)
+        background: TokenColor(hex: 0x11131C),
+        surface: TokenColor(hex: 0x1A1D2B),
+        border: TokenColor(hex: 0x424862),
+        ink: TokenColor(hex: 0xF0F1FA),
+        muted: TokenColor(hex: 0xB6BDD5),
+        accent: TokenColor(hex: 0xB5A4FF),
+        danger: TokenColor(hex: 0xFFA4AC)
     )
 
     public static let light = DesignPalette(
-        background: RGBColor(hex: 0xF7F8FC),
-        surface: RGBColor(hex: 0xFFFFFF),
-        border: RGBColor(hex: 0xD3D7E5),
-        ink: RGBColor(hex: 0x191C2B),
-        muted: RGBColor(hex: 0x535B73),
-        accent: RGBColor(hex: 0x4F46E5),
-        danger: RGBColor(hex: 0xA12C35)
+        background: TokenColor(hex: 0xF7F8FC),
+        surface: TokenColor(hex: 0xFFFFFF),
+        border: TokenColor(hex: 0xD3D7E5),
+        ink: TokenColor(hex: 0x191C2B),
+        muted: TokenColor(hex: 0x535B73),
+        accent: TokenColor(hex: 0x4F46E5),
+        danger: TokenColor(hex: 0xA12C35)
     )
 
     public static func palette(for scheme: ColorSchemeKind) -> DesignPalette {
