@@ -24,11 +24,25 @@
 //!
 //! Injection needs to see the request head, so a bridge with a token reads the
 //! head of the FIRST request on each TCP connection, rewrites it, and splices the
-//! rest. Requests after the first on a kept-alive connection pass through
-//! unmodified: the clients here all send `Connection: close` or open a connection
-//! per request (see `http::encode_request`), and a client that does keep one alive
-//! authenticates its first request. Without a token the bridge is a pure splice
-//! and never looks at a byte.
+//! rest. THE REWRITE FORCES `Connection: close`, so there is never a second
+//! request on that connection to go out without the token: a keep-alive client
+//! just opens a new connection, which is a new first request. (Before this, a
+//! kept-alive second request went through unauthenticated and surfaced only as a
+//! 401 from the server.) Without a token the bridge is a pure splice and never
+//! looks at a byte.
+//!
+//! # Trust boundary
+//!
+//! **A bridge with a token gives that token's authority to every process on this
+//! machine that can open `127.0.0.1:<port>`.** There is no peer authentication on
+//! a loopback TCP port, and a local process that sends no `Authorization` simply
+//! gets the bridge's. That is the price of keeping the token out of the runner's
+//! own environment, and it is the right trade only on a host whose local
+//! processes are already trusted with the runner (a dedicated runner Mac). The
+//! token should be a runner's, and the ticket a runner ticket, which
+//! `serve --runner-only` narrows to the runner endpoints: the worst a local
+//! process can do is what the runner itself could. The port is loopback only and
+//! the token file is read once and never logged.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
