@@ -117,9 +117,9 @@ func packed(label, repo, commit string, want []string) {
 func main() {
 	w.Main(func() {
 		w.Step("the script is there")
-		w.Must(exec.Command("caos", "get", "-r", "/cas/args/in").Run())
-		_, err := os.Stat("/cas/args/in/DEEP-DEPS/stack/prune-dev-refs")
-		w.True(err == nil, "stack/prune-dev-refs is not mounted under DEEP-DEPS")
+		w.GetAll(stackDir)
+		_, err := os.Stat(stackScript)
+		w.True(err == nil, "stack/prune-dev-refs is not in the bound --stack tree")
 
 		kept := []string{"refs/caos/dev", "refs/heads/caos-test/state", "refs/heads/caos-test-workspace"}
 
