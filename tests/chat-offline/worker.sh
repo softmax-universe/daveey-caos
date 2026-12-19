@@ -41,9 +41,33 @@ mkfifo stub/response-1.json
 
 stub_pid=""
 client_pid=""
+# SESSION REFS THIS TEST MAKES ARE DELETED ON EXIT (design/suite-speed/NOTES.md,
+# Night 2, "session refs"): the `talk` below creates a session head ref and a
+# creator membership ref on the shared dev server's repo, and nothing else ever
+# removes them. Only the sessions THIS worker generated ($conv, $queued_conv,
+# $bad_conv, by their hex key) are named, so a real session sharing the stack is
+# never touched. Best effort: a failed cleanup must not fail (or mask the failure
+# of) the test. Set before any of them is chosen, so an early failure is safe.
+conv=""
+queued_conv=""
+bad_conv=""
+cleanup_session_refs() {
+  local s k ref_name refs=()
+  for s in "$conv" "$queued_conv" "$bad_conv"; do
+    [ -n "$s" ] || continue
+    k=$(printf '%s' "$s" | od -An -v -tx1 | tr -d '[:space:]')
+    while read -r _ ref_name; do
+      [ -n "$ref_name" ] && refs+=("$ref_name")
+    done < <(git ls-remote --refs caos \
+      "refs/caos/v4/sessions/$k/*" "refs/caos/v4/users/*/sessions/*/$k" 2>/dev/null || true)
+  done
+  [ ${#refs[@]} -gt 0 ] || return 0
+  git push -q caos --delete "${refs[@]}" >/dev/null 2>&1 || true
+}
 cleanup() {
   if [ -n "$client_pid" ]; then kill "$client_pid" 2>/dev/null || true; fi
   if [ -n "$stub_pid" ]; then kill "$stub_pid" 2>/dev/null || true; fi
+  cleanup_session_refs
 }
 trap cleanup EXIT
 
