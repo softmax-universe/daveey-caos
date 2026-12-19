@@ -3141,6 +3141,7 @@ mod darwin {
         pub(super) registry: Arc<SlotRegistry>,
         pub(super) started_at_unix: u64,
         pub(super) last_poll_error: Arc<Mutex<Option<String>>>,
+        pub(super) cached_cache_bytes: Arc<std::sync::atomic::AtomicU64>,
     }
 
     pub(super) fn handle_control_request(ctx: &ControlContext, line: &str) -> serde_json::Value {
@@ -3167,7 +3168,7 @@ mod darwin {
                     obj.insert(
                         "storage".into(),
                         serde_json::json!({
-                            "cache_bytes": dir_size_bytes(&ctx.config.cache_root),
+                            "cache_bytes": ctx.cached_cache_bytes.load(Ordering::Relaxed),
                             "free_disk_bytes": free,
                             "evict_threshold_bytes": LOW_DISK_EVICT_WORKSPACES_BYTES,
                             "purge_threshold_bytes": LOW_DISK_PURGE_ALL_BYTES,
@@ -3217,6 +3218,11 @@ mod darwin {
             }
             Some("clear_cache") => {
                 let cleared = clear_idle_caches(&ctx.config.cache_root, &ctx.registry);
+                let cache_root = ctx.config.cache_root.clone();
+                let cached = Arc::clone(&ctx.cached_cache_bytes);
+                std::thread::spawn(move || {
+                    cached.store(dir_size_bytes(&cache_root), Ordering::Relaxed);
+                });
                 serde_json::json!({"ok": true, "cleared_slots": cleared})
             }
             Some(other) => serde_json::json!({"ok": false, "error": format!("unknown cmd {other:?}")}),
@@ -3274,6 +3280,21 @@ mod darwin {
     }
 
     fn spawn_control_server(listener: std::os::unix::net::UnixListener, ctx: Arc<ControlContext>) {
+        // Refresh cache_bytes asynchronously so `snapshot` never blocks on a
+        // recursive walk over large Xcode/DerivedData slot caches.
+        let bg_root = ctx.config.cache_root.clone();
+        let bg_cached = Arc::clone(&ctx.cached_cache_bytes);
+        std::thread::spawn(move || {
+            loop {
+                bg_cached.store(dir_size_bytes(&bg_root), Ordering::Relaxed);
+                for _ in 0..30 {
+                    if SHUTTING_DOWN.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        });
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 match stream {
@@ -3413,6 +3434,7 @@ mod darwin {
                 registry: Arc::clone(&registry),
                 started_at_unix: unix_now(),
                 last_poll_error: Arc::clone(&last_poll_error),
+                cached_cache_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             });
             spawn_control_server(listener, ctx);
             eprintln!("caos-runnerd: control socket at {sock}");
@@ -3804,6 +3826,7 @@ mod darwin {
                 registry: Arc::clone(&registry),
                 started_at_unix: 42,
                 last_poll_error: Arc::new(Mutex::new(Some("boom".to_string()))),
+                cached_cache_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             });
             spawn_control_server(listener, ctx);
             let call = |req: &str| -> serde_json::Value {
