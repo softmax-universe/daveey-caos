@@ -2,6 +2,7 @@
 # ARG TREE, which dev/run-test then runs.
 #
 # A WORKER TEST of stack/prune-dev-refs (design/suite-speed/NOTES.md, finding
-# 21). `stack` is reached through `/cas/args/in/DEEP-DEPS/stack` (unevaluated:
-# it is a plain directory of scripts), so nothing is bound with `:@=` here.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go
+# 21). THE SUBJECT IS BOUND, the way tests/cloud-setup binds its own: `stack` is
+# a plain directory of scripts (no `.caos-expr`), so `--stack:@=DEEP-DEPS/stack`
+# hands it over as data, and a change to any script in it re-keys this test.
+curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --stack:@=DEEP-DEPS/stack
