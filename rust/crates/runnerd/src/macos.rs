@@ -2923,31 +2923,44 @@ mod darwin {
             return requeue_for_shutdown(consumed_auth_tag);
         }
 
-        registry.remove_slot(slot_id);
-
         match outcome {
-            Ok((status, raw_log, timed_out)) => {
+            Ok((status, raw_log, timed_out, cancelled)) => {
                 let masked = mask_secrets(raw_log, &job.secret_values);
                 eprint!("{masked}");
-                if timed_out {
+                let exit_code = status.code();
+                if cancelled {
+                    // Settle the claimed nonce as failed: `post_requeue` would
+                    // re-dispatch the job the user just stopped.
+                    let error = "cancelled by user";
+                    eprintln!("runnerd slot {slot_id}: arg_tree {}: {error}", job.arg_tree);
+                    registry.finish_slot(slot_id, exit_code, RunOutcome::Cancelled, &masked);
+                    if let Err(e) = post_macos_failure(config, job, error, &masked) {
+                        eprintln!("runnerd slot {slot_id}: reporting failure: {e}");
+                    }
+                } else if timed_out {
                     let error = format!(
                         "host worker timed out after {}s",
                         config.job_timeout.as_secs()
                     );
                     eprintln!("runnerd slot {slot_id}: arg_tree {}: {error}", job.arg_tree);
+                    registry.finish_slot(slot_id, exit_code, RunOutcome::TimedOut, &masked);
                     if let Err(e) = post_macos_failure(config, job, &error, &masked) {
                         eprintln!("runnerd slot {slot_id}: reporting failure: {e}");
                     }
                 } else if !status.success() {
                     let error = format!("host worker exited with {status}");
                     eprintln!("runnerd slot {slot_id}: arg_tree {}: {error}", job.arg_tree);
+                    registry.finish_slot(slot_id, exit_code, RunOutcome::Failed, &masked);
                     if let Err(e) = post_macos_failure(config, job, &error, &masked) {
                         eprintln!("runnerd slot {slot_id}: reporting failure: {e}");
                     }
+                } else {
+                    registry.finish_slot(slot_id, exit_code, RunOutcome::Ok, &masked);
                 }
             }
             Err(error) => {
                 eprintln!("runnerd slot {slot_id}: arg_tree {}: {error}", job.arg_tree);
+                registry.finish_slot(slot_id, None, RunOutcome::Failed, &error);
                 if let Err(e) = post_macos_failure(config, job, &error, "") {
                     eprintln!("runnerd slot {slot_id}: reporting failure: {e}");
                 }
