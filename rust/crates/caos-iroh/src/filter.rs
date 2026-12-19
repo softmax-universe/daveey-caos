@@ -348,8 +348,7 @@ mod tests {
                 .unwrap_err();
         assert_eq!(folded.status, 400);
 
-        let upgrade =
-            admit_str("GET /run HTTP/1.1\r\nUpgrade: websocket\r\n\r\n").unwrap_err();
+        let upgrade = admit_str("GET /run HTTP/1.1\r\nUpgrade: websocket\r\n\r\n").unwrap_err();
         assert_eq!(upgrade.status, 400);
     }
 
