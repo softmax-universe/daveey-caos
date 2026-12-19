@@ -204,7 +204,9 @@ async fn read_head_and_inject(socket: &mut TcpStream, token: &str) -> Result<Vec
 
 /// Offset just past the blank line ending the head, if the head is complete.
 pub(crate) fn find_head_end(raw: &[u8]) -> Option<usize> {
-    raw.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4)
+    raw.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| at + 4)
 }
 
 /// Add `Authorization: Bearer <token>` to a buffer that begins with a complete
