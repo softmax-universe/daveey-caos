@@ -170,5 +170,9 @@ func main() {
 			w.True(failed && strings.Contains(text, c.want),
 				"%s %v: failed=%v %q (want %q)", c.name, c.params, failed, text, c.want)
 		}
+
+		// std/go's /worker script leaves an empty /cas/out when a script wrote
+		// none; a compiled worker has no such wrapper, so it reports.
+		w.Report("std-git-history: ALL PASS\n")
 	})
 }

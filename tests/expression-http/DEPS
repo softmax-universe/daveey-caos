@@ -2,5 +2,10 @@
 #
 # hello is the worker every run below executes: small, and its answer is a
 # plain blob whose text depends only on the arguments it was given.
-../../std/go go
 ../../std/hello hello
+# The test's compiled worker's build: std/go-build compiles the test's
+# worker.go, std/image-with-worker bakes it onto std/go-runtime, which carries
+# no Go toolchain.
+../../std/go-build go-build
+../../std/image-with-worker image-with-worker
+../../std/go-runtime go-runtime
