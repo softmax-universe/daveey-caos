@@ -5,4 +5,12 @@
 # work it will not wait for — and every part here is a worker: one Go program
 # that plays the test, the self-dispatching fixture, the launcher and the
 # detached job, chosen by --role.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go
+#
+# The program is COMPILED ONCE, not `go run` per job: std/go-build builds
+# worker.go and std/image-with-worker bakes the binary onto std/go-runtime, so
+# every role and stage execs a prebuilt program (design/suite-speed/NOTES.md,
+# night 2). It needs nothing of the Go toolchain (it runs `caos` only) and
+# there is no `worker1`: each role and stage re-binds `base` alone.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE
