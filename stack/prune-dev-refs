@@ -53,14 +53,6 @@ ephemeral() { # the refnames this may drop, one per line, from stdin
   done
 }
 
-# Loose ref files older than an hour: `find -mmin +60` without find.
-old_loose_refs() {
-  local f
-  for f in $(cd "$git_dir" && git ls-files --others 2>/dev/null; true); do :; done
-  ( cd "$git_dir" && shopt -s globstar nullglob && for f in refs/**; do
-      [ -f "$f" ] && [ -n "$(find_old "$f")" ] && printf '%s\n' "$f"
-    done )
-}
 
 if [ "$alone" = --pack-only ]; then
   doomed=
