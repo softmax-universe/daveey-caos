@@ -300,14 +300,42 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "POST /runner/poll HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\
-             Authorization: Bearer tok\r\n\r\n{}"
+             Authorization: Bearer tok\r\nConnection: close\r\n\r\n{}"
         );
     }
 
     #[test]
     fn a_callers_own_authorization_is_never_overwritten() {
         let raw = b"GET / HTTP/1.1\r\nauthorization: Bearer theirs\r\n\r\n";
-        assert_eq!(inject_bearer(raw, "mine").unwrap(), raw.to_vec());
+        let out = String::from_utf8(inject_bearer(raw, "mine").unwrap()).unwrap();
+        assert_eq!(
+            out,
+            "GET / HTTP/1.1\r\nauthorization: Bearer theirs\r\nConnection: close\r\n\r\n"
+        );
+        assert!(!out.contains("mine"));
+    }
+
+    /// A keep-alive client is turned into a close one, so its second request is a
+    /// new connection and a new first request, and gets the token too.
+    #[test]
+    fn keep_alive_is_replaced_by_close() {
+        let raw = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n";
+        let out = String::from_utf8(inject_bearer(raw, "t").unwrap()).unwrap();
+        assert_eq!(
+            out,
+            "GET / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn a_head_that_is_not_strictly_crlf_is_refused() {
+        for raw in [
+            &b"GET / HTTP/1.1\r\nX: a\nAuthorization: x\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nX: a\rb\r\n\r\n",
+            b"GET / HTTP/1.1\r\nX: a\0b\r\n\r\n",
+        ] {
+            assert!(inject_bearer(raw, "t").is_err(), "{raw:?}");
+        }
     }
 
     #[test]
