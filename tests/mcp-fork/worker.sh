@@ -46,8 +46,33 @@ subjects() { git log --format=%s "$1" | tr '\n' ' '; }
 
 stamp="$(date +%s)-$$"
 
+# THE SESSION REFS THIS TEST MAKES ARE DELETED ON EXIT (design/suite-speed/NOTES.md,
+# Night 2, "session refs"): every session below creates a head ref and a creator
+# membership ref on the shared dev server's repo, and nothing else ever removes
+# them. Only the sessions THIS worker generated are named ($a, $f, $b, $g, $o,
+# $p, recorded as cc/<id>; the refused resume-x/$y are never recorded, and
+# deleting them is harmless), by their hex key, so a real session sharing the
+# stack is never touched. Best effort: a failed cleanup must not fail (or mask
+# the failure of) the test.
+made_sessions=()
+cleanup_session_refs() {
+  local s k ref refs=()
+  [ ${#made_sessions[@]} -gt 0 ] || return 0
+  for s in "${made_sessions[@]}"; do
+    k=$(printf 'cc/%s' "$s" | od -An -tx1 | tr -d ' \n')
+    while read -r _ ref; do
+      [ -n "$ref" ] && refs+=("$ref")
+    done < <(git ls-remote --refs caos \
+      "refs/caos/v4/sessions/$k/*" "refs/caos/v4/users/*/sessions/*/$k" 2>/dev/null || true)
+  done
+  [ ${#refs[@]} -gt 0 ] || return 0
+  git push -q caos --delete "${refs[@]}" >/dev/null 2>&1 || true
+}
+trap cleanup_session_refs EXIT
+
 echo "== a finished session to pick up ==" >&2
 a="resume-a-$stamp"
+made_sessions+=("$a")
 prompt "$a" "first prompt of the original" >/dev/null
 stop "$a" "the original is done"
 head_a=$(head_of "cc/$a")
@@ -55,6 +80,7 @@ head_a=$(head_of "cc/$a")
 
 echo "== fork: a new branch from the same commit ==" >&2
 f="resume-f-$stamp"
+made_sessions+=("$f")
 out=$(prompt "$f" "/fork-caos-session $head_a")
 case "$out" in
   *"forked from $head_a"*) ;;
@@ -82,6 +108,7 @@ stop "$f" "forked and done"
 echo "== a head left open is used as it is ==" >&2
 # A session that died mid-turn: its prompt was recorded, its Stop never fired.
 b="resume-b-$stamp"
+made_sessions+=("$b")
 prompt "$b" "a turn that never finished" >/dev/null
 head_b=$(head_of "cc/$b")
 [ -n "$head_b" ] || fail "the open session was never recorded"
@@ -91,6 +118,7 @@ case "$(subjects "$head_b")" in
 esac
 
 g="resume-g-$stamp"
+made_sessions+=("$g")
 prompt "$g" "/fork-caos-session $head_b" >/dev/null
 head_g=$(head_of "cc/$g")
 [ -n "$head_g" ] || fail "an open head could not be forked"
@@ -108,6 +136,7 @@ echo "== a session rooted on G3 forks with --base ==" >&2
 # finds no base to merge that repository's commit in from.
 bare_hook() { printf "%s\n" "$1" | "$CAOS_CLI" $CAOS_MCP_SERVER mcp hook $CAOS_MCP_ARGS; }
 o="resume-o-$stamp"
+made_sessions+=("$o")
 bare_hook "$(jq -nc --arg s "$o" '{hook_event_name:"UserPromptSubmit",session_id:$s,prompt:"a G3-rooted session"}')" >/dev/null
 bare_hook "$(jq -nc --arg s "$o" '{hook_event_name:"Stop",session_id:$s,last_assistant_message:"done"}')" >/dev/null
 head_o=$(head_of "cc/$o")
@@ -118,6 +147,7 @@ if git merge-base "$head_o" "$content" >/dev/null; then
 fi
 
 p="resume-p-$stamp"
+made_sessions+=("$p")
 out=$(prompt "$p" "/fork-caos-session $head_o")
 case "$out" in
   *"forked from $head_o"*) ;;
