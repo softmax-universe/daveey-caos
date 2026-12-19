@@ -222,5 +222,9 @@ func main() {
 		w.True(code == 200, "version: HTTP %d: %s", code, body)
 		w.True(body != "" && len(strings.Fields(body)) == 1, "version should be one word, got %q", body)
 		fmt.Fprintf(os.Stderr, "  ok: %s\n", body)
+
+		// std/go's /worker script leaves an empty /cas/out when a script wrote
+		// none; a compiled worker has no such wrapper, so it reports.
+		w.Report("expression-http: ALL PASS\n")
 	})
 }
