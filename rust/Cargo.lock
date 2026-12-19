@@ -3557,10 +3557,12 @@ dependencies = [
 name = "runnerd"
 version = "0.1.0"
 dependencies = [
+ "caos-iroh",
  "caos-world",
  "minreq",
  "serde_json",
  "sha1",
+ "tokio",
 ]
 
 [[package]]
