@@ -39,7 +39,9 @@ ephemeral() { # the refnames this may drop, one per line, from stdin
   grep -E '^refs/caos/(res|req|v3|v4)/|^refs/heads/' | grep -vE '^refs/heads/caos-test(/|-workspace$)' || true
 }
 
-if [ "$alone" = --alone ]; then
+if [ "$alone" = --pack-only ]; then
+  doomed=
+elif [ "$alone" = --alone ]; then
   doomed=$(git --git-dir="$git_dir" for-each-ref --format='%(refname)' | ephemeral)
 else
   doomed=$(cd "$git_dir" && find refs -type f -mmin +60 | ephemeral | grep -vE '^refs/caos/(v3|v4)/' || true)
