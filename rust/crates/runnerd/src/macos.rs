@@ -262,6 +262,7 @@ mod imp {
             self.runs.push_back(rec);
         }
 
+        #[cfg(test)]
         pub(crate) fn len(&self) -> usize {
             self.runs.len()
         }
