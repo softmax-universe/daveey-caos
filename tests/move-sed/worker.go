@@ -175,7 +175,9 @@ func build() {
 
 // stage is this test curried for stage s.
 func stage(s string) string {
-	return w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+	// Compiled (std/go-build on std/go-runtime): the image IS the program, so
+	// there is no worker1 to carry.
+	return w.Caos("curry", "--base:@=/cas/args/base",
 		"--stage="+s, "--test-salt:@=/cas/args/test-salt", "--tool:@=/cas/args/tool")
 }
 
