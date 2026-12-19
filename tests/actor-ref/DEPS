@@ -1,2 +1,7 @@
 # What this test reaches for (format `<path> <name>`).
-../../std/go go
+# The test's compiled worker's build: std/go-build compiles worker.go,
+# std/image-with-worker bakes it onto std/go-runtime, which carries git and no
+# Go toolchain.
+../../std/go-build go-build
+../../std/image-with-worker image-with-worker
+../../std/go-runtime go-runtime
