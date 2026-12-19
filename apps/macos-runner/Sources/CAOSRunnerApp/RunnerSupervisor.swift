@@ -2,34 +2,52 @@ import AppKit
 import CAOSRunnerCore
 import Foundation
 
-/// Owns the child `caos-runnerd` process (design section 2.2).
+/// Supervises the child `caos-runnerd` process (design section 2.2).
 ///
-/// Parent-death safety: macOS `Process` closes every fd above 2 in the child, so
-/// the pipe's read end is attached as the child's *stdin* and
-/// `CAOS_MACOS_PARENT_FD=0` tells the daemon to watch it. We keep the write end
-/// open for our whole lifetime; if we crash or are SIGKILLed the kernel closes
-/// it, the daemon's `read(0)` returns EOF, and it shuts itself down.
-final class RunnerSupervisor {
-    enum State: Equatable {
-        case stopped
-        case running(pid: Int32)
-        case draining
-    }
+/// The process mechanics (parent-death pipe as the child's stdin, SIGTERM then
+/// SIGKILL escalation) live in `CAOSRunnerCore.DaemonProcess` so they are unit
+/// tested. This class adds the app-level policy: locating the helper binary,
+/// building the environment, and respawning after a crash with backoff.
+///
+/// All mutable state is serialized on `queue`, hence `@unchecked Sendable`.
+final class RunnerSupervisor: @unchecked Sendable {
+    typealias State = DaemonProcess.State
 
     static let drainTimeout: TimeInterval = 12
 
     private let paths: RunnerPaths
+    private let policy: RestartPolicy
     private let queue = DispatchQueue(label: "com.softmax.caos.runner.supervisor")
-    private var process: Process?
-    private var parentDeathPipe: Pipe?
-    private(set) var state: State = .stopped
-    private var restartOnExit = false
-    private var onStateChange: ((State) -> Void)?
+    private let onStateChange: (@Sendable (State) -> Void)?
+    private let onGaveUp: (@Sendable (Int) -> Void)?
+    private var daemon: DaemonProcess!
+    private var failureStreak = 0
+    private var restartOnExit = true
+    private var pendingRespawn: DispatchWorkItem?
+    private var lastSettings = RunnerSettings()
+    private var lastEnvironment: [String: String] = [:]
 
-    init(paths: RunnerPaths, onStateChange: ((State) -> Void)? = nil) {
+    init(
+        paths: RunnerPaths,
+        policy: RestartPolicy = RestartPolicy(),
+        onStateChange: (@Sendable (State) -> Void)? = nil,
+        onGaveUp: (@Sendable (Int) -> Void)? = nil
+    ) {
         self.paths = paths
+        self.policy = policy
         self.onStateChange = onStateChange
+        self.onGaveUp = onGaveUp
+        self.daemon = DaemonProcess(
+            onState: { state in
+                DispatchQueue.main.async { onStateChange?(state) }
+            },
+            onExit: { [weak self] kind in
+                self?.queue.async { self?.handleExit(kind) }
+            })
     }
+
+    var state: State { daemon.state }
+    var pid: Int32? { daemon.pid }
 
     /// `Contents/Helpers/caos-runnerd` next to `Contents/MacOS/CAOSRunner`, with a
     /// sibling fallback so a plain `swift run` dev checkout can find a daemon too.
@@ -51,105 +69,70 @@ final class RunnerSupervisor {
 
     @discardableResult
     func start(settings: RunnerSettings, environment: [String: String]) -> Bool {
-        var started = false
         queue.sync {
-            guard process == nil else { started = true; return }
-            guard let url = RunnerSupervisor.daemonURL() else { return }
-
-            let pipe = Pipe()
-            let child = Process()
-            child.executableURL = url
-            child.arguments = DaemonEnvironment.arguments
-            child.environment = DaemonEnvironment.build(
-                base: environment, plistEnvironment: [:], settings: settings,
-                controlSocketPath: paths.controlSocket.path)
-            child.standardInput = pipe.fileHandleForReading
-            try? FileManager.default.createDirectory(
-                at: paths.logsDirectory, withIntermediateDirectories: true)
-            let log = paths.logsDirectory.appendingPathComponent("runnerd.log")
-            if !FileManager.default.fileExists(atPath: log.path) {
-                FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
-            }
-            if let handle = try? FileHandle(forWritingTo: log) {
-                handle.seekToEndOfFile()
-                child.standardOutput = handle
-                child.standardError = handle
-            }
-            child.terminationHandler = { [weak self] proc in
-                self?.queue.async { self?.childExited(proc) }
-            }
-            do {
-                try child.run()
-            } catch {
-                return
-            }
-            // The child owns its copy of the read end; closing ours means EOF is
-            // delivered exactly when *our* write end goes away.
-            try? pipe.fileHandleForReading.close()
-            process = child
-            parentDeathPipe = pipe
-            setState(.running(pid: child.processIdentifier))
-            started = true
+            restartOnExit = true
+            lastSettings = settings
+            lastEnvironment = environment
+            return spawn()
         }
-        return started
     }
 
-    private func childExited(_ proc: Process) {
-        guard process === proc else { return }
-        process = nil
-        try? parentDeathPipe?.fileHandleForWriting.close()
-        parentDeathPipe = nil
-        setState(.stopped)
+    /// Must run on `queue`.
+    private func spawn() -> Bool {
+        guard let url = RunnerSupervisor.daemonURL() else { return false }
+        let config = DaemonProcess.Config(
+            executable: url,
+            arguments: DaemonEnvironment.arguments,
+            environment: DaemonEnvironment.build(
+                base: lastEnvironment, plistEnvironment: [:], settings: lastSettings,
+                controlSocketPath: paths.controlSocket.path),
+            logFile: paths.logsDirectory.appendingPathComponent("runnerd.log"))
+        return daemon.start(config)
     }
 
-    private func setState(_ new: State) {
-        state = new
-        let callback = onStateChange
-        DispatchQueue.main.async { callback?(new) }
+    /// Must run on `queue`.
+    private func handleExit(_ kind: DaemonProcess.ExitKind) {
+        guard case let .unexpected(_, uptime) = kind, restartOnExit else { return }
+        switch policy.decide(previousFailures: failureStreak, uptime: uptime) {
+        case let .respawn(delay, failures):
+            failureStreak = failures
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.restartOnExit else { return }
+                _ = self.spawn()
+            }
+            pendingRespawn = item
+            queue.asyncAfter(deadline: .now() + delay, execute: item)
+        case let .giveUp(failures):
+            restartOnExit = false
+            onGaveUp?(failures)
+        }
     }
 
-    /// SIGTERM, wait up to `timeout` for active slots to drain/requeue, then
-    /// SIGKILL as a last resort. Returns once the child is gone.
+    /// Stops respawning, SIGTERMs the daemon, waits up to `timeout` for active
+    /// slots to drain/requeue, then SIGKILLs. Blocks the calling thread: never
+    /// call it from the main thread.
     func drainAndStop(timeout: TimeInterval = RunnerSupervisor.drainTimeout) {
-        var child: Process?
         queue.sync {
-            child = process
-            if child != nil { setState(.draining) }
+            restartOnExit = false
+            pendingRespawn?.cancel()
+            pendingRespawn = nil
         }
-        guard let child else { return }
-        kill(child.processIdentifier, SIGTERM)
-        let deadline = Date().addingTimeInterval(timeout)
-        while child.isRunning, Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.1)
-        }
-        if child.isRunning {
-            kill(child.processIdentifier, SIGKILL)
-            child.waitUntilExit()
-        }
-        queue.sync {
-            if process === child {
-                process = nil
-                try? parentDeathPipe?.fileHandleForWriting.close()
-                parentDeathPipe = nil
-                setState(.stopped)
-            }
-        }
+        daemon.drainAndStop(timeout: timeout)
     }
 
     /// Drain + respawn the daemon without quitting the UI (Connection tab).
+    /// Blocks the calling thread for the drain.
     func restart(settings: RunnerSettings, environment: [String: String]) {
         drainAndStop()
+        queue.sync { failureStreak = 0 }
         start(settings: settings, environment: environment)
-    }
-
-    var pid: Int32? {
-        if case let .running(pid) = state { return pid }
-        return nil
     }
 }
 
 /// SIGTERM/SIGINT forwarding: both run the same graceful shutdown as Quit, so
 /// every `launchctl bootout` redeploy drains cleanly (design section 2.2.2).
+/// The handler fires on the main queue and must itself move any blocking drain
+/// off the main thread.
 final class SignalForwarder {
     private var sources: [DispatchSourceSignal] = []
 
