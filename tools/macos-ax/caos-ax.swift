@@ -281,6 +281,7 @@ private func cmdOpenURL(args: [String]) -> Never {
             urlString = a
         }
     }
+    requireAXActionsAllowed(command: "open-url")
     guard let rawURL = urlString,
           let parsed = URL(string: rawURL),
           let scheme = parsed.scheme?.lowercased(),
