@@ -319,7 +319,8 @@ mod tests {
     /// new connection and a new first request, and gets the token too.
     #[test]
     fn keep_alive_is_replaced_by_close() {
-        let raw = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n";
+        let raw = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\
+                    Keep-Alive: timeout=5\r\n\r\n";
         let out = String::from_utf8(inject_bearer(raw, "t").unwrap()).unwrap();
         assert_eq!(
             out,
