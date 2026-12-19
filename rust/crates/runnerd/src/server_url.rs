@@ -213,14 +213,9 @@ mod tests {
 
     #[test]
     fn a_ticket_becomes_a_loopback_url() {
-        // A syntactically valid ticket for a key nobody holds: binding the bridge
-        // dials nothing (the connection is made by the first request).
-        let url = "caos://endpointadmmmhzqwnoqkaxdq5iqjh3oqksrfazvl5tkn2kmxjlvtcv3xb2ec5ahk6rsuiaac4mj6aa";
-        let url = if caos_iroh::Ticket::parse(url).is_ok() {
-            url.to_string()
-        } else {
-            return;
-        };
+        // A ticket for a key nobody holds: binding the bridge dials nothing (the
+        // connection is made by the first request).
+        let url = caos_iroh::Ticket::for_secret_bytes(&[9u8; 32]).to_url();
         let resolved = resolve(None, Some(&url), "http://d", Some("tok")).unwrap();
         assert!(resolved.url.starts_with("http://127.0.0.1:"), "{}", resolved.url);
         assert!(resolved._bridge.is_some());
