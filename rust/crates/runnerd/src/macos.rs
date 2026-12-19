@@ -118,6 +118,184 @@ mod imp {
 
     pub(crate) use crate::{git_blob_oid, sha1_hex};
 
+    pub(crate) const ENV_CONTROL_SOCKET: &str = "CAOS_MACOS_CONTROL_SOCKET";
+    pub(crate) const ENV_PAUSED_PROFILES: &str = "CAOS_MACOS_PAUSED_PROFILES";
+    pub(crate) const ENV_START_PAUSED: &str = "CAOS_MACOS_START_PAUSED";
+    pub(crate) const ENV_PARENT_FD: &str = "CAOS_MACOS_PARENT_FD";
+    /// Capacity of the in-memory `recent_runs` ring buffer served by `snapshot`.
+    pub(crate) const RECENT_RUNS_CAP: usize = 100;
+    /// Most bytes of a job's masked log kept in a `recent_runs` entry.
+    pub(crate) const RECENT_LOG_TAIL_BYTES: usize = 4096;
+
+    /// What `SlotRegistry::register_or_requeue` decided for a freshly polled job.
+    ///
+    /// Both requeue variants post `requeue` to the server; only `RequeueShutdown`
+    /// ends the slot thread. `RequeuePaused` keeps it alive so the slot parks on
+    /// the pause `Condvar` and resumes with full capacity.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum RegisterOutcome {
+        Registered,
+        RequeueShutdown,
+        RequeuePaused,
+    }
+
+    /// Global and per-profile pause flags. Profile names are the full
+    /// `host://...` names, matched by exact name or by `host://` leaf
+    /// (`xcode` matches `host://darwin-arm64/xcode`).
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct PauseState {
+        pub(crate) global: bool,
+        pub(crate) profiles: HashSet<String>,
+    }
+
+    pub(crate) fn profile_leaf(name: &str) -> &str {
+        let spec = name.strip_prefix("host://").unwrap_or(name);
+        spec.rsplit('/').next().unwrap_or(spec)
+    }
+
+    impl PauseState {
+        pub(crate) fn is_paused(&self, profile: &str) -> bool {
+            self.global || self.profiles.contains(profile_key(profile).as_str())
+        }
+
+        pub(crate) fn set(&mut self, profile: Option<&str>, paused: bool) {
+            match profile {
+                None => self.global = paused,
+                Some(p) => {
+                    let key = profile_key(p);
+                    if paused {
+                        self.profiles.insert(key);
+                    } else {
+                        self.profiles.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Canonical key a pause entry is stored under: the leaf of the profile
+    /// name (`host://darwin-arm64/xcode` and `xcode` are the same profile).
+    fn profile_key(name: &str) -> String {
+        profile_leaf(name.trim()).to_string()
+    }
+
+    /// Build the initial pause state from `CAOS_MACOS_PAUSED_PROFILES`
+    /// (comma-separated) and `CAOS_MACOS_START_PAUSED` (`1`/`true`).
+    pub(crate) fn initial_pause_state<F>(lookup_env: F) -> PauseState
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut state = PauseState::default();
+        if let Some(raw) = lookup_env(ENV_PAUSED_PROFILES) {
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                state.set(Some(item), true);
+            }
+        }
+        state.global = lookup_env(ENV_START_PAUSED)
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        state
+    }
+
+    /// How a finished job is reported in `recent_runs`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum RunOutcome {
+        Ok,
+        Failed,
+        TimedOut,
+        Cancelled,
+        AuthRejected,
+    }
+
+    impl RunOutcome {
+        pub(crate) fn as_str(self) -> &'static str {
+            match self {
+                Self::Ok => "ok",
+                Self::Failed => "failed",
+                Self::TimedOut => "timed_out",
+                Self::Cancelled => "cancelled",
+                Self::AuthRejected => "auth_rejected",
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct RunRecord {
+        pub(crate) slot_id: u32,
+        pub(crate) profile: String,
+        pub(crate) arg_tree: String,
+        pub(crate) nonce: String,
+        pub(crate) started_at_unix: u64,
+        pub(crate) duration_ms: u64,
+        pub(crate) exit_code: Option<i32>,
+        pub(crate) outcome: RunOutcome,
+        pub(crate) log_tail: String,
+    }
+
+    impl RunRecord {
+        pub(crate) fn to_json(&self) -> serde_json::Value {
+            serde_json::json!({
+                "slot_id": self.slot_id,
+                "profile": self.profile,
+                "arg_tree": self.arg_tree,
+                "nonce": self.nonce,
+                "started_at_unix": self.started_at_unix,
+                "duration_ms": self.duration_ms,
+                "exit_code": self.exit_code,
+                "outcome": self.outcome.as_str(),
+                "log_tail": self.log_tail,
+            })
+        }
+    }
+
+    /// Last `RECENT_RUNS_CAP` finished jobs, oldest evicted first.
+    #[derive(Debug, Default)]
+    pub(crate) struct RecentRuns {
+        runs: std::collections::VecDeque<RunRecord>,
+    }
+
+    impl RecentRuns {
+        pub(crate) fn push(&mut self, rec: RunRecord) {
+            if self.runs.len() >= RECENT_RUNS_CAP {
+                self.runs.pop_front();
+            }
+            self.runs.push_back(rec);
+        }
+
+        pub(crate) fn len(&self) -> usize {
+            self.runs.len()
+        }
+
+        /// Newest first, as the Activity Monitor lists them.
+        pub(crate) fn newest_first(&self) -> Vec<&RunRecord> {
+            self.runs.iter().rev().collect()
+        }
+    }
+
+    /// Keep at most `RECENT_LOG_TAIL_BYTES` of `log`, cut on a char boundary.
+    pub(crate) fn log_tail_of(log: &str) -> String {
+        if log.len() <= RECENT_LOG_TAIL_BYTES {
+            return log.to_string();
+        }
+        let mut start = log.len() - RECENT_LOG_TAIL_BYTES;
+        while !log.is_char_boundary(start) {
+            start += 1;
+        }
+        log[start..].to_string()
+    }
+
+    /// The parent-death pipe fd named by `CAOS_MACOS_PARENT_FD`. Only fd `0`
+    /// (stdin) is supported: `Foundation.Process` closes every other fd > 2.
+    pub(crate) fn parse_parent_fd(raw: Option<&str>) -> Result<Option<i32>, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some("0") => Ok(Some(0)),
+            Some(other) => Err(format!(
+                "invalid {ENV_PARENT_FD}={other:?}: only 0 (stdin) is supported"
+            )),
+        }
+    }
+
     fn is_valid_host_spec(spec: &str) -> bool {
         !spec.is_empty()
             && !spec.starts_with('-')
