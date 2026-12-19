@@ -1,0 +1,63 @@
+[package]
+name = "caos-iroh-ffi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "C FFI over iroh for the CAOS iOS app: HTTP requests to a caos:// ticket, with per-request cancellation."
+publish = false
+
+# STANDALONE, and deliberately not a member of `rust/Cargo.toml`. The iOS app
+# links this into a `CAOSIroh.xcframework` (build-xcframework.sh); the workspace
+# in `rust/` builds static-musl Linux binaries and its lock is pinned to iroh
+# 1.2. Keeping this separate means neither lock moves when the other does, and
+# `cargo build --locked` in `rust/` is untouched.
+[workspace]
+
+[lib]
+name = "caos_iroh_ffi"
+path = "src/lib.rs"
+# staticlib is what the xcframework slices carry; rlib lets `cargo test` link.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# Same feature choice as rust/crates/caos-iroh: `tls-ring` (not aws-lc-rs, whose
+# C build is a pain to cross-compile for iOS) and no default features, which
+# drops metrics, portmapper and fast-apple-datapath.
+#
+# PINNED EXACTLY (`=`): this crate's lock is the reproducibility record for the
+# shipped binary, and an iroh minor bump is a wire-protocol and API event.
+iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
+# `CaTlsConfig::system()` lives here; iroh re-exports the map but not that.
+# `platform-verifier` makes a relay behind a TLS-intercepting proxy work by
+# reading the OS trust store (Security.framework on iOS).
+iroh-relay = { version = "1", default-features = false, features = ["platform-verifier"] }
+iroh-tickets = "1"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync"] }
+tokio-util = { version = "0.7", default-features = false }
+# Pinned to the version the iOS toolchain was validated against. Cargo resolves
+# one libc for the whole graph, so this is the single place it is named.
+libc = "=0.2.183"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync"] }
+
+# cpufeatures (0.3.2 in this lock) runs inside the first crypto call on iOS and
+# probes `hw.optional.*` sysctls that do not exist on every OS release the app
+# supports; the older 0.2 line aborted on a missing node. The copy in
+# vendor/cpufeatures pins that source in-tree and states the contract (a missing
+# node means "feature absent", never a panic). See vendor/cpufeatures/PATCHES.md.
+[patch.crates-io]
+cpufeatures = { path = "vendor/cpufeatures" }
+
+# NO CROSS-CRATE LTO. With `lto = true` rustc leaves LLVM *bitcode* in the
+# staticlib, written by rustc's LLVM, and Xcode's own `nm`/`ld` (an older LLVM)
+# refuse it ("Unknown attribute kind", "Not an int attribute"): the archive
+# links only if the app's toolchain happens to match rustc's. Native objects
+# (`lto = false`, bitcode not embedded) link with any Xcode. The price is size,
+# which the app's own link-time dead-stripping (`-dead_strip`) takes back.
+[profile.release]
+opt-level = "z"
+lto = false
+codegen-units = 16
+panic = "abort"
+strip = "debuginfo"
