@@ -610,6 +610,9 @@ impl Server {
         if &hello != HELLO {
             return Err(format!("unexpected handshake {hello:?}, not `hello`"));
         }
+        if self.runner_only {
+            return self.answer_filtered(send, recv).await;
+        }
         let stream = match TcpStream::connect(&self.to).await {
             Ok(stream) => stream,
             Err(error) => {
