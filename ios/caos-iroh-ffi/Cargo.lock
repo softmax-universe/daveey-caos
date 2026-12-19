@@ -350,8 +350,6 @@ checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 [[package]]
 name = "cpufeatures"
 version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
 ]
@@ -3820,7 +3818,3 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
-
-[[patch.unused]]
-name = "cpufeatures"
-version = "0.2.17"
