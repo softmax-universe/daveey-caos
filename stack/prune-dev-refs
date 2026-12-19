@@ -32,7 +32,7 @@
 # --pack-only: drop nothing, just pack. What a running stack's periodic pass
 # uses: the refs it is writing right now are not this script's to delete.
 set -euo pipefail
-git_dir=${1:?usage: prune-dev-refs <git-dir> [--alone]}
+git_dir=${1:?usage: prune-dev-refs <git-dir> [--alone|--pack-only]}
 alone=${2:-}
 
 ephemeral() { # the refnames this may drop, one per line, from stdin
