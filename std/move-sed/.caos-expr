@@ -27,4 +27,10 @@ for the top of the session). The result lists every rename, old to new.
 @writer
 @root
 END
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --help=$HELP
+# COMPILED ONCE, not `go run` per job: std/go-build builds worker.go and
+# std/image-with-worker bakes the binary onto std/go-runtime, so a job execs a
+# prebuilt program (design/suite-speed/NOTES.md, night 2). The program needs
+# nothing of the Go toolchain.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --help=$HELP
