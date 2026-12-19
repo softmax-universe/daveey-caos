@@ -45,7 +45,14 @@ if [ -n "$doomed" ]; then
   printf '%s\n' "$doomed" | while IFS= read -r ref; do printf 'delete %s\n' "$ref"; done \
     | git --git-dir="$git_dir" update-ref --stdin
 fi
-if [ "$alone" = --alone ]; then
-  git --git-dir="$git_dir" pack-refs --all
-fi
-echo "prune-dev-refs: dropped $count ref(s)${alone:+, packed the rest}" >&2
+# PACKED EITHER WAY. A loose ref is a file the advertisement and receive-pack's
+# `rev-list --not --all` connectivity check each open, so ~6,600 of them cost
+# 0.45s a push against 0.3s packed (design/suite-speed/NOTES.md, finding 21).
+# `pack-refs --all` is safe with a peer alive: it takes packed-refs.lock, writes
+# the new file, and only then removes loose files whose value it packed (and
+# only if unchanged since), so a concurrent push either lands before and is
+# packed, or after and stays loose. Readers see the ref in one place or the
+# other. `--all` is what packs refs/heads and refs/caos too; the default packs
+# tags only.
+git --git-dir="$git_dir" pack-refs --all
+echo "prune-dev-refs: dropped $count ref(s), packed the rest" >&2
