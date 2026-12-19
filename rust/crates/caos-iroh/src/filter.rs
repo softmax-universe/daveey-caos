@@ -318,7 +318,10 @@ mod tests {
         let refusal = admit_str("POST /mcp HTTP/1.1\r\nHost: x\r\n\r\n").unwrap_err();
         assert_eq!(refusal.status, 403);
         let response = String::from_utf8(refusal.to_response()).unwrap();
-        assert!(response.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{response}");
+        assert!(
+            response.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{response}"
+        );
         assert!(response.contains("/mcp"), "{response}");
     }
 
