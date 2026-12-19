@@ -18,6 +18,9 @@ while [ $# -gt 0 ]; do
     --remote) REMOTE_HOST="${2:-}"; shift 2 ;;
     --remote=*) REMOTE_HOST="${1#*=}"; shift ;;
     --server-url) SERVER_URL="${2:-}"; shift 2 ;;
+    --server-url=*) SERVER_URL="${1#*=}"; shift ;;
+    --server-url-file) SERVER_URL_FILE="${2:-}"; shift 2 ;;
+    --server-url-file=*) SERVER_URL_FILE="${1#*=}"; shift ;;
     --identity) CODESIGN_IDENTITY="${2:-}"; shift 2 ;;
     --iphone-paired-worker1-oid) IPHONE_WORKER1_OID="${2:-}"; shift 2 ;;
     --iphone-paired-worker1-oid=*) IPHONE_WORKER1_OID="${1#*=}"; shift ;;
