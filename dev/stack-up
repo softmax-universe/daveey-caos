@@ -351,7 +351,10 @@ fi
     kill -0 "$serve" 2>/dev/null || break
     bash ./stack/prune-dev-refs "$state/git" --pack-only || true
   done
-) >> "$run/logs/pack-refs.log" 2>&1 </dev/null &
+# fd 8 is the shared .users.lock: close it here, or this loop would keep a dead
+# stack counted as alive for up to two minutes and block the next stack's
+# `flock -xn 8` cleanup.
+) >> "$run/logs/pack-refs.log" 2>&1 </dev/null 8>&- &
 
 # Where the next command finds a client, as a directory of symlinks: environment
 # does not survive back to the caller, which is a separate process under the
