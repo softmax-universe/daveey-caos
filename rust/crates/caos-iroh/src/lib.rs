@@ -729,10 +729,28 @@ impl Server {
         let remaining = (admitted.content_length - first) as u64;
         let (mut backend_read, mut backend_write) = stream.into_split();
         let up = async move {
-            let mut body = AsyncReadExt::take(&mut recv, remaining);
-            tokio::io::copy(&mut body, &mut backend_write)
+            // IDLE timeout per read, so a slow link carrying a big body is fine
+            // and a stream that goes quiet while a body is owed is dropped.
+            let mut left = remaining;
+            let mut chunk = vec![0u8; 64 * 1024];
+            while left > 0 {
+                let want = chunk.len().min(left as usize);
+                let read = tokio::time::timeout(
+                    filter::BODY_IDLE_TIMEOUT,
+                    AsyncReadExt::read(&mut recv, &mut chunk[..want]),
+                )
                 .await
-                .map_err(|e| format!("copying the request body: {e}"))?;
+                .map_err(|_| "the request body went idle".to_string())?
+                .map_err(|e| format!("reading the request body: {e}"))?;
+                if read == 0 {
+                    return Err("the stream ended inside a request body".to_string());
+                }
+                backend_write
+                    .write_all(&chunk[..read])
+                    .await
+                    .map_err(|e| format!("copying the request body: {e}"))?;
+                left -= read as u64;
+            }
             // The whole request is sent: end the backend's input so it answers.
             backend_write
                 .shutdown()
