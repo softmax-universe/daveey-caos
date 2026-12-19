@@ -147,6 +147,7 @@ if git merge-base "$head_o" "$content" >/dev/null; then
 fi
 
 p="resume-p-$stamp"
+made_sessions+=("$p")
 out=$(prompt "$p" "/fork-caos-session $head_o")
 case "$out" in
   *"forked from $head_o"*) ;;
