@@ -1,3 +1,10 @@
-# SPIKE for std/actor/README.md open question 6 (see worker.go): a std/go worker
+# SPIKE for std/actor/README.md open question 6 (see worker.go): a worker
 # that moves a branch by speaking git-receive-pack with an empty pack.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go
+#
+# The worker is COMPILED ONCE, not `go run`: std/go-build builds worker.go and
+# std/image-with-worker bakes the binary onto std/go-runtime (design/suite-speed/
+# NOTES.md). It needs `caos` and `git` only (both on std/go-runtime), not the Go
+# toolchain, and there is no `worker1`.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE
