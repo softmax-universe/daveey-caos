@@ -3511,7 +3511,19 @@ mod darwin {
             let err = acquire_daemon_lock(&path).err().expect("second lock must fail");
             assert!(err.contains("already holds"), "{err}");
             drop(first);
-            let _again = acquire_daemon_lock(&path).unwrap();
+            // Other tests in this process fork children; a child forked between
+            // our `open` and its `exec` briefly shares the open file description
+            // (and so the lock). It is released as soon as that child execs.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let _again = loop {
+                match acquire_daemon_lock(&path) {
+                    Ok(lock) => break lock,
+                    Err(e) => {
+                        assert!(Instant::now() < deadline, "lock never released: {e}");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            };
             let _ = std::fs::remove_dir_all(&base);
         }
 
