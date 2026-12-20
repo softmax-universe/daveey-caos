@@ -185,7 +185,7 @@ func detached() {
 	nonce := arg("nonce")
 	if !has("result") {
 		create(nonce, "alive", "alive")
-		then := w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+		then := w.Caos("curry", "--base:@=/cas/args/base",
 			"--role=detached", "--nonce="+nonce)
 		w.Caos("ref-then", ref(nonce, "go"), "--expected="+absent, "--timeout="+detachedWait,
 			"--then:hash="+then)
