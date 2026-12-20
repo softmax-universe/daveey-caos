@@ -71,7 +71,7 @@ func arg(name string) string { return strings.TrimSpace(w.Read("/cas/args/" + na
 // in, playing role.
 func request(role string, extra ...string) string {
 	args := []string{"prepare-request", "--base:hash=" + w.Hash("/cas/args/base"),
-		"--worker1:@=/cas/args/worker1", "--role=" + role}
+		"--role=" + role}
 	return w.Caos(append(args, extra...)...)
 }
 
