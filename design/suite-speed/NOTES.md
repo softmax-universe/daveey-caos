@@ -154,7 +154,7 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
   test workers `tests/move-sed` (each stage's curry forwards `base` only) and
   `tests/std-grep` are migrated the same way, so a test no longer pays `go run`
   once per stage; so is `tests/delta-protocol` (its worker only runs `caos`,
-  and its one curry forwards `base` only) `tests/actor-ref` (its worker
+  and its one curry forwards `base` only), `tests/actor-ref` (its worker
   only runs `caos` and `git`, both on `std/go-runtime`, and it has no
   `worker1`), and `tests/flake-update` (its worker only drives
   `std/flake-update` through `caos`; the SUBJECT still needs nix, the test
