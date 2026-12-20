@@ -77,7 +77,7 @@ func request(role string, extra ...string) string {
 
 // next is the test curried for its next stage: the `then` of a dispatch.
 func next(stage string, extra ...string) string {
-	args := []string{"curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+	args := []string{"curry", "--base:@=/cas/args/base",
 		"--stage=" + stage, "--test-salt:@=/cas/args/test-salt"}
 	return w.Caos(append(args, extra...)...)
 }
