@@ -3,4 +3,12 @@
 #
 # A WORKER TEST, of a worker: the subject is the request std/model-openai sends
 # and the reply it returns. `model` resolves to the built tool.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --model:@=DEEP-DEPS/model-openai
+#
+# The test's own worker is COMPILED ONCE, not `go run` per stage: std/go-build
+# builds worker.go and std/image-with-worker bakes the binary onto
+# std/go-runtime, so a stage execs a prebuilt program (design/suite-speed/
+# NOTES.md). The program needs nothing of the Go toolchain (it runs `caos`
+# only), holds no secret grant, and there is no `worker1`.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --model:@=DEEP-DEPS/model-openai
