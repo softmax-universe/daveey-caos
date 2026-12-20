@@ -160,7 +160,9 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
   `std/flake-update` through `caos`; the SUBJECT still needs nix, the test
   worker does not, and its curry forwards `base`, `test-salt`, `update` and
   `flake`), and `tests/sub-run` (its worker only runs `caos`, and its
-  curries forward `base` only).
+  curries forward `base` only), and `tests/stack-sync-merge` (its worker only
+  runs `caos` and `git`, both on `std/go-runtime`, reads no remote, and its
+  curry forwards `base` only).
   Not yet migrated: the git tools (`stack-*`, `ci-status`, `import-source`,
   `publish-source`, `create-squashed-stack`) and `github`, which hold or reach
   the `github-token` grant (a grant is a test on the tool's tree, so moving
