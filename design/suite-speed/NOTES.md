@@ -164,7 +164,9 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
   runs `caos` and `git`, both on `std/go-runtime`, reads no remote, and its
   curry forwards `base` only), and `tests/stack-merge-stages` (its worker
   only runs `caos`, holds no secret grant, and its curry forwards `base`,
-  `test-salt` and `merge`).
+  `test-salt` and `merge`), and `tests/stack-publish-merged` (its worker
+  only runs `caos`, it reads no remote and holds no grant, and its curry
+  forwards `base`, `test-salt` and `stack-publish`).
   Not yet migrated: the git tools (`stack-*`, `ci-status`, `import-source`,
   `publish-source`, `create-squashed-stack`) and `github`, which hold or reach
   the `github-token` grant (a grant is a test on the tool's tree, so moving
