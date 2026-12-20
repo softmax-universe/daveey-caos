@@ -77,3 +77,59 @@ standalone process, for a program that is not `CAOSRunner`.
 Grant **Accessibility**, **Automation**, and **Screen Recording** once to
 **`CAOS Runner`** in System Settings -> Privacy & Security (`caos-ax status --prompt`
 surfaces the native Accessibility prompt).
+
+## TCC / Automation Prompts & Future MDM PPPC Plan
+
+### Why Automation (`kTCCServiceAppleEvents`) still prompts once per target app
+
+Developer ID signing (`com.softmax.caos.runner.macos`, Team ID `Z7589R323Y`) preserves
+TCC grants across rebuilds via Apple's designated requirement, so you will **not** be
+re-prompted for an app you already approved. However, macOS scopes Automation
+(`kTCCServiceAppleEvents`) per `(source app, target app)` pair—there is no global
+"allow all Automation" toggle without MDM. Every *new* target app automated by a child
+process of `CAOS Runner.app` (e.g. Chrome, Safari, Simulator, Xcode, System Events, or
+incidental hooks like `~/.codex/config.toml`'s `notify` hook calling
+`SkyComputerUseClient` -> `Codex Computer Use.app` inside `:preserve_home` jobs)
+triggers a one-time prompt.
+
+### Pre-approving Automation / Accessibility / FDA via MDM PPPC (Deferred)
+
+Apple rejects locally installed `.mobileconfig` files for TCC (`com.apple.TCC.configuration-profile-policy`);
+a PPPC profile **must** be delivered by an MDM server that the Mac is enrolled in
+(User-Approved MDM is sufficient, no wipe required).
+
+When ready to eliminate one-time prompts across MacBook Pro + Mac Minis:
+
+1. **Hosting choice:**
+   - **Recommended for personal fleet (MacBook + Mac Minis):** Self-host **NanoMDM**
+     (single Go binary + SQLite, ~15 MB RAM) on `hermes-hub` over Tailscale HTTPS
+     (`https://hermes-hub.tail0f4a29.ts.net/mdm`, managed in `daveey-hermes-ops`).
+     Apple APNs never connects inbound to the MDM URL—only `mdmclient` on each Mac
+     does—so no public exposure or Cloudflare Access bypass is needed.
+   - **Do NOT collocate on `nexus-dns-bridge`:** That host is a stateless, replaceable
+     `t4g.nano` ASG; MDM state (APNs private key + device enrollment/push tokens) must
+     live on persistent storage.
+   - **Alternative for whole-team fleet later:** Dedicated small EC2 box with persistent
+     EBS + Secrets Manager, or a hosted free tier such as Mosyle (up to 30 devices).
+2. **One-time APNs MDM Push Certificate (~3 min, annual renewal):**
+   - Generate a vendor-signed CSR via `mdmcert.download` (or an Apple MDM Vendor cert),
+     upload it to `https://identity.apple.com/pushcert` with an Apple ID, and download
+     the `.pem` push cert.
+3. **One-time Mac enrollment (~15s/Mac):**
+   - Install the enrollment `.mobileconfig` and approve in **System Settings -> General -> Device Management**.
+4. **Push a PPPC profile** anchoring `com.softmax.caos.runner.macos` with:
+   ```text
+   anchor apple generic and identifier "com.softmax.caos.runner.macos" and certificate leaf[subject.OU] = Z7589R323Y
+   ```
+   - Can silently grant **Automation (`AppleEvents`)** for an explicit list of target
+     bundle IDs + code requirements (macOS does not support a `"*"` wildcard target),
+     plus **Accessibility** and **Full Disk Access**.
+   - **Screen Recording** still cannot be silently granted even via MDM (Apple restricts
+     MDM to `AllowStandardUserToSetSystemService`).
+
+### Reducing stray Automation prompts without MDM
+
+- Background `codex` / `vet` runs inside `:preserve_home` jobs inherit `~/.codex/config.toml`
+  (including desktop `notify` hooks such as `SkyComputerUseClient` -> `Codex Computer Use`).
+  Suppressing `notify` (e.g. `-c notify=[]`) in headless runner/vet invocations avoids
+  triggering unrelated Automation prompts.
