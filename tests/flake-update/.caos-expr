@@ -4,4 +4,13 @@
 # A WORKER TEST. Every assertion is about a run's RESULT, and dispatching a run
 # is what a worker does with `curry` + `run-then`. `update` resolves to the
 # built tool; `flake` is the fixture it re-locks (flake.nix alone, no lock).
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --update:@=DEEP-DEPS/flake-update --flake:@=flake
+#
+# The test's own worker is COMPILED ONCE, not `go run` per stage: std/go-build
+# builds worker.go and std/image-with-worker bakes the binary onto
+# std/go-runtime, so a stage execs a prebuilt program (design/suite-speed/
+# NOTES.md). The program needs nothing of the Go toolchain or nix (it drives
+# std/flake-update through `caos` only; the SUBJECT is what needs nix) and
+# there is no `worker1`.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --update:@=DEEP-DEPS/flake-update --flake:@=flake
