@@ -71,13 +71,13 @@ func arg(name string) string { return strings.TrimSpace(w.Read("/cas/args/" + na
 // in, playing role.
 func request(role string, extra ...string) string {
 	args := []string{"prepare-request", "--base:hash=" + w.Hash("/cas/args/base"),
-		"--worker1:@=/cas/args/worker1", "--role=" + role}
+		"--role=" + role}
 	return w.Caos(append(args, extra...)...)
 }
 
 // next is the test curried for its next stage: the `then` of a dispatch.
 func next(stage string, extra ...string) string {
-	args := []string{"curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+	args := []string{"curry", "--base:@=/cas/args/base",
 		"--stage=" + stage, "--test-salt:@=/cas/args/test-salt"}
 	return w.Caos(append(args, extra...)...)
 }
@@ -185,7 +185,7 @@ func detached() {
 	nonce := arg("nonce")
 	if !has("result") {
 		create(nonce, "alive", "alive")
-		then := w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+		then := w.Caos("curry", "--base:@=/cas/args/base",
 			"--role=detached", "--nonce="+nonce)
 		w.Caos("ref-then", ref(nonce, "go"), "--expected="+absent, "--timeout="+detachedWait,
 			"--then:hash="+then)
