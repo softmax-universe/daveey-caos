@@ -215,7 +215,16 @@ def bootout_and_wait(gui_domain: str, label: str) -> None:
             break
         time.sleep(0.25)
 
-def bootstrap_service(gui_domain: str, label: str, plist_path: pathlib.Path) -> None:
+def is_launchd_disabled(gui_domain: str, label: str) -> bool:
+    res = subprocess.run(
+        ["launchctl", "print-disabled", gui_domain],
+        capture_output=True, text=True, check=False,
+    )
+    if res.returncode != 0:
+        return False
+    return bool(re.search(rf'"{re.escape(label)}"\s*=>\s*(?:disabled|true)\b', res.stdout))
+
+def bootstrap_service(gui_domain: str, label: str, plist_path: pathlib.Path, kickstart: bool = True) -> None:
     target = f"{gui_domain}/{label}"
     for attempt in range(10):
         res = subprocess.run(["launchctl", "bootstrap", gui_domain, str(plist_path)])
@@ -225,7 +234,9 @@ def bootstrap_service(gui_domain: str, label: str, plist_path: pathlib.Path) -> 
             res.check_returncode()
         time.sleep(0.5)
     # RunAtLoad=True starts the service on bootstrap; kickstart without `-k` never SIGKILLs it.
-    subprocess.run(["launchctl", "kickstart", target], stderr=subprocess.DEVNULL)
+    # Never kickstart when RunAtLoad=False so a disabled LaunchAgent stays stopped across redeploys.
+    if kickstart:
+        subprocess.run(["launchctl", "kickstart", target], stderr=subprocess.DEVNULL)
 
 try:
     home = pathlib.Path.home()
@@ -412,7 +423,12 @@ try:
             tunnel_plist.unlink(missing_ok=True)
 
     if not skip_launchctl:
-        bootstrap_service(gui_domain, RUN_LABEL, plist_path)
+        if is_launchd_disabled(gui_domain, RUN_LABEL):
+            print(f"==> Skipping launchctl bootstrap: {RUN_LABEL} is persistently disabled in {gui_domain}")
+        elif not run_at_load:
+            print(f"==> Skipping launchctl start: RunAtLoad=False preserved for {RUN_LABEL}")
+        else:
+            bootstrap_service(gui_domain, RUN_LABEL, plist_path, kickstart=True)
 
     print(f"==> Installed signed {app_dest} ({BUNDLE_ID} / {RUN_LABEL}, --role {role})")
 finally:

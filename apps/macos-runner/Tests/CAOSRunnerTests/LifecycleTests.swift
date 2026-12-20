@@ -114,6 +114,41 @@ final class LifecycleTests: XCTestCase {
         XCTAssertEqual(env["CAOS_MACOS_START_PAUSED"], "1")
     }
 
+    func testPauseSettingsPersistAcrossSimulatedRestarts() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = RunnerPaths(home: dir)
+        let store = SettingsStore(paths: paths)
+
+        // Disable (pause globally + per-profile), save, reload fresh store (simulates restart).
+        var disabled = RunnerSettings()
+        disabled.globalPaused = true
+        disabled.setPaused(profile: "host://darwin-arm64/xcode", paused: true)
+        try store.save(disabled)
+
+        let reloadedDisabled = SettingsStore(paths: paths).load()
+        XCTAssertTrue(reloadedDisabled.globalPaused)
+        XCTAssertTrue(reloadedDisabled.isPaused(profile: "host://darwin-arm64/xcode"))
+        let disabledEnv = DaemonEnvironment.build(
+            base: [:], plistEnvironment: [:], settings: reloadedDisabled, controlSocketPath: "/s")
+        XCTAssertEqual(disabledEnv["CAOS_MACOS_START_PAUSED"], "1")
+        XCTAssertEqual(disabledEnv["CAOS_MACOS_PAUSED_PROFILES"], "host://darwin-arm64/xcode")
+
+        // Re-enable, save, reload fresh store -> pause env vars cleared on next spawn.
+        var enabled = reloadedDisabled
+        enabled.globalPaused = false
+        enabled.setPaused(profile: "host://darwin-arm64/xcode", paused: false)
+        try store.save(enabled)
+
+        let reloadedEnabled = SettingsStore(paths: paths).load()
+        XCTAssertFalse(reloadedEnabled.globalPaused)
+        XCTAssertFalse(reloadedEnabled.isPaused(profile: "host://darwin-arm64/xcode"))
+        let enabledEnv = DaemonEnvironment.build(
+            base: disabledEnv, plistEnvironment: [:], settings: reloadedEnabled, controlSocketPath: "/s")
+        XCTAssertNil(enabledEnv["CAOS_MACOS_START_PAUSED"])
+        XCTAssertNil(enabledEnv["CAOS_MACOS_PAUSED_PROFILES"])
+    }
+
     func testEnvironmentClearsStalePauseVariables() {
         let env = DaemonEnvironment.build(
             base: ["CAOS_MACOS_PAUSED_PROFILES": "old", "CAOS_MACOS_START_PAUSED": "1"],

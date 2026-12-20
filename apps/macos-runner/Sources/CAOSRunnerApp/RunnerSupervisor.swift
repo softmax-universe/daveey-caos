@@ -81,11 +81,18 @@ final class RunnerSupervisor: @unchecked Sendable {
     /// Must run on `queue`.
     private func spawn() -> Bool {
         guard let url = RunnerSupervisor.daemonURL() else { return false }
+        // Reload settings.json on every spawn (including crash-respawns) so
+        // manual global/profile pause changes persisted after app launch
+        // always survive daemon restarts.
+        let currentSettings = FileManager.default.fileExists(atPath: paths.settingsFile.path)
+            ? SettingsStore(paths: paths).load()
+            : lastSettings
+        lastSettings = currentSettings
         let config = DaemonProcess.Config(
             executable: url,
             arguments: DaemonEnvironment.arguments,
             environment: DaemonEnvironment.build(
-                base: lastEnvironment, plistEnvironment: [:], settings: lastSettings,
+                base: lastEnvironment, plistEnvironment: [:], settings: currentSettings,
                 controlSocketPath: paths.controlSocket.path,
                 autoPaused: AutoPauseMarker(paths: paths).isSet),
             logFile: paths.logsDirectory.appendingPathComponent("runnerd.log"))
