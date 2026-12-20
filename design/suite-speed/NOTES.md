@@ -156,7 +156,9 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
   once per stage; so is `tests/delta-protocol` (its worker only runs `caos`,
   and its one curry forwards `base` only) and `tests/actor-ref` (its worker
   only runs `caos` and `git`, both on `std/go-runtime`, and it has no
-  `worker1`). Still on `std/go`: `flake-update` and `sub-run`, one card each.
+  `worker1`), and so is `tests/sub-run` (its worker only runs `caos`:
+  sub-run, ref-get, ref-set, ref-then; its request, next stage and detached
+  `then` forward `base` only). Still on `std/go`: `flake-update`, one card.
   Not yet migrated: the git tools (`stack-*`, `ci-status`, `import-source`,
   `publish-source`, `create-squashed-stack`) and `github`, which hold or reach
   the `github-token` grant (a grant is a test on the tool's tree, so moving
