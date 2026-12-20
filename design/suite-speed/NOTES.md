@@ -171,7 +171,9 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
   its curry forwards `base` and `ci-status`), and `tests/github-batch` (its
   worker only runs `caos`, every remote is a `.invalid` host so it holds no
   grant and reaches no GitHub, and its curry forwards `base`, `test-salt` and
-  `github`).
+  `github`), and `tests/create-squashed-stack` (its worker only runs `caos`,
+  it reads no remote, and its curry forwards `base`, `test-salt` and `squash`;
+  there is no `worker1`).
   Not yet migrated: the git tools (`stack-*`, `ci-status`, `import-source`,
   `publish-source`, `create-squashed-stack`) and `github`, which hold or reach
   the `github-token` grant (a grant is a test on the tool's tree, so moving
