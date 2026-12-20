@@ -119,7 +119,7 @@ var cases = []testCase{
 
 // next is this test curried for stage s, the `then` of a case's run.
 func next(s int) string {
-	return caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+	return caos("curry", "--base:@=/cas/args/base",
 		"--stage="+strconv.Itoa(s), "--test-salt:@=/cas/args/test-salt", "--github:@=/cas/args/github")
 }
 
