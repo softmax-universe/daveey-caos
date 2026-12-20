@@ -1,4 +1,9 @@
 # tests/stack-sync-merge, as an ENTRY: evaluating this directory yields the
 # test's ARG TREE, which dev/run-test then runs. A staged WORKER test of
 # std/stack-sync's `sync` stage over real commits; it reads no remote.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --stack-sync:@=DEEP-DEPS/stack-sync
+# COMPILED ONCE: the worker runs only `caos` and `git` (both on
+# std/go-runtime), so std/go-build builds worker.go once and
+# std/image-with-worker bakes it, instead of `go run` per stage.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --stack-sync:@=DEEP-DEPS/stack-sync
