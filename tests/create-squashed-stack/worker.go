@@ -224,7 +224,7 @@ func build() {
 
 // stage is this test curried for stage s.
 func stage(s string) string {
-	return caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+	return caos("curry", "--base:@=/cas/args/base",
 		"--stage="+s, "--test-salt:@=/cas/args/test-salt", "--squash:@=/cas/args/squash")
 }
 
