@@ -3,4 +3,10 @@
 #
 # A WORKER TEST, like tests/merge: std/create-squashed-stack is the subject, and the
 # fixture commits are minted with `caos put-commit`, so no client is needed.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --squash:@=DEEP-DEPS/create-squashed-stack
+#
+# COMPILED ONCE, not `go run` per stage: std/go-build builds worker.go and
+# std/image-with-worker bakes the binary onto std/go-runtime. The worker only
+# runs `caos`, so it needs nothing of the Go toolchain, and there is no `worker1`.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --squash:@=DEEP-DEPS/create-squashed-stack
