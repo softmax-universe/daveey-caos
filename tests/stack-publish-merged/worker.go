@@ -44,7 +44,7 @@ var (
 )
 
 func next(stage int) string {
-	return w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+	return w.Caos("curry", "--base:@=/cas/args/base",
 		"--stage="+strconv.Itoa(stage), "--test-salt:@=/cas/args/test-salt",
 		"--stack-publish:@=/cas/args/stack-publish")
 }

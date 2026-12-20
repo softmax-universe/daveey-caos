@@ -2,4 +2,10 @@
 # the test's ARG TREE, which dev/run-test then runs. A staged WORKER test of
 # std/stack-publish's refusal of a layer whose PR has merged and none is open;
 # it reads no remote.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --stack-publish:@=DEEP-DEPS/stack-publish
+#
+# COMPILED ONCE, not `go run` per stage: std/go-build builds worker.go and
+# std/image-with-worker bakes the binary onto std/go-runtime. The worker only
+# runs `caos`, so it needs nothing of the Go toolchain, and there is no `worker1`.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --stack-publish:@=DEEP-DEPS/stack-publish
