@@ -93,6 +93,7 @@ final class ControlClientTests: XCTestCase {
         XCTAssertEqual(cancel["slot_id"] as? Int, 7)
 
         XCTAssertEqual(try object(.clearCache)["cmd"] as? String, "clear_cache")
+        XCTAssertEqual(try object(.recheckPreflight)["cmd"] as? String, "recheck_preflight")
     }
 
     func testSnapshotOverRealSocket() throws {
@@ -111,7 +112,8 @@ final class ControlClientTests: XCTestCase {
         try client.setPause(profile: "gui", paused: true)
         try client.cancelSlot(3)
         try client.clearCache()
-        XCTAssertEqual(server.requests.count, 3)
+        try client.recheckPreflight()
+        XCTAssertEqual(server.requests.count, 4)
         XCTAssertTrue(server.requests[0].contains(#""cmd":"set_pause""#))
         XCTAssertTrue(server.requests[1].contains(#""slot_id":3"#))
         XCTAssertTrue(server.requests[2].contains(#""cmd":"clear_cache""#))

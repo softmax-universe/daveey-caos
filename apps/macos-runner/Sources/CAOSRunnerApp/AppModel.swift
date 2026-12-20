@@ -32,6 +32,8 @@ final class AppModel: ObservableObject {
     private var pollTimer: Timer?
     private var psTimer: Timer?
     private var tickTimer: Timer?
+    private var usbWatcher: USBDeviceWatcher?
+    private var usbRecheckTasks: [Task<Void, Never>] = []
     private var sleepAssertion: IOPMAssertionID = 0
     var activityWindowVisible = false { didSet { updateTimers() } }
 
@@ -74,6 +76,7 @@ final class AppModel: ObservableObject {
         }
         permissions.start()
         startPolling()
+        startUSBWatcher()
     }
 
     func restartDaemon() {
@@ -90,6 +93,7 @@ final class AppModel: ObservableObject {
     /// actor once the daemon is gone.
     func shutdownDaemon(completion: @escaping @MainActor @Sendable () -> Void) {
         pollTimer?.invalidate()
+        stopUSBWatcher()
         releasePowerAssertion()
         let supervisor = self.supervisor!
         DispatchQueue.global(qos: .userInitiated).async {
@@ -109,6 +113,52 @@ final class AppModel: ObservableObject {
             Task { @MainActor in self?.now = Date() }
         }
         refresh()
+    }
+
+    private func startUSBWatcher() {
+        stopUSBWatcher()
+        let watcher = USBDeviceWatcher { [weak self] in
+            Task { @MainActor in self?.handleUSBDeviceChange() }
+        }
+        usbWatcher = watcher
+        watcher.start()
+    }
+
+    private func stopUSBWatcher() {
+        for task in usbRecheckTasks { task.cancel() }
+        usbRecheckTasks.removeAll()
+        usbWatcher?.stop()
+        usbWatcher = nil
+    }
+
+    /// Apple USB attach/detach fired: wake `caos-runnerd`'s preflight retry
+    /// after a brief settle delay (so `usbmuxd` / CoreDevice finishes
+    /// enumerating the iPhone), with one follow-up if still failing.
+    private func handleUSBDeviceChange() {
+        for task in usbRecheckTasks { task.cancel() }
+        usbRecheckTasks.removeAll()
+        let first = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+            self?.recheckPreflight()
+        }
+        let followUp = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.snapshot?.profiles.contains(where: { $0.preflightState == .failing }) == true {
+                self.recheckPreflight()
+            }
+        }
+        usbRecheckTasks = [first, followUp]
+    }
+
+    func recheckPreflight() {
+        let client = self.client
+        Task.detached {
+            _ = try? client.recheckPreflight()
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            await MainActor.run { [weak self] in self?.refresh() }
+        }
     }
 
     private func updateTimers() {

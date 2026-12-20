@@ -55,7 +55,13 @@ struct ProfilesView: View {
             }
             RowDivider()
             SettingRow("Preflight", detail: preflightDetail(profile)) {
-                preflightBadge(profile.preflightState)
+                HStack(spacing: 8) {
+                    preflightBadge(profile.preflightState)
+                    if profile.preflightState == .failing {
+                        Button("Recheck") { model.recheckPreflight() }
+                            .buttonStyle(ThemedButtonStyle())
+                    }
+                }
             }
         }
     }

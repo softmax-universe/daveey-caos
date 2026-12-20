@@ -1894,6 +1894,7 @@ mod darwin {
         requeueing: usize,
         pause: PauseState,
         recent: RecentRuns,
+        preflight_wake_gen: u64,
     }
 
     /// Last preflight result per profile name, for `snapshot`.
@@ -1974,6 +1975,34 @@ mod darwin {
         pub(super) fn notify_waiters(&self) {
             let _st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             self.cv.notify_all();
+        }
+
+        /// Wake every slot sleeping between failed preflight retries so a newly
+        /// plugged-in device (e.g. iPhone over USB) is detected immediately.
+        pub(super) fn wake_preflight(&self) {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.preflight_wake_gen = st.preflight_wake_gen.wrapping_add(1);
+            self.cv.notify_all();
+        }
+
+        /// Sleep up to `dur` between failed preflight attempts, returning early
+        /// when `wake_preflight()` is called or shutdown begins.
+        pub(super) fn wait_preflight_retry(&self, dur: Duration) {
+            let deadline = Instant::now() + dur;
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let start_gen = st.preflight_wake_gen;
+            while st.preflight_wake_gen == start_gen && !SHUTTING_DOWN.load(Ordering::Acquire) {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let slice = (deadline - now).min(WAIT_POLL_SLICE);
+                let (next, _) = self
+                    .cv
+                    .wait_timeout(st, slice)
+                    .unwrap_or_else(|p| p.into_inner());
+                st = next;
+            }
         }
 
         pub(super) fn register_or_requeue(
@@ -3225,6 +3254,10 @@ mod darwin {
                 });
                 serde_json::json!({"ok": true, "cleared_slots": cleared})
             }
+            Some("recheck_preflight") => {
+                ctx.registry.wake_preflight();
+                serde_json::json!({"ok": true})
+            }
             Some(other) => serde_json::json!({"ok": false, "error": format!("unknown cmd {other:?}")}),
             None => serde_json::json!({"ok": false, "error": "missing cmd"}),
         }
@@ -3347,7 +3380,7 @@ mod darwin {
                         );
                         preflight_failing = true;
                     }
-                    sleep_interruptible(preflight_retry_interval());
+                    registry.wait_preflight_retry(preflight_retry_interval());
                     continue;
                 }
                 if preflight_failing {
@@ -3863,6 +3896,21 @@ mod darwin {
             assert_eq!(snap["active_slots"][0]["slot_id"], 5);
             assert_eq!(snap["active_slots"][0]["cancel_requested"], true);
             assert_eq!(snap["active_slots"][0]["phase"], "auth");
+
+            // recheck_preflight wakes a slot sleeping in wait_preflight_retry immediately.
+            let reg_wait = Arc::clone(&registry);
+            let waiter = std::thread::spawn(move || {
+                let t0 = Instant::now();
+                reg_wait.wait_preflight_retry(Duration::from_secs(30));
+                t0.elapsed()
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(call(r#"{"cmd":"recheck_preflight"}"#)["ok"], true);
+            let elapsed = waiter.join().unwrap();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "recheck_preflight should wake preflight retry sleep immediately (took {elapsed:?})"
+            );
 
             // clear_cache purges idle slot caches only (slot 5 is active).
             let idle = slot_cache_dir_for(&cache_root, 6);

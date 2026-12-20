@@ -8,6 +8,7 @@ public enum ControlRequest: Equatable, Sendable {
     case setPause(profile: String?, paused: Bool)
     case cancelSlot(slotID: UInt32)
     case clearCache
+    case recheckPreflight
 
     public var jsonObject: [String: Any] {
         switch self {
@@ -20,6 +21,8 @@ public enum ControlRequest: Equatable, Sendable {
             return ["cmd": "cancel_slot", "slot_id": slotID]
         case .clearCache:
             return ["cmd": "clear_cache"]
+        case .recheckPreflight:
+            return ["cmd": "recheck_preflight"]
         }
     }
 
@@ -76,6 +79,11 @@ public struct ControlClient: Sendable {
 
     public func clearCache() throws {
         let line = try send(.clearCache)
+        try ControlClient.checkAck(line)
+    }
+
+    public func recheckPreflight() throws {
+        let line = try send(.recheckPreflight)
         try ControlClient.checkAck(line)
     }
 
