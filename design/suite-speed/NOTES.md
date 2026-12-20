@@ -175,7 +175,10 @@ base1 449/8m28 (CAOS_SALT, no edit) · run4 476 · run5 369 · run6 359/6m50 (ru
   it reads no remote, and its curry forwards `base`, `test-salt` and `squash`;
   there is no `worker1`), and `tests/model-anthropic` (its worker only runs
   `caos`, serves a stand-in API over `net/http` and holds no secret grant, and
-  its curry forwards `model` only; there is no `worker1`).
+  its curry forwards `model` only; there is no `worker1`), and
+  `tests/model-openai` (its worker only runs `caos`, serves a stand-in API
+  over `net/http` and holds no secret grant, and its curry forwards `model`
+  only; there is no `worker1`).
   Not yet migrated: the git tools (`stack-*`, `ci-status`, `import-source`,
   `publish-source`, `create-squashed-stack`) and `github`, which hold or reach
   the `github-token` grant (a grant is a test on the tool's tree, so moving
