@@ -4,4 +4,10 @@
 # A WORKER TEST: std/github's batch is the subject (design/tool-contract.md,
 # "One grant"). It never reaches GitHub: every remote is a `.invalid` host and
 # every pushed commit is one the server does not hold.
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --github:@=DEEP-DEPS/github
+#
+# COMPILED ONCE: the worker only runs `caos`, so std/go-build builds worker.go
+# and std/image-with-worker bakes it onto std/go-runtime; a stage execs the
+# prebuilt program instead of `go run` (design/suite-speed/NOTES.md).
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --github:@=DEEP-DEPS/github
