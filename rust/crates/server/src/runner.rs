@@ -530,7 +530,15 @@ fn pools_from_state(st: &State, now: Instant) -> serde_json::Value {
         idle: usize,
         busy: usize,
         queued: usize,
+        /// `queued` split by priority band, in [`PRIORITY_BANDS`] order.
+        queued_by_band: [usize; 3],
     }
+    let band_index = |priority: i32| {
+        PRIORITY_BANDS
+            .iter()
+            .position(|band| *band == priority_band(priority))
+            .unwrap_or(1)
+    };
     let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
     let mut map: BTreeMap<String, Counts> = BTreeMap::new();
 
