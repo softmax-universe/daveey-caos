@@ -42,6 +42,10 @@ pub(crate) struct Context {
     /// into every sub-run and evaluation, which is where the metrics need it.
     /// It decides no grant and is in no cache key.
     probe: bool,
+    /// The request's scheduling priority (`PRIORITY_HEADER`), carried here for
+    /// the same reason as `probe`: this context follows a request into every
+    /// sub-run. It decides no grant and is in no cache key.
+    priority: i32,
 }
 
 /// How far back a SecretReaderKey still counts as active.
