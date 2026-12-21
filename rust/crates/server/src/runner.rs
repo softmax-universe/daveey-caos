@@ -2061,7 +2061,7 @@ mod tests {
                     defer_generic_until: None,
                 },
                 enqueued: Instant::now(),
-                priority: 0,
+                priority,
                 since: Instant::now(),
                 probe: false,
                 events,
