@@ -779,6 +779,7 @@ pub(crate) fn dispatch(
     image_ref: &str,
     secrets: Vec<(String, String)>,
     probe: bool,
+    priority: i32,
     mut start_sub_run: impl FnMut(&str) -> Result<(), HttpError>,
     mut on_note: impl FnMut(Note),
 ) -> Result<String, HttpError> {
