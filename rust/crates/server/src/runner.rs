@@ -1616,7 +1616,7 @@ fn best_pending(st: &State, required: &ArgTree) -> Option<u64> {
             Phase::Inflight | Phase::Queued => false,
         })
         .filter(|(_, job)| matches(required, &job.arg_entries))
-        .min_by_key(|(_, job)| job.enqueued)
+        .min_by_key(|(_, job)| dispatch_order(job, now))
         .map(|(&id, _)| id)
 }
 
