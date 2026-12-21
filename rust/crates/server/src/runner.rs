@@ -1596,8 +1596,9 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
     Ok(true)
 }
 
-/// The oldest pending job this poll's required set matches (respecting a
-/// requeue's defer-generic window), if any.
+/// The best pending job this poll's required set matches (respecting a
+/// requeue's defer-generic window), if any: highest effective priority, then
+/// oldest.
 fn best_pending(st: &State, required: &ArgTree) -> Option<u64> {
     let now = Instant::now();
     st.jobs
