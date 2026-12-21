@@ -388,4 +388,33 @@ mod tests {
         assert_eq!(resolve_key(dir, &"b".repeat(64)).unwrap(), None);
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn git_trusts_the_secrets_dir_with_safe_directory() {
+        let command = git_in("/state/secrets.git");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            ["-c", "safe.directory=/state/secrets.git", "-C", "/state/secrets.git"]
+        );
+    }
+
+    #[test]
+    fn init_succeeds_on_an_existing_bare_repo() {
+        let tmp = std::env::temp_dir().join(format!(
+            "caos-secret-init-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        let dir = tmp.join("secrets.git");
+        let dir = dir.to_str().unwrap();
+        init(dir).unwrap();
+        // A second boot against the repo that now exists.
+        init(dir).unwrap();
+        assert!(Path::new(dir).join("caos-sequence").is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
