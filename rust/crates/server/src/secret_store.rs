@@ -297,11 +297,26 @@ fn prune(dir: &str) {
     }
 }
 
-fn git(dir: Option<&str>, args: &[&str]) -> Result<(), String> {
+/// A `git` command run in `dir`, trusting it whatever its owner.
+///
+/// `secrets.git` is often a bind mount owned by another UID than the one the
+/// server runs as. `gix::open` does not check ownership, but git itself does
+/// (`safe.directory`) and refuses with `fatal: not in a git directory`, which
+/// crash-looped the server at boot. `-c safe.directory=<dir>` trusts exactly
+/// this directory and nothing else.
+fn git_in(dir: &str) -> Command {
     let mut command = Command::new("git");
-    if let Some(dir) = dir {
-        command.args(["-C", dir]);
-    }
+    command
+        .args(["-c", &format!("safe.directory={dir}")])
+        .args(["-C", dir]);
+    command
+}
+
+fn git(dir: Option<&str>, args: &[&str]) -> Result<(), String> {
+    let mut command = match dir {
+        Some(dir) => git_in(dir),
+        None => Command::new("git"),
+    };
     let output = command
         .args(args)
         .output()
