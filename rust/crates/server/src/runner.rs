@@ -161,7 +161,10 @@ fn effective_priority(job: &Job, now: Instant) -> i64 {
 
 /// The selection order: highest effective priority first, then oldest.
 fn dispatch_order(job: &Job, now: Instant) -> (std::cmp::Reverse<i64>, Instant) {
-    (std::cmp::Reverse(effective_priority(job, now)), job.enqueued)
+    (
+        std::cmp::Reverse(effective_priority(job, now)),
+        job.enqueued,
+    )
 }
 
 /// Priority bands for observability: `high` (>0), `normal` (0), `low` (<0).
