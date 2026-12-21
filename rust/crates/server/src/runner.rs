@@ -802,6 +802,16 @@ fn payload(job: &Job) -> String {
     body.to_string()
 }
 
+/// What a request says about itself rather than about the work: neither is in
+/// the ArgTree or the cache key.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RequestMeta {
+    /// The request comes from a prober, so its times are kept apart.
+    pub(crate) probe: bool,
+    /// Scheduling priority (clamped on enqueue).
+    pub(crate) priority: i32,
+}
+
 /// A deduped request joined the run of `arg_tree`: every live job for it takes
 /// the max of its priority and `priority`. A job still waiting is re-slotted in
 /// its owner's queue so the new priority takes effect at once. Claimed jobs are
