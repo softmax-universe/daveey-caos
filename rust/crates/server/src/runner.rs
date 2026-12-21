@@ -770,6 +770,59 @@ fn payload(job: &Job) -> String {
     body.to_string()
 }
 
+/// A deduped request joined the run of `arg_tree`: every live job for it takes
+/// the max of its priority and `priority`. A job still waiting is re-slotted in
+/// its owner's queue so the new priority takes effect at once. Claimed jobs are
+/// never preempted; this only changes how a waiting job is ordered.
+pub(crate) fn raise_priority(arg_tree: &str, priority: i32) {
+    let priority = priority.clamp(MIN_PRIORITY, MAX_PRIORITY);
+    let mut st = lock();
+    let ids: Vec<u64> = st
+        .jobs
+        .iter()
+        .filter(|(_, job)| job.arg_tree == arg_tree && job.priority < priority)
+        .map(|(&id, _)| id)
+        .collect();
+    for id in ids {
+        raise_job_priority(&mut st, id, priority);
+    }
+}
+
+fn raise_job_priority(st: &mut State, id: u64, priority: i32) {
+    let Some(job) = st.jobs.get_mut(&id) else {
+        return;
+    };
+    if job.priority >= priority {
+        return;
+    }
+    job.priority = priority;
+    let queued = matches!(job.phase, Phase::Queued);
+    let tenure = job.tenure.clone().or_else(|| {
+        job.key
+            .as_ref()
+            .and_then(|key| st.by_key.get(key))
+            .cloned()
+    });
+    if !queued {
+        return;
+    }
+    // Re-slot a queued job: pull it out of its owner's queue and insert it again.
+    let Some(tenure) = tenure.or_else(|| {
+        st.owners
+            .iter()
+            .find(|(_, owner)| owner.queue.contains(&id))
+            .map(|(tenure, _)| tenure.clone())
+    }) else {
+        return;
+    };
+    if let Some(owner) = st.owners.get_mut(&tenure) {
+        if let Some(pos) = owner.queue.iter().position(|&other| other == id) {
+            owner.queue.remove(pos);
+            enqueue_for_owner(st, id, &tenure);
+        }
+    }
+}
+
 /// Run ArgTree `arg_tree` (its top level `arg_entries`, resolved image
 /// `image_ref`) through the runner rendezvous, blocking until a runner posts its
 /// result.
