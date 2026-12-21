@@ -2034,6 +2034,15 @@ mod tests {
     /// Dispatch-side: a pending keyed job, offered. Returns its id and the
     /// receiver its outcome would arrive on.
     fn submit(st: &mut State, entries: ArgTree, tag: &str) -> (u64, mpsc::Receiver<DispatchEvent>) {
+        submit_with_priority(st, entries, tag, 0)
+    }
+
+    fn submit_with_priority(
+        st: &mut State,
+        entries: ArgTree,
+        tag: &str,
+        priority: i32,
+    ) -> (u64, mpsc::Receiver<DispatchEvent>) {
         let (events, rx) = mpsc::channel();
         let id = st.next_id;
         st.next_id += 1;
