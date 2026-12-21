@@ -456,6 +456,10 @@ fn doctor_git(git_dir: &str) -> std::process::Command {
             "core.commitGraph=false",
             "-c",
             "advice.graftFileDeprecated=false",
+            // A bind-mounted store may belong to another UID; trust this one
+            // directory so git does not refuse it as unsafe.
+            "-c",
+            format!("safe.directory={git_dir}").as_str(),
         ])
         .args(["-C", git_dir]);
     command

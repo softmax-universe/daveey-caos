@@ -257,8 +257,8 @@ fn read_tree(dir: &str, tree: &str) -> Result<Vec<Stored>, String> {
 }
 
 fn resolve_key(dir: &str, key: &str) -> Result<Option<String>, String> {
-    let output = Command::new("git")
-        .args(["-C", dir, "rev-parse", "--verify", "--quiet"])
+    let output = git_in(dir)
+        .args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("refs/keys/{key}^{{tree}}"))
         .output()
         .map_err(|e| format!("running git: {e}"))?;
@@ -297,11 +297,26 @@ fn prune(dir: &str) {
     }
 }
 
-fn git(dir: Option<&str>, args: &[&str]) -> Result<(), String> {
+/// A `git` command run in `dir`, trusting it whatever its owner.
+///
+/// `secrets.git` is often a bind mount owned by another UID than the one the
+/// server runs as. `gix::open` does not check ownership, but git itself does
+/// (`safe.directory`) and refuses with `fatal: not in a git directory`, which
+/// crash-looped the server at boot. `-c safe.directory=<dir>` trusts exactly
+/// this directory and nothing else.
+fn git_in(dir: &str) -> Command {
     let mut command = Command::new("git");
-    if let Some(dir) = dir {
-        command.args(["-C", dir]);
-    }
+    command
+        .args(["-c", &format!("safe.directory={dir}")])
+        .args(["-C", dir]);
+    command
+}
+
+fn git(dir: Option<&str>, args: &[&str]) -> Result<(), String> {
+    let mut command = match dir {
+        Some(dir) => git_in(dir),
+        None => Command::new("git"),
+    };
     let output = command
         .args(args)
         .output()
@@ -371,6 +386,35 @@ mod tests {
         );
         assert_eq!(resolve_key(dir, &key).unwrap(), Some(second));
         assert_eq!(resolve_key(dir, &"b".repeat(64)).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn git_trusts_the_secrets_dir_with_safe_directory() {
+        let command = git_in("/state/secrets.git");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            ["-c", "safe.directory=/state/secrets.git", "-C", "/state/secrets.git"]
+        );
+    }
+
+    #[test]
+    fn init_succeeds_on_an_existing_bare_repo() {
+        let tmp = std::env::temp_dir().join(format!(
+            "caos-secret-init-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        let dir = tmp.join("secrets.git");
+        let dir = dir.to_str().unwrap();
+        init(dir).unwrap();
+        // A second boot against the repo that now exists.
+        init(dir).unwrap();
+        assert!(Path::new(dir).join("caos-sequence").is_dir());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
