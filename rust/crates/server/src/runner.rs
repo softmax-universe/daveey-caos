@@ -2826,7 +2826,10 @@ mod tests {
         raise_job_priority(&mut st, id, 6);
         assert_eq!(st.jobs[&id].priority, 6);
         assert_eq!(st.jobs.len(), 1);
-        assert_eq!(st.jobs[&id].arg_entries, args(&[("base", "image"), ("tag", "same-tree")]));
+        assert_eq!(
+            st.jobs[&id].arg_entries,
+            args(&[("base", "image"), ("tag", "same-tree")])
+        );
         // The request side clamps and ignores nothing else.
         assert_eq!(clamp_priority(10_000), MAX_PRIORITY);
         assert_eq!(clamp_priority(-10_000), MIN_PRIORITY);
