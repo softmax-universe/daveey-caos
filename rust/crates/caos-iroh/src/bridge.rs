@@ -92,8 +92,27 @@ impl LoopbackBridge {
         Self::bind_with(Dialer::Connected(Arc::new(cell)), port, bearer).await
     }
 
+    /// Like [`bind`](Self::bind), but on a caller-chosen address (`:0` for any
+    /// free port). The caller is responsible for it being loopback.
+    pub async fn bind_addr(
+        ticket: Ticket,
+        addr: SocketAddr,
+        bearer: Option<String>,
+    ) -> Result<Self, String> {
+        Self::bind_with_addr(Dialer::Ticket(ticket), addr, bearer).await
+    }
+
     async fn bind_with(dialer: Dialer, port: u16, bearer: Option<String>) -> Result<Self, String> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        Self::bind_with_addr(dialer, addr, bearer).await
+    }
+
+    async fn bind_with_addr(
+        dialer: Dialer,
+        addr: SocketAddr,
+        bearer: Option<String>,
+    ) -> Result<Self, String> {
+        let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| format!("listening on loopback: {e}"))?;
         let addr = listener
