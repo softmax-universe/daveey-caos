@@ -561,9 +561,15 @@ fn pools_from_state(st: &State, now: Instant) -> serde_json::Value {
         let pool = classify_job_pool(job, &nix_true_oid);
         match job.phase {
             Phase::Inflight => map.entry(pool).or_default().busy += 1,
-            Phase::Queued => map.entry(pool).or_default().queued += 1,
+            Phase::Queued => {
+                let c = map.entry(pool).or_default();
+                c.queued += 1;
+                c.queued_by_band[band_index(job.priority)] += 1;
+            }
             Phase::Pending { deadline, .. } if deadline > now => {
-                map.entry(pool).or_default().queued += 1;
+                let c = map.entry(pool).or_default();
+                c.queued += 1;
+                c.queued_by_band[band_index(job.priority)] += 1;
             }
             Phase::Pending { .. } => {}
         }
