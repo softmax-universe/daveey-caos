@@ -111,9 +111,13 @@ jobs:
             echo "dist/$out is dynamically linked" >&2; ldd "dist/$out" >&2; exit 1
           fi
           # It runs, and `listen` without a ticket refuses with the usage text.
-          if "dist/$out" listen 2>&1 | grep -q 'listen needs a ticket'; then :; else
-            echo "smoke test failed" >&2; exit 1
-          fi
+          # (Captured first: `grep -q` closing the pipe early would SIGPIPE the binary
+          # and, under pipefail, fail the test for the wrong reason.)
+          smoke="$("dist/$out" listen 2>&1 || true)"
+          case "$smoke" in
+            *'listen needs a ticket'*) ;;
+            *) echo "smoke test failed: $smoke" >&2; exit 1 ;;
+          esac
           (cd dist && sha256sum "$out" | tee "$out.sha256")
       - uses: actions/upload-artifact@v4
         with:
@@ -162,9 +166,13 @@ jobs:
             echo "dist/$out is dynamically linked" >&2; ldd "dist/$out" >&2; exit 1
           fi
           # It runs, and `listen` without a ticket refuses with the usage text.
-          if "dist/$out" listen 2>&1 | grep -q 'listen needs a ticket'; then :; else
-            echo "smoke test failed" >&2; exit 1
-          fi
+          # (Captured first: `grep -q` closing the pipe early would SIGPIPE the binary
+          # and, under pipefail, fail the test for the wrong reason.)
+          smoke="$("dist/$out" listen 2>&1 || true)"
+          case "$smoke" in
+            *'listen needs a ticket'*) ;;
+            *) echo "smoke test failed: $smoke" >&2; exit 1 ;;
+          esac
           (cd dist && sha256sum "$out" | tee "$out.sha256")
       - uses: actions/upload-artifact@v4
         with:
