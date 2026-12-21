@@ -147,11 +147,11 @@ fn priority_aging_secs() -> u64 {
 /// `priority + floor(wait / aging_secs)`, wait measured from the job's original
 /// `enqueued` (a requeue keeps it). `aging_secs == 0` disables aging.
 fn aged_priority(priority: i32, enqueued: Instant, now: Instant, aging_secs: u64) -> i64 {
-    let bonus = if aging_secs == 0 {
-        0
-    } else {
-        (now.saturating_duration_since(enqueued).as_secs() / aging_secs) as i64
-    };
+    let bonus = now
+        .saturating_duration_since(enqueued)
+        .as_secs()
+        .checked_div(aging_secs)
+        .unwrap_or(0) as i64;
     priority as i64 + bonus
 }
 
