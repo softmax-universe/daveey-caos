@@ -307,6 +307,11 @@ struct Job {
     nonce: String,
     phase: Phase,
     enqueued: Instant,
+    /// Scheduling urgency, clamped to [`MIN_PRIORITY`]..=[`MAX_PRIORITY`]; higher
+    /// is dispatched sooner (see [`effective_priority`]). Pure scheduling
+    /// metadata: never in the ArgTree, the cache key or single-flight identity.
+    /// A deduped request that joins this job raises it to the max of the two.
+    priority: i32,
     /// When it last began to wait (enqueued, or requeued) or to run (claimed).
     since: Instant,
     /// The request it serves came from a prober, so its times are kept apart.
