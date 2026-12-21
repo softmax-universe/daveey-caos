@@ -599,6 +599,11 @@ fn pools_from_state(st: &State, now: Instant) -> serde_json::Value {
                 "idle_slots": c.idle,
                 "busy_slots": c.busy,
                 "queued_jobs": c.queued,
+                "queued_by_priority": {
+                    "high": c.queued_by_band[0],
+                    "normal": c.queued_by_band[1],
+                    "low": c.queued_by_band[2],
+                },
                 "total_slots": c.idle + c.busy,
             })
         })
