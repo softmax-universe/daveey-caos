@@ -108,6 +108,9 @@ fn declared_args(args: &Value) -> Value {
         object.remove("caos_session");
         object.remove("caos_tool_use_id");
         object.remove("caos_prompt_id");
+        // Scheduling metadata, not an argument of the call: it must stay out of
+        // the step's arguments, which are part of the ArgTree and cache key.
+        object.remove("priority");
     }
     declared
 }
