@@ -2624,19 +2624,19 @@ mod tests {
         assert_eq!(arr.len(), 4);
         assert_eq!(
             arr[0],
-            serde_json::json!({"pool": "linux", "platform": "linux", "idle_slots": 3, "busy_slots": 1, "queued_jobs": 0, "total_slots": 4})
+            serde_json::json!({"pool": "linux", "platform": "linux", "idle_slots": 3, "busy_slots": 1, "queued_jobs": 0, "queued_by_priority": {"high": 0, "normal": 0, "low": 0}, "total_slots": 4})
         );
         assert_eq!(
             arr[1],
-            serde_json::json!({"pool": "linux-nix", "platform": "linux", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 0, "total_slots": 1})
+            serde_json::json!({"pool": "linux-nix", "platform": "linux", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 0, "queued_by_priority": {"high": 0, "normal": 0, "low": 0}, "total_slots": 1})
         );
         assert_eq!(
             arr[2],
-            serde_json::json!({"pool": "host://darwin-arm64/iphone-paired", "platform": "iphone", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 0, "total_slots": 1})
+            serde_json::json!({"pool": "host://darwin-arm64/iphone-paired", "platform": "iphone", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 0, "queued_by_priority": {"high": 0, "normal": 0, "low": 0}, "total_slots": 1})
         );
         assert_eq!(
             arr[3],
-            serde_json::json!({"pool": "host://darwin-arm64/xcode", "platform": "macos", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 1, "total_slots": 1})
+            serde_json::json!({"pool": "host://darwin-arm64/xcode", "platform": "macos", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 1, "queued_by_priority": {"high": 0, "normal": 1, "low": 0}, "total_slots": 1})
         );
 
         // Consuming repoll_grace pairs 1-for-1 when the runner re-polls.
