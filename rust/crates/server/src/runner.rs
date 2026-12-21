@@ -1578,7 +1578,7 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
                 .iter()
                 .any(|l| !(block_generic && l.is_empty()) && matches(l, &job.arg_entries))
         })
-        .min_by_key(|(_, job)| job.enqueued)
+        .min_by_key(|(_, job)| dispatch_order(job, now))
         .map(|(&id, _)| id);
     if let Some(id) = waiting {
         st.jobs.get_mut(&id).expect("job present under lock").kicked = true;
