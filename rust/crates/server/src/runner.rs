@@ -1983,10 +1983,14 @@ mod tests {
     fn metrics_expose_every_phase_and_the_parked_polls() {
         let text = metrics();
         for phase in ["pending", "queued", "inflight"] {
-            assert!(
-                text.contains(&format!("caos_runner_jobs{{phase=\"{phase}\"}} ")),
-                "{text}"
-            );
+            for band in ["high", "normal", "low"] {
+                assert!(
+                    text.contains(&format!(
+                        "caos_runner_jobs{{phase=\"{phase}\",priority=\"{band}\"}} "
+                    )),
+                    "{text}"
+                );
+            }
         }
         assert!(text.contains("# TYPE caos_runner_jobs gauge"), "{text}");
         assert!(
