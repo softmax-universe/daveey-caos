@@ -2864,7 +2864,10 @@ mod tests {
             tenure: None,
         });
         let (j1, _r1) = submit(&mut st, nix_job("tree-a"), "a");
-        let tenure = answered_job(&runner)["tenure"].as_str().unwrap().to_string();
+        let tenure = answered_job(&runner)["tenure"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let (old, ro) = submit(&mut st, nix_job("tree-old"), "old");
         let (urgent, ru) = submit(&mut st, nix_job("tree-urgent"), "urgent");
         std::mem::forget((ro, ru));
