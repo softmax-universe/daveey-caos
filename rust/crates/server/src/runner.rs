@@ -2878,7 +2878,10 @@ mod tests {
         let (parked, rx) = nix_owner_polls(&mut st, &tenure, "tree-a");
         assert!(!parked);
         assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
-        assert!(st.jobs[&urgent].kicked, "the urgent job is the one evicted for");
+        assert!(
+            st.jobs[&urgent].kicked,
+            "the urgent job is the one evicted for"
+        );
         assert!(!st.jobs[&old].kicked);
     }
 
