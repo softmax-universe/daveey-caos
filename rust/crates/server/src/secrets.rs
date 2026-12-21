@@ -138,7 +138,18 @@ impl Context {
             session,
             head,
             probe: false,
+            priority: 0,
         })
+    }
+
+    /// The same context, at scheduling priority `priority` (clamped).
+    pub(crate) fn with_priority(mut self, priority: i64) -> Context {
+        self.priority = crate::runner::clamp_priority(priority);
+        self
+    }
+
+    pub(crate) fn priority(&self) -> i32 {
+        self.priority
     }
 
     /// The same context, for a caller that did or did not mark itself a probe.
