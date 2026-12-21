@@ -1172,7 +1172,8 @@ fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
 fn create_owner(st: &mut State, id: u64, key: String) {
     let tenure = new_nonce(st.next_id);
     st.next_id += 1;
-    let mut waiting: Vec<(Instant, u64)> = st
+    let now = Instant::now();
+    let mut waiting: Vec<((std::cmp::Reverse<i64>, Instant), u64)> = st
         .jobs
         .iter()
         .filter(|(&other, job)| {
@@ -1180,7 +1181,7 @@ fn create_owner(st: &mut State, id: u64, key: String) {
                 && job.key.as_deref() == Some(key.as_str())
                 && matches!(job.phase, Phase::Pending { .. })
         })
-        .map(|(&other, job)| (job.enqueued, other))
+        .map(|(&other, job)| (dispatch_order(job, now), other))
         .collect();
     waiting.sort();
     for (_, other) in &waiting {
