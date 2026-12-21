@@ -1047,6 +1047,7 @@ fn run_dispatch_inner(
             &image_ref,
             granted,
             secrets.probe(),
+            secrets.priority(),
             |sub_request| start_sub_run(config, sub_request, &child_stack, secrets),
             |note| match note {
                 crate::runner::Note::Started => crate::status::started(config, arg_tree),
