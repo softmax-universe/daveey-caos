@@ -151,7 +151,8 @@ fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, 
     let step_name = step_tool(name).ok_or_else(|| format!("unknown tool {name:?}"))?;
     let session = session_id_for(claude_session)?;
     let secrets = crate::secrets::Context::admit(config, &caller.readers, Some(&session))
-        .map_err(|e| e.message().to_string())?;
+        .map_err(|e| e.message().to_string())?
+        .with_priority(args.get("priority").and_then(Value::as_i64).unwrap_or(0));
     let params = step_params(caller, &session, step_name, &args)?;
     if name == "start" {
         // The ticket goes back at once, and the job declares its call and runs it
