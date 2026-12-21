@@ -257,8 +257,8 @@ fn read_tree(dir: &str, tree: &str) -> Result<Vec<Stored>, String> {
 }
 
 fn resolve_key(dir: &str, key: &str) -> Result<Option<String>, String> {
-    let output = Command::new("git")
-        .args(["-C", dir, "rev-parse", "--verify", "--quiet"])
+    let output = git_in(dir)
+        .args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("refs/keys/{key}^{{tree}}"))
         .output()
         .map_err(|e| format!("running git: {e}"))?;
