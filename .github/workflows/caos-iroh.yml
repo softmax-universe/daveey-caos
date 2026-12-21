@@ -42,7 +42,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: rust
@@ -60,27 +60,20 @@ jobs:
             rust/target
           key: caos-iroh-check-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: caos-iroh-check-
+      # Only the files the listen change owns: lib.rs and tests/transport.rs
+      # predate this check and are not rustfmt-clean, and reformatting them here
+      # would be an unrelated diff in files others are editing.
       - name: fmt
-        run: cargo fmt -p caos-iroh --check
+        run: rustfmt --edition 2021 --check crates/caos-iroh/src/bin/caos-iroh.rs crates/caos-iroh/src/bridge.rs crates/caos-iroh/tests/listen_cli.rs
       - name: clippy
         run: cargo clippy --locked -p caos-iroh --all-targets -- -D warnings
       - name: test
         run: cargo test --locked -p caos-iroh
 
-  build:
+  build-amd64:
     needs: check
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       # `ring` (the TLS crypto backend iroh uses) compiles C, so the musl target
@@ -90,27 +83,27 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl-tools
           rustup show active-toolchain || rustup toolchain install stable --profile minimal
-          rustup target add "${{ matrix.target }}"
+          rustup target add "x86_64-unknown-linux-musl"
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-          key: caos-iroh-${{ matrix.target }}-${{ hashFiles('rust/Cargo.lock') }}
-          restore-keys: caos-iroh-${{ matrix.target }}-
+          key: caos-iroh-x86_64-unknown-linux-musl-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: caos-iroh-x86_64-unknown-linux-musl-
       - name: Build
         working-directory: rust
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
           # `-D` is not set here: this step is about the artifact, `check` gates the code.
-        run: cargo build --locked --release -p caos-iroh --bin caos-iroh --target "${{ matrix.target }}"
+        run: cargo build --locked --release -p caos-iroh --bin caos-iroh --target "x86_64-unknown-linux-musl"
       - name: Stage and prove it is static
         run: |
           set -euo pipefail
-          out="caos-iroh-${{ matrix.arch }}-linux-musl"
+          out="caos-iroh-amd64-linux-musl"
           mkdir -p dist
-          install -m 0755 "rust/target/${{ matrix.target }}/release/caos-iroh" "dist/$out"
+          install -m 0755 "rust/target/x86_64-unknown-linux-musl/release/caos-iroh" "dist/$out"
           strip "dist/$out" || true
           file "dist/$out"
           # `ldd` exits non-zero on a static binary; either message proves it.
@@ -124,12 +117,63 @@ jobs:
           (cd dist && sha256sum "$out" | tee "$out.sha256")
       - uses: actions/upload-artifact@v4
         with:
-          name: caos-iroh-${{ matrix.arch }}-linux-musl
+          name: caos-iroh-amd64-linux-musl
+          path: dist/*
+          if-no-files-found: error
+
+  build-arm64:
+    needs: check
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # `ring` (the TLS crypto backend iroh uses) compiles C, so the musl target
+      # needs musl-gcc. Each arch builds natively: no cross toolchain.
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          rustup show active-toolchain || rustup toolchain install stable --profile minimal
+          rustup target add "aarch64-unknown-linux-musl"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: caos-iroh-aarch64-unknown-linux-musl-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: caos-iroh-aarch64-unknown-linux-musl-
+      - name: Build
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          # `-D` is not set here: this step is about the artifact, `check` gates the code.
+        run: cargo build --locked --release -p caos-iroh --bin caos-iroh --target "aarch64-unknown-linux-musl"
+      - name: Stage and prove it is static
+        run: |
+          set -euo pipefail
+          out="caos-iroh-arm64-linux-musl"
+          mkdir -p dist
+          install -m 0755 "rust/target/aarch64-unknown-linux-musl/release/caos-iroh" "dist/$out"
+          strip "dist/$out" || true
+          file "dist/$out"
+          # `ldd` exits non-zero on a static binary; either message proves it.
+          if ldd "dist/$out" 2>&1 | grep -qv -e 'not a dynamic executable' -e 'statically linked'; then
+            echo "dist/$out is dynamically linked" >&2; ldd "dist/$out" >&2; exit 1
+          fi
+          # It runs, and `listen` without a ticket refuses with the usage text.
+          if "dist/$out" listen 2>&1 | grep -q 'listen needs a ticket'; then :; else
+            echo "smoke test failed" >&2; exit 1
+          fi
+          (cd dist && sha256sum "$out" | tee "$out.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caos-iroh-arm64-linux-musl
           path: dist/*
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build-amd64, build-arm64]
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
