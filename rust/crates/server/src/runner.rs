@@ -122,6 +122,43 @@ fn pending_timeout() -> Duration {
     }))
 }
 
+/// Fast-fail grace for `host://…` jobs when the target pool has zero live
+/// capacity (no matching non-generic parked poll, no unexpired `repoll_grace`,
+/// and no `Phase::Inflight` job on that pool). Prevents a dead host runner
+/// (e.g. a wedged Mac Mini) from holding jobs pending for `CAOS_PENDING_TIMEOUT_SECS`
+/// (often 3600s). Set `CAOS_EMPTY_HOST_POOL_TIMEOUT_SECS=0` to disable fast-fail.
+fn empty_host_pool_timeout() -> Duration {
+    static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_secs(*SECS.get_or_init(|| {
+        std::env::var("CAOS_EMPTY_HOST_POOL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30)
+    }))
+}
+
+fn host_pool_has_capacity(st: &State, job: &Job, now: Instant) -> bool {
+    st.parked.iter().any(|p| {
+        !p.required.is_empty()
+            && now < p.matchable_until
+            && matches(&p.required, &job.arg_entries)
+    }) || st
+        .repoll_grace
+        .iter()
+        .any(|(pool, exp)| *exp > now && pool == &job.image_ref)
+        || st.jobs.values().any(|other| {
+            matches!(other.phase, Phase::Inflight) && other.image_ref == job.image_ref
+        })
+}
+
+fn empty_host_pool_expired(st: &State, job: &Job, now: Instant, grace: Duration) -> bool {
+    !job.allow_generic
+        && !grace.is_zero()
+        && matches!(job.phase, Phase::Pending { .. })
+        && now.saturating_duration_since(job.since) >= grace
+        && !host_pool_has_capacity(st, job, now)
+}
+
 /// Bounds of a job's `priority`. Out-of-range requests are clamped.
 pub(crate) const MIN_PRIORITY: i32 = -100;
 pub(crate) const MAX_PRIORITY: i32 = 100;
@@ -924,7 +961,14 @@ pub(crate) fn dispatch(
             let st = lock();
             match st.jobs.get(&id).map(|j| &j.phase) {
                 Some(Phase::Pending { deadline, .. }) => {
-                    deadline.saturating_duration_since(Instant::now())
+                    let job = &st.jobs[&id];
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let empty_grace = empty_host_pool_timeout();
+                    if !job.allow_generic && !empty_grace.is_zero() {
+                        rem.min(empty_grace)
+                    } else {
+                        rem
+                    }
                 }
                 Some(Phase::Inflight) => {
                     let job = &st.jobs[&id];
@@ -959,8 +1003,10 @@ pub(crate) fn dispatch(
                     // the channel (the sender removed the job before sending).
                     continue;
                 };
+                let now = Instant::now();
+                let empty_grace = empty_host_pool_timeout();
                 match job.phase {
-                    Phase::Pending { deadline, .. } if Instant::now() >= deadline => {
+                    Phase::Pending { deadline, .. } if now >= deadline => {
                         let job = remove_job(&mut st, id);
                         drop(st);
                         let host_detail = if job.image_ref.starts_with(caos_eval::HOST_SCHEME) {
@@ -977,8 +1023,21 @@ pub(crate) fn dispatch(
                             ),
                         ));
                     }
+                    Phase::Pending { .. }
+                        if empty_host_pool_expired(&st, job, now, empty_grace) =>
+                    {
+                        let job = remove_job(&mut st, id);
+                        drop(st);
+                        return Err(HttpError::new(
+                            503,
+                            format!(
+                                "no runner for arg_tree {} (empty host pool for {:?}): no host runner registered for {}",
+                                job.arg_tree, empty_grace, job.image_ref
+                            ),
+                        ));
+                    }
                     Phase::Inflight
-                        if host_job_inflight_expired(job, Instant::now(), host_inflight_timeout()) =>
+                        if host_job_inflight_expired(job, now, host_inflight_timeout()) =>
                     {
                         let job = remove_job(&mut st, id);
                         drop(st);
@@ -2902,5 +2961,82 @@ mod tests {
         assert_eq!(priority_band(1), "high");
         assert_eq!(priority_band(0), "normal");
         assert_eq!(priority_band(-1), "low");
+    }
+
+    #[test]
+    fn empty_host_pool_fast_fails_even_with_parked_generic_linux_runner() {
+        let mut st = State::default();
+        let _linux = park_generic(&mut st);
+        let now = Instant::now();
+        let grace = Duration::from_secs(30);
+        let xcode_profile = "host://darwin-arm64/xcode";
+        let xcode_oid = pool_oid(xcode_profile);
+        let (tx, _rx) = mpsc::channel();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.jobs.insert(
+            id,
+            Job {
+                arg_tree: "a".repeat(40),
+                image_ref: xcode_profile.to_string(),
+                arg_entries: args(&[("base", &xcode_oid)]),
+                allow_generic: false,
+                secrets: vec![],
+                nonce: new_nonce(id),
+                phase: Phase::Pending {
+                    deadline: now + Duration::from_secs(3600),
+                    defer_generic_until: None,
+                },
+                enqueued: now - Duration::from_secs(40),
+                priority: 0,
+                since: now - Duration::from_secs(35),
+                probe: false,
+                events: tx,
+                key: None,
+                tenure: None,
+                kicked: false,
+            },
+        );
+        // Parked generic Linux runner (required: {}) must NOT count as capacity for host://.
+        assert!(empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
+        // Zero grace disables fast-fail.
+        assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, Duration::ZERO));
+        // Unexpired repoll_grace keeps the pool alive.
+        push_repoll_grace(&mut st, xcode_profile.to_string(), now);
+        assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
+        st.repoll_grace.clear();
+        // Busy host pool (another Inflight job on same image_ref) must NOT fast-fail.
+        let (tx2, _rx2) = mpsc::channel();
+        let busy_id = st.next_id;
+        st.next_id += 1;
+        st.jobs.insert(
+            busy_id,
+            Job {
+                arg_tree: "b".repeat(40),
+                image_ref: xcode_profile.to_string(),
+                arg_entries: args(&[("base", &xcode_oid)]),
+                allow_generic: false,
+                secrets: vec![],
+                nonce: new_nonce(busy_id),
+                phase: Phase::Inflight,
+                enqueued: now - Duration::from_secs(10),
+                priority: 0,
+                since: now - Duration::from_secs(10),
+                probe: false,
+                events: tx2,
+                key: None,
+                tenure: None,
+                kicked: false,
+            },
+        );
+        assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
+        st.jobs.remove(&busy_id);
+        // Requeued job with recent `since` (even if original `enqueued` is old) gets a fresh grace window.
+        st.jobs.get_mut(&id).unwrap().since = now - Duration::from_secs(5);
+        assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
+        // Linux generic job (allow_generic == true) is never affected.
+        st.jobs.get_mut(&id).unwrap().since = now - Duration::from_secs(35);
+        st.jobs.get_mut(&id).unwrap().allow_generic = true;
+        assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
     }
 }
