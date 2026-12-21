@@ -122,6 +122,59 @@ fn pending_timeout() -> Duration {
     }))
 }
 
+/// Bounds of a job's `priority`. Out-of-range requests are clamped.
+pub(crate) const MIN_PRIORITY: i32 = -100;
+pub(crate) const MAX_PRIORITY: i32 = 100;
+
+/// Clamp a requested priority into range.
+pub(crate) fn clamp_priority(priority: i64) -> i32 {
+    priority.clamp(MIN_PRIORITY as i64, MAX_PRIORITY as i64) as i32
+}
+
+/// Seconds of waiting that earn a job one point of priority, so a low-priority
+/// job is not starved forever by a stream of urgent ones. Default 60;
+/// CAOS_PRIORITY_AGING_SECS=0 disables aging.
+fn priority_aging_secs() -> u64 {
+    static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SECS.get_or_init(|| {
+        std::env::var("CAOS_PRIORITY_AGING_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60)
+    })
+}
+
+/// `priority + floor(wait / aging_secs)`, wait measured from the job's original
+/// `enqueued` (a requeue keeps it). `aging_secs == 0` disables aging.
+fn aged_priority(priority: i32, enqueued: Instant, now: Instant, aging_secs: u64) -> i64 {
+    let bonus = if aging_secs == 0 {
+        0
+    } else {
+        (now.saturating_duration_since(enqueued).as_secs() / aging_secs) as i64
+    };
+    priority as i64 + bonus
+}
+
+fn effective_priority(job: &Job, now: Instant) -> i64 {
+    aged_priority(job.priority, job.enqueued, now, priority_aging_secs())
+}
+
+/// The selection order: highest effective priority first, then oldest.
+fn dispatch_order(job: &Job, now: Instant) -> (std::cmp::Reverse<i64>, Instant) {
+    (std::cmp::Reverse(effective_priority(job, now)), job.enqueued)
+}
+
+/// Priority bands for observability: `high` (>0), `normal` (0), `low` (<0).
+const PRIORITY_BANDS: [&str; 3] = ["high", "normal", "low"];
+
+fn priority_band(priority: i32) -> &'static str {
+    match priority {
+        p if p > 0 => "high",
+        0 => "normal",
+        _ => "low",
+    }
+}
+
 /// Safety ceiling on unkeyed `host://…` jobs in `Phase::Inflight`. Unlike Linux
 /// Nix bakes (which run unbounded in containers), `runnerd --backend=macos`
 /// enforces `CAOS_MACOS_JOB_TIMEOUT_SECS` (default 1800s) and posts failure on
