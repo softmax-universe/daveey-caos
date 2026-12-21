@@ -789,30 +789,26 @@ pub(crate) fn raise_priority(arg_tree: &str, priority: i32) {
 }
 
 fn raise_job_priority(st: &mut State, id: u64, priority: i32) {
-    let Some(job) = st.jobs.get_mut(&id) else {
-        return;
+    let queued = {
+        let Some(job) = st.jobs.get_mut(&id) else {
+            return;
+        };
+        if job.priority >= priority {
+            return;
+        }
+        job.priority = priority;
+        matches!(job.phase, Phase::Queued)
     };
-    if job.priority >= priority {
-        return;
-    }
-    job.priority = priority;
-    let queued = matches!(job.phase, Phase::Queued);
-    let tenure = job.tenure.clone().or_else(|| {
-        job.key
-            .as_ref()
-            .and_then(|key| st.by_key.get(key))
-            .cloned()
-    });
     if !queued {
         return;
     }
     // Re-slot a queued job: pull it out of its owner's queue and insert it again.
-    let Some(tenure) = tenure.or_else(|| {
-        st.owners
-            .iter()
-            .find(|(_, owner)| owner.queue.contains(&id))
-            .map(|(tenure, _)| tenure.clone())
-    }) else {
+    let Some(tenure) = st
+        .owners
+        .iter()
+        .find(|(_, owner)| owner.queue.contains(&id))
+        .map(|(tenure, _)| tenure.clone())
+    else {
         return;
     };
     if let Some(owner) = st.owners.get_mut(&tenure) {
