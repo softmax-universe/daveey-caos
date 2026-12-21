@@ -1,0 +1,165 @@
+name: caos-iroh
+
+# `caos-iroh` on its own: fmt, clippy and tests on every PR and push that
+# touches the crate, and STATIC linux binaries (amd64 + arm64) that anyone who
+# needs a pinned `caos-iroh` -- a Dockerfile, a runner image -- can download by
+# literal SHA-256.
+#
+# This is separate from release.yml on purpose: that one builds the whole nix
+# closure and its `test` job only runs on the upstream repository, so a PR
+# against this one got no Rust check at all.
+#
+# PUBLISHING. A push to main (or a manual dispatch) publishes release
+# `caos-iroh-<12 hex of the commit>`: named by the commit alone, so it is never
+# overwritten, and a rerun for the same commit leaves the existing release
+# untouched rather than replacing its assets. Each binary is attached as
+# `caos-iroh-<arch>-linux-musl` next to `caos-iroh-<arch>-linux-musl.sha256`
+# and one `SHA256SUMS`, and the digests are printed in the job summary.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "rust/**"
+      - ".github/workflows/caos-iroh.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - ".github/workflows/caos-iroh.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: caos-iroh-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install stable --profile minimal
+          rustup component add clippy rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: caos-iroh-check-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: caos-iroh-check-
+      - name: fmt
+        run: cargo fmt -p caos-iroh --check
+      - name: clippy
+        run: cargo clippy --locked -p caos-iroh --all-targets -- -D warnings
+      - name: test
+        run: cargo test --locked -p caos-iroh
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # `ring` (the TLS crypto backend iroh uses) compiles C, so the musl target
+      # needs musl-gcc. Each arch builds natively: no cross toolchain.
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          rustup show active-toolchain || rustup toolchain install stable --profile minimal
+          rustup target add "${{ matrix.target }}"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: caos-iroh-${{ matrix.target }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: caos-iroh-${{ matrix.target }}-
+      - name: Build
+        working-directory: rust
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          # `-D` is not set here: this step is about the artifact, `check` gates the code.
+        run: cargo build --locked --release -p caos-iroh --bin caos-iroh --target "${{ matrix.target }}"
+      - name: Stage and prove it is static
+        run: |
+          set -euo pipefail
+          out="caos-iroh-${{ matrix.arch }}-linux-musl"
+          mkdir -p dist
+          install -m 0755 "rust/target/${{ matrix.target }}/release/caos-iroh" "dist/$out"
+          strip "dist/$out" || true
+          file "dist/$out"
+          # `ldd` exits non-zero on a static binary; either message proves it.
+          if ldd "dist/$out" 2>&1 | grep -qv -e 'not a dynamic executable' -e 'statically linked'; then
+            echo "dist/$out is dynamically linked" >&2; ldd "dist/$out" >&2; exit 1
+          fi
+          # It runs, and `listen` without a ticket refuses with the usage text.
+          if "dist/$out" listen 2>&1 | grep -q 'listen needs a ticket'; then :; else
+            echo "smoke test failed" >&2; exit 1
+          fi
+          (cd dist && sha256sum "$out" | tee "$out.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caos-iroh-${{ matrix.arch }}-linux-musl
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish an immutable release
+        run: |
+          set -euo pipefail
+          tag="caos-iroh-${GITHUB_SHA:0:12}"
+          cd dist
+          cat caos-iroh-*-linux-musl.sha256 | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          {
+            echo "### caos-iroh $tag"
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY" > notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists; leaving it untouched"
+            exit 0
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" \
+            --notes-file notes.md caos-iroh-*-linux-musl caos-iroh-*-linux-musl.sha256 SHA256SUMS
