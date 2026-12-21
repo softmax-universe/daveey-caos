@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! caos-iroh serve --state <dir> --to <host:port> --relay <url> [--port <n>] [--runner-only]
-//! caos-iroh listen <url> [--port <n>] [--bearer-file <path>] [--url-file <path>]
+//! caos-iroh listen [--ticket-file <path> | <url>] [--bind <addr:port>] [--port <n>]
+//!                  [--bearer-file <path>] [--url-file <path>]
 //! caos-iroh ticket --state <dir>
 //! caos-iroh pipe <url>
 //! ```
@@ -27,7 +28,7 @@
 //! ticket durable: a new one would invalidate every remote URL already in
 //! someone's `.git/config`.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,8 +39,8 @@ const USAGE: &str = "\
 usage:
   caos-iroh serve --state <dir> --to <host:port> --relay <url>
                   [--port <n>] [--advertise <host:port> ...] [--runner-only]
-  caos-iroh listen <caos://ticket> [--port <n>] [--bearer-file <path>]
-                   [--url-file <path>]
+  caos-iroh listen [--ticket-file <path> | <caos://ticket>] [--bind <addr:port>]
+                   [--port <n>] [--bearer-file <path>] [--url-file <path>]
   caos-iroh ticket --state <dir>
   caos-iroh pipe <url>
   caos-iroh probe <url> [seconds]
@@ -61,7 +62,14 @@ usage:
           host with it, so that host cannot reach /mcp or /secrets/push.
   listen  bind a loopback port (default: any free one) and forward every
           connection to the ticket, so a program that only dials
-          http://127.0.0.1:<port> reaches the server. --bearer-file adds
+          http://127.0.0.1:<port> reaches the server. The ticket is a
+          capability, so prefer --ticket-file (read once, whitespace trimmed)
+          to the positional form: an argument shows in `ps`, a file does not.
+          Exactly one of the two is required. --bind <addr:port> names the
+          loopback address to bind (e.g. 127.0.0.1:0 for any free port); a
+          non-loopback address is refused, and --port is --bind's shorthand
+          for 127.0.0.1:<port>, so the two are mutually exclusive.
+          --bearer-file adds
           `Authorization: Bearer <contents>` to requests that carry none.
           --url-file writes the bridge's http:// URL there once it is bound
           (0600), for whatever is waiting on it. Runs until killed.
@@ -85,10 +93,7 @@ async fn run() -> Result<(), String> {
     match args.next().as_deref() {
         Some("serve") => serve(Options::parse(args)?).await,
         Some("ticket") => ticket(Options::parse(args)?),
-        Some("listen") => {
-            let url = args.next().ok_or_else(|| USAGE.to_string())?;
-            listen(&url, ListenOptions::parse(args)?).await
-        }
+        Some("listen") => listen(ListenOptions::parse(args)?).await,
         Some("probe") => {
             let url = args.next().ok_or_else(|| USAGE.to_string())?;
             let seconds = match args.next() {
@@ -373,10 +378,14 @@ fn ticket(options: Options) -> Result<(), String> {
 }
 
 /// Flags for `listen`.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct ListenOptions {
-    /// Loopback port; 0 asks the kernel.
-    port: u16,
+    /// The ticket as a positional argument: the legacy form, visible in `ps`.
+    url: Option<String>,
+    /// A file holding the ticket, so the secret stays out of argv.
+    ticket_file: Option<PathBuf>,
+    /// Loopback address to bind (`--bind`, or `--port` as 127.0.0.1:<port>).
+    bind: Option<SocketAddr>,
     /// A file holding the bearer token to inject into requests that carry none.
     bearer_file: Option<PathBuf>,
     /// Where to write the bridge's `http://` URL once it is bound.
@@ -384,8 +393,11 @@ struct ListenOptions {
 }
 
 impl ListenOptions {
+    /// Parse everything after `listen`. The positional ticket may sit anywhere
+    /// among the flags (it was always first; nothing requires that now).
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut options = ListenOptions::default();
+        let mut port: Option<u16> = None;
         let mut args = args;
         while let Some(arg) = args.next() {
             let mut value = || {
@@ -395,26 +407,90 @@ impl ListenOptions {
             match arg.as_str() {
                 "--port" => {
                     let raw = value()?;
-                    options.port = raw
-                        .parse()
-                        .map_err(|error| format!("--port {raw:?}: {error}\n{USAGE}"))?;
+                    port = Some(
+                        raw.parse()
+                            .map_err(|error| format!("--port {raw:?}: {error}\n{USAGE}"))?,
+                    );
                 }
+                "--bind" => {
+                    let raw = value()?;
+                    let addr: SocketAddr = raw
+                        .parse()
+                        .map_err(|error| format!("--bind {raw:?}: {error}\n{USAGE}"))?;
+                    if !addr.ip().is_loopback() {
+                        return Err(format!(
+                            "--bind {raw:?}: only a loopback address is allowed, because the \
+                             bridge forwards to the ticket and can inject a bearer token\n{USAGE}"
+                        ));
+                    }
+                    if options.bind.replace(addr).is_some() {
+                        return Err(format!("--bind given twice\n{USAGE}"));
+                    }
+                }
+                "--ticket-file" => options.ticket_file = Some(value()?.into()),
                 "--bearer-file" => options.bearer_file = Some(value()?.into()),
                 "--url-file" => options.url_file = Some(value()?.into()),
-                other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
+                other if other.starts_with("--") => {
+                    return Err(format!("unknown argument {other:?}\n{USAGE}"))
+                }
+                // The positional ticket. Its value is NOT echoed on error: it
+                // is the secret this subcommand exists to keep out of logs.
+                _ => {
+                    if options.url.replace(arg).is_some() {
+                        return Err(format!("only one ticket may be given\n{USAGE}"));
+                    }
+                }
             }
         }
-        Ok(options)
+        if let Some(port) = port {
+            if options.bind.is_some() {
+                return Err(format!("--port and --bind are mutually exclusive\n{USAGE}"));
+            }
+            options.bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        }
+        match (&options.url, &options.ticket_file) {
+            (None, None) => Err(format!(
+                "listen needs a ticket: --ticket-file <path> or a positional <caos://ticket>\n{USAGE}"
+            )),
+            (Some(_), Some(_)) => Err(format!(
+                "give the ticket as --ticket-file or as a positional argument, not both\n{USAGE}"
+            )),
+            _ => Ok(options),
+        }
+    }
+
+    /// The ticket URL, from the file (whitespace trimmed) or the argument.
+    fn ticket_url(&self) -> Result<String, String> {
+        match (&self.ticket_file, &self.url) {
+            (Some(path), _) => {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("reading {}: {e}", path.display()))?;
+                let url = text.trim();
+                if url.is_empty() {
+                    return Err(format!("{} is empty", path.display()));
+                }
+                Ok(url.to_string())
+            }
+            (None, Some(url)) => Ok(url.clone()),
+            (None, None) => Err(format!("listen needs a ticket\n{USAGE}")),
+        }
     }
 }
 
-/// `listen <url>`: a loopback port that is the ticket, until killed.
+/// `listen`: a loopback port that is the ticket, until killed.
 ///
 /// The bearer token is read from a FILE, never an argument, so it does not show
 /// in `ps`; and read once, at start, so a rotated token needs a restart (which
-/// launchd or the stack supervisor does for a process that exits).
-async fn listen(url: &str, options: ListenOptions) -> Result<(), String> {
-    let ticket = Ticket::parse(url)?;
+/// launchd or the stack supervisor does for a process that exits). The ticket
+/// can come the same way (`--ticket-file`).
+async fn listen(options: ListenOptions) -> Result<(), String> {
+    let url = options.ticket_url()?;
+    // Not `Ticket::parse(&url)?` bare: its error quotes the input, and a ticket
+    // read from a file must not land in a log.
+    let ticket = Ticket::parse(&url).map_err(|_| match (&options.ticket_file, &options.url) {
+        (Some(path), _) => format!("{} does not hold a valid caos:// ticket", path.display()),
+        _ => format!("the ticket argument is not a valid caos:// ticket\n{USAGE}"),
+    })?;
     let bearer = match &options.bearer_file {
         Some(path) => {
             let text = std::fs::read_to_string(path)
@@ -427,7 +503,10 @@ async fn listen(url: &str, options: ListenOptions) -> Result<(), String> {
         }
         None => None,
     };
-    let bridge = caos_iroh::LoopbackBridge::bind(ticket, options.port, bearer).await?;
+    let bind = options
+        .bind
+        .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    let bridge = caos_iroh::LoopbackBridge::bind_addr(ticket, bind, bearer).await?;
     let bridge_url = bridge.url();
     // WRITTEN AFTER THE BIND, so whatever waits on the file finds a port that is
     // already accepting. 0600 and replaced, like the ticket file.
@@ -488,4 +567,87 @@ async fn probe(url: &str, seconds: u64) -> Result<(), String> {
     eprintln!("caos-iroh: final: {}", client.path_description());
     client.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<ListenOptions, String> {
+        ListenOptions::parse(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn legacy_positional_still_parses() {
+        let o = parse(&[
+            "caos://abc",
+            "--port",
+            "8123",
+            "--bearer-file",
+            "/b",
+            "--url-file",
+            "/u",
+        ])
+        .unwrap();
+        assert_eq!(o.url.as_deref(), Some("caos://abc"));
+        assert_eq!(o.ticket_file, None);
+        assert_eq!(o.bind, Some("127.0.0.1:8123".parse().unwrap()));
+        assert_eq!(o.bearer_file, Some("/b".into()));
+        assert_eq!(o.url_file, Some("/u".into()));
+        assert_eq!(parse(&["caos://abc"]).unwrap().bind, None);
+    }
+
+    #[test]
+    fn ticket_file_and_bind() {
+        let o = parse(&[
+            "--ticket-file",
+            "/t",
+            "--bind",
+            "127.0.0.1:0",
+            "--url-file",
+            "/u",
+        ])
+        .unwrap();
+        assert_eq!(o.url, None);
+        assert_eq!(o.ticket_file, Some("/t".into()));
+        assert_eq!(o.bind, Some("127.0.0.1:0".parse().unwrap()));
+    }
+
+    #[test]
+    fn missing_ticket_is_an_error() {
+        let e = parse(&[]).unwrap_err();
+        assert!(e.contains("listen needs a ticket"), "{e}");
+        let e = parse(&["--bind", "127.0.0.1:0"]).unwrap_err();
+        assert!(e.contains("listen needs a ticket"), "{e}");
+    }
+
+    #[test]
+    fn rejects_ambiguous_and_unsafe_forms() {
+        assert!(parse(&["caos://abc", "--ticket-file", "/t"]).is_err());
+        assert!(parse(&[
+            "--ticket-file",
+            "/t",
+            "--port",
+            "1",
+            "--bind",
+            "127.0.0.1:2"
+        ])
+        .is_err());
+        assert!(parse(&["--ticket-file", "/t", "--bind", "0.0.0.0:0"]).is_err());
+        assert!(parse(&["--ticket-file", "/t", "--bind", "nonsense"]).is_err());
+        assert!(parse(&["--ticket-file"]).is_err());
+        assert!(parse(&["--ticket-file", "/t", "--frobnicate"]).is_err());
+        assert!(parse(&["caos://a", "caos://b"]).is_err());
+    }
+
+    #[test]
+    fn ticket_file_is_trimmed_and_must_not_be_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ticket");
+        std::fs::write(&path, "  caos://abc\n\n").unwrap();
+        let o = parse(&["--ticket-file", path.to_str().unwrap()]).unwrap();
+        assert_eq!(o.ticket_url().unwrap(), "caos://abc");
+        std::fs::write(&path, " \n").unwrap();
+        assert!(o.ticket_url().unwrap_err().contains("is empty"));
+    }
 }
