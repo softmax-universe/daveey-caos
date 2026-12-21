@@ -811,6 +811,7 @@ pub(crate) fn dispatch(
                     defer_generic_until: None,
                 },
                 enqueued: Instant::now(),
+                priority: priority.clamp(MIN_PRIORITY, MAX_PRIORITY),
                 since: Instant::now(),
                 probe,
                 events: event_tx,
