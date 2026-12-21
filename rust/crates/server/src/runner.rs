@@ -652,21 +652,34 @@ static RUN_SECONDS: ByProbe = ByProbe::new();
 /// jobs by phase and the parked polls, which are the idle capacity.
 pub(crate) fn metrics() -> String {
     let st = lock();
-    let (mut pending, mut queued, mut inflight) = (0, 0, 0);
+    // Jobs by (phase, priority band): pending, queued, inflight x high, normal, low.
+    let mut counts = [[0usize; 3]; 3];
     for job in st.jobs.values() {
-        match job.phase {
-            Phase::Pending { .. } => pending += 1,
-            Phase::Queued => queued += 1,
-            Phase::Inflight => inflight += 1,
+        let phase = match job.phase {
+            Phase::Pending { .. } => 0,
+            Phase::Queued => 1,
+            Phase::Inflight => 2,
+        };
+        let band = PRIORITY_BANDS
+            .iter()
+            .position(|band| *band == priority_band(job.priority))
+            .unwrap_or(1);
+        counts[phase][band] += 1;
+    }
+    let mut text = String::from(
+        "# HELP caos_runner_jobs Dispatched jobs by phase and priority band: pending (no runner wants it yet), queued (waiting for a busy key owner), inflight (handed to a runner); priority is high (>0), normal (0) or low (<0).\n\
+         # TYPE caos_runner_jobs gauge\n",
+    );
+    for (phase, name) in ["pending", "queued", "inflight"].iter().enumerate() {
+        for (band, band_name) in PRIORITY_BANDS.iter().enumerate() {
+            text.push_str(&format!(
+                "caos_runner_jobs{{phase=\"{name}\",priority=\"{band_name}\"}} {}\n",
+                counts[phase][band]
+            ));
         }
     }
-    format!(
-        "# HELP caos_runner_jobs Dispatched jobs by phase: pending (no runner wants it yet), queued (waiting for a busy key owner), inflight (handed to a runner).\n\
-         # TYPE caos_runner_jobs gauge\n\
-         caos_runner_jobs{{phase=\"pending\"}} {pending}\n\
-         caos_runner_jobs{{phase=\"queued\"}} {queued}\n\
-         caos_runner_jobs{{phase=\"inflight\"}} {inflight}\n\
-         # HELP caos_runner_parked_polls Runner polls parked on the server: idle capacity.\n\
+    text + &format!(
+        "# HELP caos_runner_parked_polls Runner polls parked on the server: idle capacity.\n\
          # TYPE caos_runner_parked_polls gauge\n\
          caos_runner_parked_polls {}\n",
         st.parked.len()
