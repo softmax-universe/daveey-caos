@@ -218,7 +218,8 @@ fn priority_band(priority: i32) -> &'static str {
     }
 }
 
-/// Safety ceiling on unkeyed host (`host://…` or `required-mac`) jobs in `Phase::Inflight`. Unlike Linux
+/// Safety ceiling on unkeyed host (`host://…` or `required-mac`) jobs in
+/// `Phase::Inflight`. Unlike Linux
 /// Nix bakes (which run unbounded in containers), `runnerd --backend=macos`
 /// enforces `CAOS_MACOS_JOB_TIMEOUT_SECS` (default 1800s) and posts failure on
 /// timeout; if a Mac runner disappears (SIGKILL, reboot, or lost tunnel) while
