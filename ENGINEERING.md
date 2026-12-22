@@ -1,0 +1,88 @@
+# Engineering rules
+
+Normative: every change meets these rules. [SPEC.md](SPEC.md) says how caos
+works and [AGENTS.md](AGENTS.md) how to work on it. MUST and MUST NOT are
+requirements. A rule that nothing checks is listed under [Gaps](#gaps).
+
+## Enforcement layers
+
+Strongest first:
+
+1. **Closed types (Rust, Go, Swift)** make the wrong state or the unhandled case
+   fail to compile. In Rust and Swift, use an `enum` and match it without a
+   catch-all arm. Go has no exhaustive switch: use a named type or a sealed
+   interface, and fail loudly in `default`.
+2. **Automated tests** fail on a wrong behavior. Suite tests are entries under
+   `tests/`, run with `caos-std/caos-test`.
+3. **Prose**: this file, `AGENTS.md`, `design/`, comments and review.
+
+Put a rule in the strongest layer that can hold it. A review correction that
+comes up twice SHOULD become a type or a test.
+
+## Ownership boundaries
+
+Each decision has one owner. Others give it facts or ask it; they MUST NOT keep
+a second copy of its policy.
+
+| Owner | Owns |
+| --- | --- |
+| `rust/crates/server` | evaluation, secret grants, job dispatch, the result cache |
+| `rust/crates/runnerd` | launching worker containers |
+| `rust/crates/caos-cli` | the client: it sends a request and does not walk the tree itself |
+| `rust/crates/session-protocol` | session records and the rules for reconciling them |
+| `std/<tool>` | one tool's behavior and help; only `std/github` holds the GitHub token |
+| `tests/`, `dev/` | verification; production code does not depend on them |
+
+A change that moves a decision to another owner MUST remove it from the old one.
+
+## Change kinds
+
+Say which kind each change is in its PR. Split a change that is more than one.
+
+| Kind | Meaning | Must carry |
+| --- | --- | --- |
+| `refactor` | no observable behavior changes | what was removed or moved, and where each behavior it supplied lives now; the existing tests pass without weakened assertions |
+| `behavior change` | observable behavior is added, altered or removed | the old and new behavior, why, and a test of the new one |
+| `bug fix` | behavior is brought back to what was intended | a test that fails without the fix and passes with it |
+
+A missing test or an awkward implementation does not show that a behavior is
+unwanted. A refactor that needs a behavior to go is a `behavior change`.
+
+## Outcomes are closed types
+
+An operation that can end in more than one way that its caller must treat
+differently MUST return a closed type with one variant for each. Success,
+failure, cancellation and conflict MUST NOT be folded into a `bool`, a
+`None`/`nil`, an empty value or a timeout. `MergeOutcome` and `ToolResult` in
+`rust/crates/session-protocol` are examples.
+
+This does not ask for recovery code: an unexpected error still dies (SPEC.md,
+"Principles of reliability").
+
+## Optional work stays off liveness paths
+
+A liveness path is one that other work waits on, such as dispatching a job,
+renewing a lease or delivering a result. Optional work, such as traces,
+metrics, cache writes and cleanup, MUST NOT be able to fail it or stall it.
+
+Where optional work attaches to such a path, a test MUST inject both faults,
+the work failing and the work never returning, and show that the path still
+makes progress. Catching errors does not cover a hang. Do not meet this rule by
+deleting diagnostics that people rely on.
+
+## Gaps
+
+Nothing enforces these today. Reviewers check them by hand.
+
+- **CI.** `release.yml` runs the suite only in `softmax-universe/caos`, and
+  `caos-iroh.yml` only checks the `caos-iroh` crate, on changes under `rust/`
+  or to the workflow. In any other copy of this repository, run
+  `caos-std/caos-test` and report the result in the PR.
+- **Catch-all arms.** No lint rejects `_ =>` or Swift's `default` over a closed
+  type.
+- **Go and Swift.** The suite does not run `go vet`, and neither the suite nor
+  CI runs the Swift tests in `apps/macos-runner`.
+- **Ownership and change kinds.** No check covers the table of owners or a PR's
+  declared kind.
+- **Fault injection.** There is no list of liveness paths, and existing optional
+  work has not been audited against the rule above.
