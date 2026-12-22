@@ -1,5 +1,7 @@
 Read ./SPEC.md
 
+Changes must meet the rules in [ENGINEERING.md](ENGINEERING.md).
+
 # Running the tests
 
 An agent session runs them with `caos-std/caos-test`, not `cargo test` (there is
@@ -297,8 +299,8 @@ are the kind of thing that is invisible until 29 clients arrive at once.
   The store only grows; nothing collects it yet. What re-keys it: anything under `rust/`,
   `std/cargo`, `std/flake-builder`, the flake and its lock. What does NOT: edits
   to `tests/`, `dev/`, `design/`, `examples/`, `spec/`, `.github/` and the top-level
-  docs (`README.md`, `AGENTS.md`, `CLAUDE.md`, `SPEC.md`), which the
-  root expression blanks before the nix builds see the repo (`NIXIN` in
+  docs (`README.md`, `AGENTS.md`, `CLAUDE.md`, `SPEC.md`, `ENGINEERING.md`),
+  which the root expression blanks before the nix builds see the repo (`NIXIN` in
   `.caos-expr`). Once built, the core is cached by key, so the next stack or
   tree that reaches it is a hit.
 - **A fresh dev stack's first run can lose its mock API key to a cold core.**
