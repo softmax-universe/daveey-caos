@@ -93,8 +93,10 @@ Nothing enforces these today. Reviewers check them by hand.
   `bool`, `None`/`nil`, empty value or timeout.
 - **Catch-all arms.** No lint rejects `_ =>` or Swift's `default` over a closed
   type.
-- **Go and Swift.** The suite does not run `go vet`, and neither the suite nor
-  CI runs the Swift tests in `apps/macos-runner`.
+- **Go and Swift.** `tests/go-vet` runs `go vet` over `std/go/prelude` and the
+  Go workers under `std/`. No other Go is vetted, including the modules under
+  `prod/` and `integrations/`. Neither the suite nor CI runs the Swift tests in
+  `apps/macos-runner`.
 - **Ownership and change kinds.** No check covers the ownership rules or a PR's
   declared kind.
 - **Fault injection.** There is no list of liveness paths, and existing optional
