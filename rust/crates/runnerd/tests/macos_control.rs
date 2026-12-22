@@ -116,17 +116,9 @@ fn runnerd_macos_exits_when_parent_pipe_closes_and_refuses_second_daemon() {
     let st = wait_exit(&mut second, 5).expect("second daemon must exit");
     assert!(!st.success(), "second daemon should fail, got {st}");
     let mut err = String::new();
-    second
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut err)
-        .unwrap();
+    second.stderr.take().unwrap().read_to_string(&mut err).unwrap();
     assert!(err.contains("already holds"), "{err}");
-    assert!(
-        first.try_wait().unwrap().is_none(),
-        "first daemon must keep running"
-    );
+    assert!(first.try_wait().unwrap().is_none(), "first daemon must keep running");
 
     // Parent death: closing the write end makes read(0) hit EOF -> clean exit.
     drop(first_stdin);
@@ -197,10 +189,7 @@ fn runnerd_macos_control_socket_pauses_polling_and_resumes() {
     while *polls.lock().unwrap() == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert!(
-        *polls.lock().unwrap() > 0,
-        "resume must start polling promptly"
-    );
+    assert!(*polls.lock().unwrap() > 0, "resume must start polling promptly");
 
     assert_eq!(unsafe { kill(runnerd.id() as i32, SIGTERM) }, 0);
     let st = wait_exit(&mut runnerd, 10).expect("exit on SIGTERM");

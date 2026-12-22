@@ -398,12 +398,7 @@ mod tests {
             .collect();
         assert_eq!(
             args,
-            [
-                "-c",
-                "safe.directory=/state/secrets.git",
-                "-C",
-                "/state/secrets.git"
-            ]
+            ["-c", "safe.directory=/state/secrets.git", "-C", "/state/secrets.git"]
         );
     }
 
