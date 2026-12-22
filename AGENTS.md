@@ -1,5 +1,7 @@
 Read ./SPEC.md
 
+Changes must meet the rules in [ENGINEERING.md](ENGINEERING.md).
+
 # Running the tests
 
 An agent session runs them with `caos-std/caos-test`, not `cargo test` (there is
