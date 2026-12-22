@@ -121,6 +121,19 @@ stack_log_names() {
   printf '%s' "${names% }"
 }
 
+# `fail`, with the stack's logs stored first and named in the message. For a
+# failure that ends this daemon: its stack dies with it, and the message is all
+# the caller gets. A log store that fails must not hide the original reason.
+fail_with_logs() {
+  local logs_hash
+  if logs_hash=$(stack_logs); then
+    fail "$*
+stack logs: $logs_hash
+  (caos-test-result hash=$logs_hash log=<name>, one of: $(stack_log_names))"
+  fi
+  fail "$* (the stack's logs could not be stored)"
+}
+
 # Percent-encode a value for a form body. The values here are ASCII (hashes,
 # locators, test names); curl's --data-urlencode cannot be used because a field
 # named `base:@@` reads to it as `name@file`.
