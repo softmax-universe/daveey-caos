@@ -1034,10 +1034,7 @@ pub(crate) fn read_secret_file(path: &std::path::Path) -> Result<String, String>
         .read_to_end(&mut buf)
         .map_err(|e| format!("reading secret file {}: {e}", path.display()))?;
     if buf.len() > 4096 {
-        return Err(format!(
-            "secret file {} exceeds 4096 bytes",
-            path.display()
-        ));
+        return Err(format!("secret file {} exceeds 4096 bytes", path.display()));
     }
     let text = std::str::from_utf8(&buf)
         .map_err(|e| format!("secret file {} is not valid UTF-8: {e}", path.display()))?;

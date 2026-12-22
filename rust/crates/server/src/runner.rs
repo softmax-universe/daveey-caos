@@ -143,9 +143,7 @@ fn host_pool_has_capacity(st: &State, job: &Job, now: Instant) -> bool {
     let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
     let pool = classify_job_pool(st, job, &nix_true_oid);
     st.parked.iter().any(|p| {
-        !p.required.is_empty()
-            && now < p.matchable_until
-            && matches(&p.required, &job.arg_entries)
+        !p.required.is_empty() && now < p.matchable_until && matches(&p.required, &job.arg_entries)
     }) || st
         .repoll_grace
         .iter()
@@ -2689,7 +2687,11 @@ mod tests {
             reply: mtx,
             tenure: None,
         });
-        push_repoll_grace(&mut st, "host://darwin-arm64/iphone-paired".to_string(), now);
+        push_repoll_grace(
+            &mut st,
+            "host://darwin-arm64/iphone-paired".to_string(),
+            now,
+        );
 
         // 1 Inflight Linux job, 1 Pending xcode job, and 1 expired Pending xcode job (ignored).
         let (jtx1, _jrx1) = mpsc::channel();
@@ -2807,9 +2809,21 @@ mod tests {
             kicked: false,
         };
         let limit = Duration::from_secs(2100);
-        assert!(!host_job_inflight_expired(&host_inflight, now + Duration::from_secs(2099), limit));
-        assert!(host_job_inflight_expired(&host_inflight, now + limit, limit));
-        assert!(!host_job_inflight_expired(&st.jobs[&7001], now + Duration::from_secs(99999), limit));
+        assert!(!host_job_inflight_expired(
+            &host_inflight,
+            now + Duration::from_secs(2099),
+            limit
+        ));
+        assert!(host_job_inflight_expired(
+            &host_inflight,
+            now + limit,
+            limit
+        ));
+        assert!(!host_job_inflight_expired(
+            &st.jobs[&7001],
+            now + Duration::from_secs(99999),
+            limit
+        ));
     }
 
     // ---- priority ----
@@ -3072,7 +3086,12 @@ mod tests {
         // Parked generic Linux runner (required: {}) must NOT count as capacity for host://.
         assert!(empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
         // Zero grace disables fast-fail.
-        assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, Duration::ZERO));
+        assert!(!empty_host_pool_expired(
+            &st,
+            &st.jobs[&id],
+            now,
+            Duration::ZERO
+        ));
         // Unexpired repoll_grace keeps the pool alive.
         push_repoll_grace(&mut st, xcode_profile.to_string(), now);
         assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
@@ -3228,18 +3247,14 @@ mod tests {
         let now = Instant::now();
         let grace = Duration::from_secs(30);
         let image = native_image();
-        st.jobs.insert(
-            1,
-            mac_job("darwin-arm64/xcode", &image, pending(now), now),
-        );
+        st.jobs
+            .insert(1, mac_job("darwin-arm64/xcode", &image, pending(now), now));
         let expired = |st: &State| empty_host_pool_expired(st, &st.jobs[&1], now, grace);
         assert!(expired(&st));
 
         // A busy gui job on the same binary is not xcode capacity.
-        st.jobs.insert(
-            2,
-            mac_job("darwin-arm64/gui", &image, Phase::Inflight, now),
-        );
+        st.jobs
+            .insert(2, mac_job("darwin-arm64/gui", &image, Phase::Inflight, now));
         assert!(expired(&st));
         st.jobs.insert(
             3,
