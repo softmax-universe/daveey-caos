@@ -94,7 +94,7 @@ Nothing enforces these today. Reviewers check them by hand.
   type.
 - **Go and Swift.** The suite does not run `go vet`, and neither the suite nor
   CI runs the Swift tests in `apps/macos-runner`.
-- **Ownership and change kinds.** No check covers the table of owners or a PR's
+- **Ownership and change kinds.** No check covers the ownership rules or a PR's
   declared kind.
 - **Fault injection.** There is no list of liveness paths, and existing optional
   work has not been audited against the rule above.
