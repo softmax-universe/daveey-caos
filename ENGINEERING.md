@@ -30,7 +30,7 @@ a second copy of its policy.
 | `rust/crates/runnerd` | launching worker containers |
 | `rust/crates/caos-cli` | the client: it sends a request and does not walk the tree itself |
 | `rust/crates/session-protocol` | session records and the rules for reconciling them |
-| `std/<tool>` | one tool's behavior and help; only `std/github` holds the GitHub token |
+| `std/<tool>` | one tool's behavior and help; the git tools reach GitHub through `std/github` |
 | `tests/`, `dev/` | verification; production code does not depend on them |
 
 A change that moves a decision to another owner MUST remove it from the old one.
