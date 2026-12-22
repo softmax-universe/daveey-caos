@@ -515,7 +515,7 @@ op_run_tests() {
   phase "running the suite"
   local answer
   answer=$(curl -sS --fail-with-body "http://127.0.0.1/wait/$ticket") \
-    || fail "the suite did not produce a report: $answer"
+    || fail_with_logs "the suite did not produce a report: $answer"
   # A previous run's checkout is read-only, and this one is its replacement.
   if [ -e /tmp/suite ]; then chmod -R u+w /tmp/suite; fi
   rm -rf /tmp/suite
