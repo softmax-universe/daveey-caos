@@ -8,10 +8,11 @@ requirements. A rule that nothing checks is listed under [Gaps](#gaps).
 
 Strongest first:
 
-1. **Closed types (Rust, Go, Swift)** make the wrong state or the unhandled case
-   fail to compile. In Rust and Swift, use an `enum` and match it without a
-   catch-all arm. Go has no exhaustive switch: use a named type or a sealed
-   interface, and fail loudly in `default`.
+1. **Closed types (Rust, Go, Swift)** make a wrong state fail to compile. In
+   Rust and Swift, use an `enum` and match it without a catch-all arm, so an
+   unhandled case fails to compile too. Go does not get compile-time
+   exhaustiveness: use a named type or a sealed interface, and fail loudly in
+   `default`, which catches a missing case only at run time.
 2. **Automated tests** fail on a wrong behavior. Suite tests are entries under
    `tests/`, run with `caos-std/caos-test`.
 3. **Prose**: this file, `AGENTS.md`, `design/`, comments and review.
@@ -26,12 +27,18 @@ a second copy of its policy.
 
 | Owner | Owns |
 | --- | --- |
-| `rust/crates/server` | evaluation, secret grants, job dispatch, the result cache |
+| `rust/crates/server` | hosting evaluation, secret grants, job dispatch, the result cache |
+| `rust/crates/caos-eval` | the `.caos-expr` grammar and the evaluation walk |
 | `rust/crates/runnerd` | launching worker containers |
-| `rust/crates/caos-cli` | the client: it sends a request and does not walk the tree itself |
+| `rust/crates/caos` | the client library that workers and hosts share: objects, currying, transports, forming requests |
+| `rust/crates/caos-cli` | host-side session coordination and session policy |
 | `rust/crates/session-protocol` | session records and the rules for reconciling them |
 | `std/<tool>` | one tool's behavior and help; the git tools reach GitHub through `std/github` |
-| `tests/`, `dev/` | verification; production code does not depend on them |
+| `tests/`, `dev/` | verification and the dev stack; production code does not depend on them, except as below |
+
+The one exception: `std/caos-test` and `std/caos-build` route to the stack
+daemon in `dev/test-stack`. Clients MUST NOT evaluate `.caos-expr` themselves
+(SPEC.md, "Submitting work").
 
 A change that moves a decision to another owner MUST remove it from the old one.
 
@@ -44,6 +51,7 @@ Say which kind each change is in its PR. Split a change that is more than one.
 | `refactor` | no observable behavior changes | what was removed or moved, and where each behavior it supplied lives now; the existing tests pass without weakened assertions |
 | `behavior change` | observable behavior is added, altered or removed | the old and new behavior, why, and a test of the new one |
 | `bug fix` | behavior is brought back to what was intended | a test that fails without the fix and passes with it |
+| `non-production` | only docs, tests, build or CI change; what caos does stays the same | what changed and how it was checked |
 
 A missing test or an awkward implementation does not show that a behavior is
 unwanted. A refactor that needs a behavior to go is a `behavior change`.
@@ -57,13 +65,15 @@ failure, cancellation and conflict MUST NOT be folded into a `bool`, a
 `rust/crates/session-protocol` are examples.
 
 This does not ask for recovery code: an unexpected error still dies (SPEC.md,
-"Principles of reliability").
+"Principles of reliability"), except in optional work as described next.
 
 ## Optional work stays off liveness paths
 
 A liveness path is one that other work waits on, such as dispatching a job,
 renewing a lease or delivering a result. Optional work, such as traces,
-metrics, cache writes and cleanup, MUST NOT be able to fail it or stall it.
+metrics, cache writes and cleanup, MUST NOT be able to fail it or stall it. This
+narrows dying on unexpected errors: an unexpected failure in optional work is
+logged with its details and ends that work, not the process or the path.
 
 Where optional work attaches to such a path, a test MUST inject both faults,
 the work failing and the work never returning, and show that the path still
@@ -78,6 +88,8 @@ Nothing enforces these today. Reviewers check them by hand.
   `caos-iroh.yml` only checks the `caos-iroh` crate, on changes under `rust/`
   or to the workflow. In any other copy of this repository, run
   `caos-std/caos-test` and report the result in the PR.
+- **Outcome types.** No check finds an operation that folds outcomes into a
+  `bool`, `None`/`nil`, empty value or timeout.
 - **Catch-all arms.** No lint rejects `_ =>` or Swift's `default` over a closed
   type.
 - **Go and Swift.** The suite does not run `go vet`, and neither the suite nor

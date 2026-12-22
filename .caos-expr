@@ -20,7 +20,7 @@
 # core. (The flake builds from rust/, std/cargo, std/flake-builder, its
 # own files and the small integrations/prod/tools it names; nothing else.)
 EMPTY=graft --keep=x
-NIXIN=graft --in:@=. --tests=$EMPTY --dev=$EMPTY --design=$EMPTY --examples=$EMPTY --spec=$EMPTY --.github=$EMPTY --README.md=x --AGENTS.md=x --CLAUDE.md=x --SPEC.md=x
+NIXIN=graft --in:@=. --tests=$EMPTY --dev=$EMPTY --design=$EMPTY --examples=$EMPTY --spec=$EMPTY --.github=$EMPTY --README.md=x --AGENTS.md=x --CLAUDE.md=x --SPEC.md=x --ENGINEERING.md=x
 
 # Every `nix=v1` job here carries `--required-nix=true`, which routes it to the
 # nix runner, the one that grants the persistent nix store (the primitive's
