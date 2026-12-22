@@ -138,16 +138,19 @@ fn empty_host_pool_timeout() -> Duration {
 }
 
 fn host_pool_has_capacity(st: &State, job: &Job, now: Instant) -> bool {
+    // Pool names, not `image_ref`: `required-mac` profiles share one
+    // `native@sha256:…` binary.
+    let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+    let pool = classify_job_pool(st, job, &nix_true_oid);
     st.parked.iter().any(|p| {
-        !p.required.is_empty()
-            && now < p.matchable_until
-            && matches(&p.required, &job.arg_entries)
+        !p.required.is_empty() && now < p.matchable_until && matches(&p.required, &job.arg_entries)
     }) || st
         .repoll_grace
         .iter()
-        .any(|(pool, exp)| *exp > now && pool == &job.image_ref)
+        .any(|(name, exp)| *exp > now && name == &pool)
         || st.jobs.values().any(|other| {
-            matches!(other.phase, Phase::Inflight) && other.image_ref == job.image_ref
+            matches!(other.phase, Phase::Inflight)
+                && classify_job_pool(st, other, &nix_true_oid) == pool
         })
 }
 
@@ -215,7 +218,8 @@ fn priority_band(priority: i32) -> &'static str {
     }
 }
 
-/// Safety ceiling on unkeyed `host://…` jobs in `Phase::Inflight`. Unlike Linux
+/// Safety ceiling on unkeyed host (`host://…` or `required-mac`) jobs in
+/// `Phase::Inflight`. Unlike Linux
 /// Nix bakes (which run unbounded in containers), `runnerd --backend=macos`
 /// enforces `CAOS_MACOS_JOB_TIMEOUT_SECS` (default 1800s) and posts failure on
 /// timeout; if a Mac runner disappears (SIGKILL, reboot, or lost tunnel) while
@@ -387,7 +391,8 @@ struct Job {
     /// The ArgTree's top-level name → oid map, what `required` matches against.
     arg_entries: ArgTree,
     /// Whether generic `required: {}` runners are allowed to claim or be
-    /// evicted for this job. Permanent `false` for `host://…` jobs so generic
+    /// evicted for this job. Permanent `false` for `host://…` and
+    /// `required-mac` jobs (see [`allows_generic`]) so generic
     /// Linux container pools never claim or get kicked by macOS host work,
     /// including across `requeue()` and deadline boundaries.
     allow_generic: bool,
@@ -496,6 +501,40 @@ fn lookup_host_profile(st: &State, base_oid: &str) -> Option<String> {
         .cloned()
 }
 
+/// The job arg by which stock upstream CAOS selects a Mac pool: a blob naming
+/// the profile without the `host://` scheme.
+const REQUIRED_MAC_ARG: &str = "required-mac";
+
+/// `pool_oid("<profile>")` → `"host://<profile>"`.
+fn builtin_mac_oids() -> &'static HashMap<String, String> {
+    static MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        builtin_host_oids()
+            .values()
+            .map(String::as_str)
+            .chain(["host://darwin-arm64/macos"])
+            .filter_map(|pool| {
+                let profile = pool.strip_prefix(caos_eval::HOST_SCHEME)?;
+                Some((pool_oid(profile), pool.to_string()))
+            })
+            .collect()
+    })
+}
+
+/// The pool a `required-mac` entry names, if its profile is known.
+fn lookup_mac_pool(st: &State, required_or_args: &ArgTree) -> Option<String> {
+    let oid = required_or_args.get(REQUIRED_MAC_ARG)?;
+    builtin_mac_oids().get(oid).cloned().or_else(|| {
+        st.known_host_oids
+            .values()
+            .find(|pool| {
+                pool.strip_prefix(caos_eval::HOST_SCHEME)
+                    .is_some_and(|profile| &pool_oid(profile) == oid)
+            })
+            .cloned()
+    })
+}
+
 fn classify_poll_pool(
     st: &State,
     required: &ArgTree,
@@ -513,6 +552,9 @@ fn classify_poll_pool(
     if is_nix {
         return "linux-nix".to_string();
     }
+    if required.contains_key(REQUIRED_MAC_ARG) {
+        return lookup_mac_pool(st, required).unwrap_or_else(|| "host://unknown".to_string());
+    }
     if lineage.is_empty() {
         if let Some(base_oid) = required.get("base") {
             if let Some(host_pool) = lookup_host_profile(st, base_oid) {
@@ -526,7 +568,7 @@ fn classify_poll_pool(
     "linux".to_string()
 }
 
-fn classify_job_pool(job: &Job, nix_true_oid: &str) -> String {
+fn classify_job_pool(st: &State, job: &Job, nix_true_oid: &str) -> String {
     if job.image_ref.starts_with(caos_eval::HOST_SCHEME) {
         return job.image_ref.clone();
     }
@@ -536,6 +578,10 @@ fn classify_job_pool(job: &Job, nix_true_oid: &str) -> String {
         .is_some_and(|v| v == nix_true_oid)
     {
         return "linux-nix".to_string();
+    }
+    if job.arg_entries.contains_key(REQUIRED_MAC_ARG) {
+        return lookup_mac_pool(st, &job.arg_entries)
+            .unwrap_or_else(|| "host://unknown".to_string());
     }
     "linux".to_string()
 }
@@ -598,7 +644,7 @@ fn pools_from_state(st: &State, now: Instant) -> serde_json::Value {
         }
     }
     for job in st.jobs.values() {
-        let pool = classify_job_pool(job, &nix_true_oid);
+        let pool = classify_job_pool(st, job, &nix_true_oid);
         match job.phase {
             Phase::Inflight => map.entry(pool).or_default().busy += 1,
             Phase::Queued => {
@@ -901,6 +947,60 @@ fn raise_job_priority(st: &mut State, id: u64, priority: i32) {
     }
 }
 
+/// Whether generic runners may take a job: never for host work, whether it is
+/// named by a `host://` image or by a `required-mac` arg.
+fn allows_generic(image_ref: &str, arg_entries: &ArgTree) -> bool {
+    !(image_ref.starts_with(caos_eval::HOST_SCHEME) || arg_entries.contains_key(REQUIRED_MAC_ARG))
+}
+
+/// 503: the job reached its pending deadline unclaimed.
+fn pending_deadline_error(st: &State, job: &Job) -> HttpError {
+    let host_detail = if job.allow_generic {
+        String::new()
+    } else {
+        let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+        format!(
+            ": no host runner registered for {}",
+            classify_job_pool(st, job, &nix_true_oid)
+        )
+    };
+    HttpError::new(
+        503,
+        format!(
+            "no runner for arg_tree {} (waited {:?}){host_detail}",
+            job.arg_tree,
+            pending_timeout()
+        ),
+    )
+}
+
+/// 503: a host job's pool stayed empty for `grace`.
+fn empty_host_pool_error(st: &State, job: &Job, grace: Duration) -> HttpError {
+    let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+    HttpError::new(
+        503,
+        format!(
+            "no runner for arg_tree {} (empty host pool for {grace:?}): no host runner registered for {}",
+            job.arg_tree,
+            classify_job_pool(st, job, &nix_true_oid)
+        ),
+    )
+}
+
+/// 504: a host job's runner vanished while holding it.
+fn host_runner_lost_error(st: &State, job: &Job) -> HttpError {
+    let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+    HttpError::new(
+        504,
+        format!(
+            "host runner lost while running arg_tree {} on {} (exceeded {:?})",
+            job.arg_tree,
+            classify_job_pool(st, job, &nix_true_oid),
+            host_inflight_timeout()
+        ),
+    )
+}
+
 /// Run ArgTree `arg_tree` (its top level `arg_entries`, resolved image
 /// `image_ref`) through the runner rendezvous, blocking until a runner posts its
 /// result.
@@ -913,11 +1013,11 @@ pub(crate) fn dispatch(
     mut start_sub_run: impl FnMut(&str) -> Result<(), HttpError>,
     mut on_note: impl FnMut(Note),
 ) -> Result<String, HttpError> {
-    let allow_generic = !image_ref.starts_with(caos_eval::HOST_SCHEME);
+    let allow_generic = allows_generic(image_ref, &arg_entries);
     let (event_tx, event_rx) = mpsc::channel();
     let id = {
         let mut st = lock();
-        if !allow_generic {
+        if image_ref.starts_with(caos_eval::HOST_SCHEME) {
             st.known_host_oids
                 .insert(pool_oid(image_ref), image_ref.to_string());
         }
@@ -1008,48 +1108,19 @@ pub(crate) fn dispatch(
                 match job.phase {
                     Phase::Pending { deadline, .. } if now >= deadline => {
                         let job = remove_job(&mut st, id);
-                        drop(st);
-                        let host_detail = if job.image_ref.starts_with(caos_eval::HOST_SCHEME) {
-                            format!(": no host runner registered for {}", job.image_ref)
-                        } else {
-                            String::new()
-                        };
-                        return Err(HttpError::new(
-                            503,
-                            format!(
-                                "no runner for arg_tree {} (waited {:?}){host_detail}",
-                                job.arg_tree,
-                                pending_timeout()
-                            ),
-                        ));
+                        return Err(pending_deadline_error(&st, &job));
                     }
                     Phase::Pending { .. }
                         if empty_host_pool_expired(&st, job, now, empty_grace) =>
                     {
                         let job = remove_job(&mut st, id);
-                        drop(st);
-                        return Err(HttpError::new(
-                            503,
-                            format!(
-                                "no runner for arg_tree {} (empty host pool for {:?}): no host runner registered for {}",
-                                job.arg_tree, empty_grace, job.image_ref
-                            ),
-                        ));
+                        return Err(empty_host_pool_error(&st, &job, empty_grace));
                     }
                     Phase::Inflight
                         if host_job_inflight_expired(job, now, host_inflight_timeout()) =>
                     {
                         let job = remove_job(&mut st, id);
-                        drop(st);
-                        return Err(HttpError::new(
-                            504,
-                            format!(
-                                "host runner lost while running arg_tree {} on {} (exceeded {:?})",
-                                job.arg_tree,
-                                job.image_ref,
-                                host_inflight_timeout()
-                            ),
-                        ));
+                        return Err(host_runner_lost_error(&st, &job));
                     }
                     // Deadline moved (claimed or requeued meanwhile): re-wait.
                     _ => {}
@@ -1874,7 +1945,7 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
     }
     let was_inflight = matches!(st.jobs[&id].phase, Phase::Inflight);
     let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
-    let completed_pool = classify_job_pool(&st.jobs[&id], &nix_true_oid);
+    let completed_pool = classify_job_pool(&st, &st.jobs[&id], &nix_true_oid);
     let job = remove_job(&mut st, id);
     if was_inflight {
         push_repoll_grace(&mut st, completed_pool, Instant::now());
@@ -2617,7 +2688,11 @@ mod tests {
             reply: mtx,
             tenure: None,
         });
-        push_repoll_grace(&mut st, "host://darwin-arm64/iphone-paired".to_string(), now);
+        push_repoll_grace(
+            &mut st,
+            "host://darwin-arm64/iphone-paired".to_string(),
+            now,
+        );
 
         // 1 Inflight Linux job, 1 Pending xcode job, and 1 expired Pending xcode job (ignored).
         let (jtx1, _jrx1) = mpsc::channel();
@@ -2735,9 +2810,21 @@ mod tests {
             kicked: false,
         };
         let limit = Duration::from_secs(2100);
-        assert!(!host_job_inflight_expired(&host_inflight, now + Duration::from_secs(2099), limit));
-        assert!(host_job_inflight_expired(&host_inflight, now + limit, limit));
-        assert!(!host_job_inflight_expired(&st.jobs[&7001], now + Duration::from_secs(99999), limit));
+        assert!(!host_job_inflight_expired(
+            &host_inflight,
+            now + Duration::from_secs(2099),
+            limit
+        ));
+        assert!(host_job_inflight_expired(
+            &host_inflight,
+            now + limit,
+            limit
+        ));
+        assert!(!host_job_inflight_expired(
+            &st.jobs[&7001],
+            now + Duration::from_secs(99999),
+            limit
+        ));
     }
 
     // ---- priority ----
@@ -3000,7 +3087,12 @@ mod tests {
         // Parked generic Linux runner (required: {}) must NOT count as capacity for host://.
         assert!(empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
         // Zero grace disables fast-fail.
-        assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, Duration::ZERO));
+        assert!(!empty_host_pool_expired(
+            &st,
+            &st.jobs[&id],
+            now,
+            Duration::ZERO
+        ));
         // Unexpired repoll_grace keeps the pool alive.
         push_repoll_grace(&mut st, xcode_profile.to_string(), now);
         assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
@@ -3038,5 +3130,163 @@ mod tests {
         st.jobs.get_mut(&id).unwrap().since = now - Duration::from_secs(35);
         st.jobs.get_mut(&id).unwrap().allow_generic = true;
         assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
+    }
+
+    fn mac_job(profile: &str, image: &str, phase: Phase, now: Instant) -> Job {
+        let arg_entries = args(&[(REQUIRED_MAC_ARG, &pool_oid(profile))]);
+        Job {
+            arg_tree: "a".repeat(40),
+            image_ref: image.to_string(),
+            allow_generic: allows_generic(image, &arg_entries),
+            arg_entries,
+            secrets: Vec::new(),
+            nonce: "1".repeat(32),
+            phase,
+            enqueued: now - Duration::from_secs(40),
+            priority: 0,
+            since: now - Duration::from_secs(35),
+            probe: false,
+            events: mpsc::channel().0,
+            key: None,
+            tenure: None,
+            kicked: false,
+        }
+    }
+
+    fn pending(now: Instant) -> Phase {
+        Phase::Pending {
+            deadline: now + Duration::from_secs(3600),
+            defer_generic_until: None,
+        }
+    }
+
+    fn native_image() -> String {
+        format!("native@sha256:{}", "a".repeat(64))
+    }
+
+    #[test]
+    fn pools_classify_required_mac_polls_and_jobs() {
+        let mut st = State::default();
+        let now = Instant::now();
+        let base = pool_oid("docker://unforged@sha256:0");
+        for (id, profile) in [
+            "darwin-arm64/xcode",
+            "darwin-arm64/iphone-paired",
+            "darwin-arm64/nope",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            st.parked.push(ParkedPoll {
+                id: id as u64,
+                required: args(&[("base", &base), (REQUIRED_MAC_ARG, &pool_oid(profile))]),
+                lineage: Vec::new(),
+                matchable_until: now + Duration::from_secs(60),
+                reply: mpsc::channel().0,
+                tenure: None,
+            });
+        }
+        let image = native_image();
+        st.jobs.insert(
+            1,
+            mac_job("darwin-arm64/xcode", &image, Phase::Inflight, now),
+        );
+        st.jobs.insert(
+            2,
+            mac_job("darwin-arm64/iphone-paired", &image, pending(now), now),
+        );
+
+        let snap = pools_from_state(&st, now);
+        let summary: Vec<_> = snap["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["pool"].as_str().unwrap(),
+                    p["platform"].as_str().unwrap(),
+                    p["idle_slots"].as_u64().unwrap(),
+                    p["busy_slots"].as_u64().unwrap(),
+                    p["queued_jobs"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("host://darwin-arm64/iphone-paired", "iphone", 1, 0, 1),
+                ("host://darwin-arm64/xcode", "macos", 1, 1, 0),
+                ("host://unknown", "linux", 1, 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn required_mac_jobs_never_allow_generic_runners() {
+        let entries = args(&[(REQUIRED_MAC_ARG, &pool_oid("darwin-arm64/xcode"))]);
+        assert!(!allows_generic(&native_image(), &entries));
+        assert!(!allows_generic(
+            "host://darwin-arm64/xcode",
+            &ArgTree::new()
+        ));
+        assert!(allows_generic(&native_image(), &ArgTree::new()));
+    }
+
+    #[test]
+    fn dynamically_observed_host_profile_resolves_required_mac() {
+        let mut st = State::default();
+        let entries = args(&[(REQUIRED_MAC_ARG, &pool_oid("darwin-arm64/custom"))]);
+        assert_eq!(lookup_mac_pool(&st, &entries), None);
+        let pool = "host://darwin-arm64/custom";
+        st.known_host_oids.insert(pool_oid(pool), pool.to_string());
+        assert_eq!(lookup_mac_pool(&st, &entries).as_deref(), Some(pool));
+    }
+
+    #[test]
+    fn required_mac_capacity_and_repoll_grace_are_per_profile() {
+        let mut st = State::default();
+        let now = Instant::now();
+        let grace = Duration::from_secs(30);
+        let image = native_image();
+        st.jobs
+            .insert(1, mac_job("darwin-arm64/xcode", &image, pending(now), now));
+        let expired = |st: &State| empty_host_pool_expired(st, &st.jobs[&1], now, grace);
+        assert!(expired(&st));
+
+        // A busy gui job on the same binary is not xcode capacity.
+        st.jobs
+            .insert(2, mac_job("darwin-arm64/gui", &image, Phase::Inflight, now));
+        assert!(expired(&st));
+        st.jobs.insert(
+            3,
+            mac_job("darwin-arm64/xcode", &image, Phase::Inflight, now),
+        );
+        assert!(!expired(&st));
+        st.jobs.remove(&3);
+
+        push_repoll_grace(&mut st, "host://darwin-arm64/gui".to_string(), now);
+        assert!(expired(&st));
+        push_repoll_grace(&mut st, "host://darwin-arm64/xcode".to_string(), now);
+        assert!(!expired(&st));
+    }
+
+    #[test]
+    fn required_mac_outage_errors_name_the_host_pool() {
+        let st = State::default();
+        let now = Instant::now();
+        let job = mac_job("darwin-arm64/xcode", &native_image(), pending(now), now);
+        let pool = "host://darwin-arm64/xcode";
+        for (error, status) in [
+            (pending_deadline_error(&st, &job), 503),
+            (
+                empty_host_pool_error(&st, &job, Duration::from_secs(30)),
+                503,
+            ),
+            (host_runner_lost_error(&st, &job), 504),
+        ] {
+            assert_eq!(error.status(), status);
+            assert!(error.message().contains(pool), "{}", error.message());
+            assert!(!error.message().contains("native@"), "{}", error.message());
+        }
     }
 }
