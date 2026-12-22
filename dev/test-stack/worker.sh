@@ -509,7 +509,7 @@ op_run_tests() {
   done
   ticket=$(curl -sS --fail-with-body -X POST http://127.0.0.1/start/run \
     -H "X-Caos-Secret-Readers: $(cat /tmp/secret-readers.key)" --data "$body") \
-    || fail "starting the suite: $ticket"
+    || fail_with_logs "starting the suite: $ticket"
   caos trace-child suite "$ticket" || fail "linking the suite's trace to this job"
 
   phase "running the suite"
