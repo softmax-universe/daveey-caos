@@ -118,6 +118,8 @@ mod imp {
 
     pub(crate) use crate::{git_blob_oid, sha1_hex};
 
+    // Read only by `darwin`, which the Linux test build leaves out.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) const ENV_CONTROL_SOCKET: &str = "CAOS_MACOS_CONTROL_SOCKET";
     pub(crate) const ENV_PAUSED_PROFILES: &str = "CAOS_MACOS_PAUSED_PROFILES";
     pub(crate) const ENV_START_PAUSED: &str = "CAOS_MACOS_START_PAUSED";
