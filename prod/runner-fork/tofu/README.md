@@ -22,7 +22,9 @@ Different from production: the groups follow the work. The container group:
 * **More.** Each minute the server reports how many container and nix jobs have no slot
   (`../queue-metric.nix`). After two such minutes an alarm adds a machine, or two for
   nine jobs and more. The server's own slots take the first jobs. With no machine at
-  all, another alarm acts after one such minute.
+  all, another alarm acts after one such minute. And one adds a machine when the
+  processors of the group were 65% busy for two minutes: heavy jobs fill them while
+  slots are still free.
 * **Fewer.** Jobs are spread over all machines, so none is idle for long. Each machine
   asks the server every minute whether the others could do all the work with a quarter
   of their slots to spare. After 15 such minutes one of them, the least busy first,
