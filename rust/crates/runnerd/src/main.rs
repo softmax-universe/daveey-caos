@@ -548,16 +548,18 @@ enum Inspection {
 }
 
 fn inspect_image(config: &Config, image_ref: &str) -> Inspection {
-    let engine = |args: &[&str], limit: Duration| -> Result<String, String> {
+    let engine = |args: &[&str], limit: Duration| -> std::io::Result<String> {
         let mut command = Command::new(&config.docker_bin);
         command.args(&config.docker_args).args(args);
-        let out = bounded_output(&mut command, limit)
-            .map_err(|e| format!("running {}: {e}", config.docker_bin))?;
+        let out = bounded_output(&mut command, limit).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("running {}: {e}", config.docker_bin))
+        })?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            Err(format!("{}: {}", out.status, stderr.trim()))
+            let why = format!("{}: {}", out.status, stderr.trim());
+            Err(std::io::Error::other(why))
         }
     };
     let inspect = || {
@@ -572,7 +574,12 @@ fn inspect_image(config: &Config, image_ref: &str) -> Inspection {
             config.call_limit,
         )
     };
-    let env = inspect().or_else(|_| {
+    let env = inspect().or_else(|first| {
+        // An engine that did not answer this will not be asked to pull: that
+        // has a far longer deadline.
+        if first.kind() == std::io::ErrorKind::TimedOut {
+            return Err(first.to_string());
+        }
         // Not pulled yet: `run` would have fetched it, so fetch it here.
         let pulled = engine(&["pull", image_ref], config.pull_limit);
         inspect().map_err(|inspect_error| match pulled {
@@ -1788,19 +1795,35 @@ mod tests {
         a_job_is_failed_when_the_engine_never_answers("cp");
     }
 
-    #[test]
-    fn an_inspect_that_never_returns_grants_nothing_and_is_retried() {
-        let dir = fake_engine_dir("inspect-test");
-        for verb in ["image", "pull"] {
-            std::fs::write(dir.join(format!("{verb}-hangs")), "").unwrap();
+    /// An inspect of an engine with these files gets no answer: nothing is
+    /// granted or memoized.
+    fn nothing_is_granted_when_inspection_hangs(test: &str, files: &[&str]) {
+        let dir = fake_engine_dir(test);
+        for file in files {
+            std::fs::write(dir.join(file), "").unwrap();
         }
         let config = fake_engine_config(&dir);
         returns_in_time(move || {
+            assert!(matches!(
+                inspect_image(&config, "image"),
+                Inspection::CouldNotInspect(why) if why.contains("no answer from the engine")
+            ));
             assert!(!image_grants(&config, "image").socket);
             assert!(config.grants.lock().unwrap().is_empty());
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_inspect_that_never_returns_grants_nothing() {
+        nothing_is_granted_when_inspection_hangs("inspect-test", &["image-hangs"]);
+    }
+
+    #[test]
+    fn a_pull_that_never_returns_grants_nothing() {
+        // `down` fails the inspect, so that a pull is tried.
+        nothing_is_granted_when_inspection_hangs("pull-test", &["down", "pull-hangs"]);
     }
 
     /// The startup listing, the heartbeat's stop and the drain signal each
