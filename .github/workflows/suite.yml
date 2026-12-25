@@ -1,0 +1,106 @@
+name: suite
+
+# The whole test suite (`caos-std/caos-test`) on a CAOS stack this job starts
+# for itself, on GitHub's own runner. release.yml's `test` job runs the suite on
+# upstream's production server and only in upstream's repository; this fork has
+# no server to spend on it, so without this job a PR here ran no suite at all.
+#
+# Nothing here talks to a CAOS server other than the one it starts, and it needs
+# no secrets.
+
+on:
+  pull_request:
+    paths-ignore:
+      - "apps/**"
+      - "ios/**"
+      - "design/**"
+      - "*.md"
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "tests/ directory names, space-separated; empty runs everything"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: suite-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    # Cold: the host stack, then the 3.4 GB core inside it, then the suite.
+    timeout-minutes: 350
+    steps:
+      # Full history: the client pushes this tree to the server.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Make room for the nix store and the images
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell
+          df -h /
+
+      - uses: nixbuild/nix-quick-install-action@v30
+        with:
+          nix_conf: |
+            keep-env-derivations = true
+            keep-outputs = true
+            download-buffer-size = 268435456
+
+      # Its output links go outside the checkout: the suite ships the checkout.
+      - name: Build the clients and the stack's inputs
+        run: |
+          set -euo pipefail
+          nix build -L . -o "$RUNNER_TEMP/clients"
+          nix build -L .#caos-stack-inputs -o "$RUNNER_TEMP/inputs"
+          df -h /
+
+      # `stack/bootstrap` builds the same inputs inside the stack's container, on
+      # the store in this volume. Handing it the store just built turns that into
+      # a lookup, which keeps it inside `caosd up`'s 30 minute wait.
+      - name: Hand the store to the stack
+        run: |
+          set -euo pipefail
+          docker volume create caos-vol-mounted-nix
+          sudo cp -a /nix/. "$(docker volume inspect -f '{{.Mountpoint}}' caos-vol-mounted-nix)/"
+          df -h /
+
+      - name: Start the stack
+        env:
+          CAOS_IROH: "no"
+          CAOS_DATA: ${{ runner.temp }}/caos
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP"/clients/bin/caosd up
+          git remote add caos http://localhost:9090
+
+      - name: Run the suite
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "$ONLY" ]; then args+=("--only=$ONLY"); fi
+          out="$RUNNER_TEMP/suite"
+          "$RUNNER_TEMP"/clients/bin/caos-cli run "$out" --base:@=std/caos-test --root:@=. "${args[@]}"
+          cat "$out/stdout" | tee "$GITHUB_STEP_SUMMARY"
+          # `failed` marks a FAILED suite; an ERROR (a test that could not run)
+          # is only in the report.
+          if [ -e "$out/failed" ] || grep -q '^SUITE ERROR' "$out/stdout"; then
+            exit 1
+          fi
+
+      - name: Stack logs
+        if: failure() || cancelled()
+        run: |
+          df -h / || true
+          for f in "$RUNNER_TEMP"/caos/stack/logs/*.log; do
+            echo "::group::$f"; sudo tail -n 300 "$f" || true; echo "::endgroup::"
+          done
+          docker ps -a || true
+          docker logs --tail 200 "$(docker ps -aq --filter ancestor=caos-stack:latest | head -1)" || true

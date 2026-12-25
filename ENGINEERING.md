@@ -86,8 +86,8 @@ Nothing enforces these today. Reviewers check them by hand.
 
 - **CI.** `release.yml` runs the suite only in `softmax-universe/caos`, and
   `caos-iroh.yml` only checks the `caos-iroh` crate, on changes under `rust/`
-  or to the workflow. In any other copy of this repository, run
-  `caos-std/caos-test` and report the result in the PR.
+  or to the workflow. In this fork `suite.yml` runs the suite on a stack of its
+  own for every PR that changes more than docs, `apps/` or `ios/`.
 - **Outcome types.** No check finds an operation that folds outcomes into a
   `bool`, `None`/`nil`, empty value or timeout.
 - **Catch-all arms.** No lint rejects `_ =>` or Swift's `default` over a closed
