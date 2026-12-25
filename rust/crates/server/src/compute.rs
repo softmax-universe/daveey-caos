@@ -3271,6 +3271,7 @@ fn push_blob(config: &Config, digest: &str, data: &[u8]) -> Result<(), String> {
     let response = minreq::put(&put)
         .with_header("Content-Type", "application/octet-stream")
         .with_body(data.to_vec())
+        .with_timeout(upload_timeout_secs(data.len()))
         .send()
         .map_err(|e| format!("PUT {put}: {e}"))?;
     if !(200..300).contains(&response.status_code) {
