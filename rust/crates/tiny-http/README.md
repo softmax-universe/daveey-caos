@@ -1,7 +1,7 @@
 # tiny_http, patched
 
-A copy of [tiny_http](https://github.com/tiny-http/tiny-http) 0.12.0 with one
-fix. Only `crates/server` uses it; `std/llm-stub` and `crates/bake-anchor` stay
+A copy of [tiny_http](https://github.com/tiny-http/tiny-http) 0.12.0 with two
+fixes. Only `crates/server` uses it; `std/llm-stub` and `crates/bake-anchor` stay
 on the crates.io release.
 
 - **Source:** `src/`, `LICENSE-MIT` and `LICENSE-APACHE` are taken from the
@@ -9,9 +9,10 @@ on the crates.io release.
   `212b1c45852fef2093dc1374875a9393c55eb4b9`. `Cargo.toml` is ours: a different
   package name, no TLS features and no upstream dev-dependencies.
 - **License:** MIT or Apache-2.0, at your choice, as upstream.
-- **Changes in `src/`:** `src/util/task_pool.rs` only, marked `CAOS PATCH`.
+- **Changes in `src/`:** `src/util/task_pool.rs` and `src/connection.rs`, marked
+  `CAOS PATCH`.
 
-## The fix
+## Connections that arrive together
 
 The library gives each connection a thread for as long as the connection stays
 open. When a connection arrived, `TaskPool::spawn` started a new thread only if
@@ -27,3 +28,11 @@ connections.
 Upstream knows the bug: issue 295, and the open pull requests 291 and 292 make the
 same change to the condition (checked 2026-12-25). Drop this copy when a
 tiny_http release has the fix.
+
+## Answers of more than 1 KiB
+
+The library writes an answer through a buffer of 1 KiB and left Nagle's algorithm
+on. An answer that did not fit was sent in several writes, and the kernel held
+back the second until the client had confirmed the first. A client on a kept-open
+connection delays that for 40 ms, so almost every such answer took 44 ms instead
+of 0.2 ms. Now each connection sets `TCP_NODELAY`.
