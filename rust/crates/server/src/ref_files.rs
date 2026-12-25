@@ -239,10 +239,8 @@ fn remove_stale_lock(path: &Path) {
         .ok()
         .and_then(|modified| modified.elapsed().ok());
     if age.is_some_and(|age| age >= LOCK_STALE) && fs::remove_file(path).is_ok() {
-        eprintln!(
-            "repair: removed {}, which a crash left behind {age:?} ago",
-            path.display()
-        );
+        // Not which one: a ref's name can be a secret.
+        eprintln!("repair: removed a ref's lock that a crash left behind {age:?} ago");
     }
 }
 
