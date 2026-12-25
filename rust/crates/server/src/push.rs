@@ -291,7 +291,14 @@ fn ignored_files(
         .map(<[u8]>::to_vec)
         .collect())
     })();
-    fs::remove_dir_all(directory)?;
+    // The answer is known. A leftover is cleared by the next check of this
+    // destination, which fails if it cannot.
+    if let Err(error) = remove(&directory) {
+        eprintln!(
+            "cannot remove ignore-check directory {}: {error}",
+            directory.display()
+        );
+    }
     result
 }
 
