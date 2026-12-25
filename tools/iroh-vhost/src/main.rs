@@ -433,8 +433,14 @@ impl Dialer {
 /// a relay the ticket does not name.
 async fn endpoint_for(addr: &iroh::EndpointAddr) -> Result<Endpoint, String> {
     let relays: Vec<String> = addr.relay_urls().map(|u| u.to_string()).collect();
-    let builder = Endpoint::builder(presets::Minimal)
-        .ca_tls_config(iroh_relay::tls::CaTlsConfig::system());
+    // The system's certificates are for an https relay. Reading them fails where
+    // there are none, as in a build sandbox, so only when they are needed.
+    let ca = if relays.iter().all(|relay| relay.starts_with("http://")) {
+        iroh_relay::tls::CaTlsConfig::embedded()
+    } else {
+        iroh_relay::tls::CaTlsConfig::system()
+    };
+    let builder = Endpoint::builder(presets::Minimal).ca_tls_config(ca);
     let builder = if relays.is_empty() {
         builder.relay_mode(RelayMode::Disabled)
     } else {
