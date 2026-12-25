@@ -46,7 +46,7 @@ const REGISTRY_REPO: &str = "caos";
 
 #[cfg(test)]
 #[path = "native_identity_tests.rs"]
-mod native_identity_tests;
+pub(crate) mod native_identity_tests;
 #[cfg(test)]
 #[path = "redis_liveness_tests.rs"]
 mod redis_liveness_tests;
@@ -555,7 +555,7 @@ fn form_bundle(
     };
     let salt = json["salt"].as_str().unwrap_or("");
     let arg_tree = form_arg_tree(config, &image, call, salt)?;
-    let granted = crate::secrets::granted_names(config, secrets, &args_entries(config, &arg_tree)?);
+    let granted = crate::secrets::granted_names(config, secrets, &args_entries(config, &arg_tree)?)?;
     Ok((arg_tree, granted.join(" ")))
 }
 
@@ -1060,7 +1060,7 @@ fn run_dispatch_inner(
         // out of band in the job payload — never in the ArgTree, so never in the
         // cache key — and the container runner drops them at `/secret/<name>`.
         // Read from `arg_entries` before dispatch takes ownership of it.
-        let granted = crate::secrets::grant(config, secrets, &arg_entries);
+        let granted = crate::secrets::grant(config, secrets, &arg_entries).map_err(fail)?;
         crate::runner::dispatch(
             arg_tree,
             arg_entries,

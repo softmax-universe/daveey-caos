@@ -13,16 +13,16 @@ pub(super) fn digest(c: char) -> String {
 
 /// What the fake redis does with the commands a test picks out.
 #[derive(Clone, Copy)]
-pub(super) enum Fault {
+pub(crate) enum Fault {
     /// Reply with an error.
     Fails,
     /// Keep the connection open and never reply.
     Hangs,
 }
-pub(super) type Faults = fn(&[String]) -> Option<Fault>;
+pub(crate) type Faults = fn(&[String]) -> Option<Fault>;
 
-pub(super) struct Fixture {
-    pub(super) config: Config,
+pub(crate) struct Fixture {
+    pub(crate) config: Config,
     dir: PathBuf,
     pub(super) request: String,
     required: std::collections::BTreeMap<String, String>,
@@ -33,7 +33,7 @@ impl Fixture {
     fn new() -> Self {
         Self::with_faults(|_| None)
     }
-    pub(super) fn with_faults(faults: Faults) -> Self {
+    pub(crate) fn with_faults(faults: Faults) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "caos-native-{}-{}",
             std::process::id(),
