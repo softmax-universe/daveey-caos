@@ -1,11 +1,12 @@
-# Puts the old single files of the git store into packs twice a day (pack.sh), so that
+# Puts the old single files of the git store into packs every three hours (pack.sh), so that
 # the disk fills more slowly. A failed run changes nothing and shows as a failed unit.
 { pkgs, ... }:
 {
   systemd.timers.caos-pack = {
     wantedBy = [ "timers.target" ];
-    # At night and in the morning in California, between the hourly snapshots.
-    timerConfig.OnCalendar = "03,15:10";
+    # Often, so that few single files lie around: offsite.sh looks at each of them every
+    # half minute. Between the hourly snapshots.
+    timerConfig.OnCalendar = "00/3:10";
   };
   systemd.services.caos-pack = {
     description = "Pack the old objects of the Chaos server's git store";

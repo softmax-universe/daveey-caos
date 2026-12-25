@@ -37,9 +37,12 @@ that gap to less than a minute, with the copies `offsite.sh` keeps in S3.
    `caos/stack/refs-before-<time>`. For an earlier moment, say after a mistake, add that
    time (`20261225T163000`, UTC).
 
+   `OFFSITE_HAVE` is a time ten minutes before the snapshot was started, in the same form.
+   Only the copies since then are read, not the up to 60,000 since the last full one.
+
    ```
    OFFSITE_KEY=<the copy>/caos/offsite.key OFFSITE_TARGET=s3://<bucket>/store \
-     offsite.sh restore <the copy>/caos/stack/git
+     OFFSITE_HAVE=<time> offsite.sh restore <the copy>/caos/stack/git
    ```
 
    The copies are encrypted, and the key is only on the data disk and in its snapshots. So

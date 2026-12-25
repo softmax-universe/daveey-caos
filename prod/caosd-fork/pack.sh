@@ -23,7 +23,7 @@
 set -euo pipefail
 
 git=${1:?the git directory}
-minutes=${PACK_AGE_MINUTES:-360} # younger files stay as they are: they are read most
+minutes=${PACK_AGE_MINUTES:-120} # younger files stay as they are: they are read most
 least=${PACK_LEAST:-50000}       # fewer files are not worth a pack
 objects=$git/objects
 work=$git/../pack-work # on the same disk, so that a pack gets its place by a rename
@@ -39,22 +39,23 @@ rm -rf "$work"
 mkdir "$work"
 find "$objects/pack" -ignore_readdir_race -maxdepth 1 -name 'tmp_*' -mmin +60 -delete
 
-ids_of() { # <idx file>
+ids_of() { # <idx file>, sorted as the index is
   git show-index < "$1" | cut -d' ' -f2
 }
 
 find "$objects" -ignore_readdir_race -mindepth 2 -maxdepth 2 -type f -size +0 -mmin "+$minutes" \
   -path "$objects/[0-9a-f][0-9a-f]/*" -printf '%P\n' | tr -d / |
   { grep -xE '[0-9a-f]{40}' || true; } | sort > "$work/old"
+# One index after the other and nothing of them kept: together the packs have many times
+# more objects than there are files.
 for idx in "$objects"/pack/pack-*.idx; do
-  if [ -e "$idx" ]; then ids_of "$idx"; fi
-done | sort -u > "$work/packed"
+  if [ -e "$idx" ]; then ids_of "$idx" | comm -12 "$work/old" -; fi
+done | sort -u > "$work/twice"
 
-comm -12 "$work/old" "$work/packed" > "$work/twice"
 sed "s|^\(..\)|$objects/\1/|" "$work/twice" | tr '\n' '\0' | xargs -0 -r rm -f
 say "$(wc -l < "$work/twice") files removed that are in a pack too"
 
-comm -23 "$work/old" "$work/packed" > "$work/ids"
+comm -23 "$work/old" "$work/twice" > "$work/ids"
 count=$(wc -l < "$work/ids")
 if [ "$count" -lt "$least" ]; then
   say "$count old files: no new pack"

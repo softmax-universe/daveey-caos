@@ -6,7 +6,9 @@
 #   caos-offsite once                      one look
 #   caos-offsite restore <git dir> [until] into a new or an older store, as of the last
 #                                          copy, or the last one not after `until`
-#                                          (20261225T163000)
+#                                          (20261225T163000). With OFFSITE_HAVE, a time like
+#                                          that, only what the store may lack since then:
+#                                          a week has tens of thousands of copies.
 #
 # The store only gains objects: none is ever changed or dropped. pack.sh removes the
 # file of an object only after a pack has it, and a copy takes new packs too. So a copy
@@ -26,7 +28,7 @@ set -euo pipefail
 
 target="${OFFSITE_TARGET:?s3://<bucket>/<prefix>, or a directory}" # without a slash at the end
 state=${OFFSITE_STATE:-/var/lib/caos-offsite}
-seconds=${OFFSITE_SECONDS:-30}
+seconds=${OFFSITE_SECONDS:-10}
 full_hours=${OFFSITE_FULL_HOURS:-168}
 key=${OFFSITE_KEY:?the file made by age-keygen, which lies on the data disk}
 
@@ -37,10 +39,10 @@ put() { # <file> <name>
   esac
 }
 get_all() { # <folder> <names, one a line>: many small files, so not one by one
-  local day days=()
+  local day days=() # with the hour
   case "$target" in
     s3://*)
-      while read -r day; do days+=(--include "$day*"); done < <(cut -c1-8 <<< "$2" | sort -u)
+      while read -r day; do days+=(--include "$day*"); done < <(cut -c1-11 <<< "$2" | sort -u)
       aws s3 cp --recursive --only-show-errors "$target/" "$1" --exclude '*' "${days[@]}"
       ;;
     *) while read -r day; do cp "$target/$day" "$1/"; done <<< "$2" ;;
@@ -125,14 +127,22 @@ loop() {
 }
 
 restore() {
-  local git=$1 until=${2:-99999999T999999} work all chain name after before=none first=yes kept
+  local git=$1 until=${2:-99999999T999999} have=${OFFSITE_HAVE:-} work all chain name after before=none first=yes kept
   all=$(names | awk -v until="$until" 'substr($0, 1, 15) <= until')
-  chain=$(awk '/-full/ { n = 0 } { line[n++] = $0 } END { for (i = 0; i < n; i++) print line[i] }' <<< "$all")
-  case "$chain" in
-    *-full.tar.zst.age*) ;;
-    *) echo "caos-offsite: no full copy there" >&2; return 1 ;;
-  esac
-  if [ ! -e "$git" ]; then git init -q --bare "$git"; fi
+  # From the last full copy on, or from the last one that the store must have already:
+  # the next one then says whether it comes right after it.
+  chain=$(awk -v have="$have" '
+    have == "" ? /-full/ : substr($0, 1, 15) <= have { n = 0; found = 1 }
+    { line[n++] = $0 }
+    END { if (found) for (i = 0; i < n; i++) print line[i] }' <<< "$all")
+  if [ -z "$chain" ]; then
+    echo "caos-offsite: no copy to begin with there" >&2
+    return 1
+  fi
+  if [ ! -e "$git" ]; then
+    if [ -n "$have" ]; then echo "caos-offsite: there is no store with anything" >&2; return 1; fi
+    git init -q --bare "$git"
+  fi
   work=$(mktemp -d "$git/../offsite.XXXXXX")
   mkdir "$work/copies"
   get_all "$work/copies" "$chain"
@@ -142,7 +152,7 @@ restore() {
     # A copy that is missing in between would leave holes that show up much later.
     # One that reaches further back than it had to is fine.
     after=$(cat "$work/new/after")
-    if [ "$first" = no ] && [[ "$after" > "$before" ]]; then
+    if [ "$first" = no ] && [[ "$name" != *-full.* && "$after" > "$before" ]]; then
       echo "caos-offsite: $name comes after $after, but $before was found" >&2
       return 1
     fi

@@ -30,7 +30,7 @@ const STORE: [&str; 7] = [
 ];
 
 pub(crate) struct Entry {
-    method: Method,
+    method: &'static str,
     kind: String,
     started: Instant,
     pub(crate) status: u16,
@@ -39,7 +39,7 @@ pub(crate) struct Entry {
 impl Entry {
     pub(crate) fn new(request: &Request) -> Self {
         Entry {
-            method: request.method().clone(),
+            method: method(request.method()),
             kind: kind(request.url()),
             started: Instant::now(),
             status: 200,
@@ -88,6 +88,15 @@ fn kind(url: &str) -> String {
     let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
     let plain = first.len() <= 20 && first.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
     if plain { first } else { "?" }.to_string()
+}
+
+fn method(method: &Method) -> &'static str {
+    match method {
+        Method::Get => "GET",
+        Method::Head => "HEAD",
+        Method::Post => "POST",
+        _ => "?",
+    }
 }
 
 struct Limit {

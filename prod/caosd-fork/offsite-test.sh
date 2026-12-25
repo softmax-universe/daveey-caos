@@ -73,6 +73,20 @@ sleep 1.1
 "$tool" restore "$dir/old.git" > /dev/null || fail "a second restore onto it"
 listing "$dir/old.git" | cmp - "$dir/want" || fail "other refs in the older store"
 
+# The same with only the copies since then. A store that lacks more than it says is seen.
+have=$(ls "$dir/bucket" | sort | sed -n 6p)
+OFFSITE_HAVE=${have:0:15}
+"$tool" restore "$dir/part.git" "$OFFSITE_HAVE" > /dev/null
+export OFFSITE_HAVE
+"$tool" restore "$dir/part.git" > "$dir/log" || fail "with only the copies since then"
+listing "$dir/part.git" | cmp - "$dir/want" || fail "other refs with only the copies since then"
+[ "$(sort <(cd "$dir/part.git/objects" && find . -type f) | wc -l)" = \
+  "$(cd "$OFFSITE_GIT/objects" && find . -type f | wc -l)" ] || fail "objects are missing"
+if "$tool" restore "$dir/none.git" > /dev/null 2>&1; then fail "into nothing"; fi
+cp -a "$dir/r1.git" "$dir/less.git"
+if "$tool" restore "$dir/less.git" > /dev/null 2>&1; then fail "a store that lacks more went unseen"; fi
+unset OFFSITE_HAVE
+
 # A copy that could not be sent is in the next one.
 sleep 1.1
 step refs/heads/late late
