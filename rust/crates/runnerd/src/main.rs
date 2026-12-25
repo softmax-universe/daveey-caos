@@ -1482,7 +1482,7 @@ mod tests {
     /// Stands in for the container engine, as the unit-test sandbox has no
     /// shell: the tests below run this test binary as `docker_bin`. It fails
     /// while a `down` file exists, and does nothing in an ordinary test run.
-    /// `run` is a worker that crashes, `ps` lists one container, and `rm`
+    /// `run` is a worker that crashes, `ps` lists containers, and `rm`
     /// leaves a `removing` file, then fails, or never returns while an
     /// `rm-hangs` file exists.
     #[test]
