@@ -29,7 +29,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -2846,6 +2846,41 @@ fn image_ref(config: &Config, manifest_digest: &str) -> String {
     )
 }
 
+/// Deadlines for the registry I/O done under a [`key_lock`]: without one, a
+/// registry that never answers holds the lock, and every later job that needs
+/// that image or layer, forever. minreq's timeout covers the whole exchange
+/// (connect, send, and reading the response), so a blob upload is allowed more
+/// for each MiB it carries. Tests shorten the fixed part.
+const REGISTRY_TIMEOUT_SECS: u64 = if cfg!(test) { 1 } else { 300 };
+
+/// A base pull has no size known up front and can be several GB, so this limit
+/// is only there to end a copy that will never finish.
+const SKOPEO_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The deadline for uploading `len` bytes: the fixed allowance, plus a second
+/// for every MiB.
+fn upload_timeout_secs(len: usize) -> u64 {
+    REGISTRY_TIMEOUT_SECS + (len >> 20) as u64
+}
+
+/// Run `command` to completion, or kill it and return `None` once it has run
+/// for `limit`.
+fn status_within(command: &mut Command, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Copy a base image (`base_ref`, a bare docker reference) from its source
 /// registry into our own repo with skopeo, so its blobs are available for a
 /// converted git image to reference. Returns the base's manifest layers
@@ -2870,13 +2905,21 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // registry from an earlier convert — the tag is deterministic per ref, so a
     // resolvable manifest means the blobs are present. This makes the stock base a
     // once-per-registry cost, not once-per-convert.
-    let cached = minreq::get(&man_url)
+    let cached = match minreq::get(&man_url)
         .with_header("Accept", accept)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
-        .map(|r| (200..300).contains(&r.status_code))
-        .unwrap_or(false);
+    {
+        Ok(r) => (200..300).contains(&r.status_code),
+        // A silent registry fails here rather than after a pull into it.
+        Err(minreq::Error::IoError(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(format!("GET {man_url}: {e}"));
+        }
+        Err(_) => false,
+    };
     if !cached {
-        let status = Command::new("skopeo")
+        let mut skopeo = Command::new("skopeo");
+        skopeo
             .args([
                 "--insecure-policy",
                 "copy",
@@ -2894,9 +2937,15 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
             // The slim server image runs as uid 0 with no /etc/passwd entry, so
             // skopeo can't resolve $HOME (it wants one for its auth/config dirs).
             // Point it at a writable dir so the anonymous pull works.
-            .env("HOME", "/tmp")
-            .status()
-            .map_err(|e| format!("skopeo copy {base_ref}: {e}"))?;
+            .env("HOME", "/tmp");
+        let status = status_within(&mut skopeo, SKOPEO_TIMEOUT)
+            .map_err(|e| format!("skopeo copy {base_ref}: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "skopeo copy {base_ref} -> {dest} timed out after {}s",
+                    SKOPEO_TIMEOUT.as_secs()
+                )
+            })?;
         if !status.success() {
             return Err(format!(
                 "skopeo copy {base_ref} -> {dest} failed ({status})"
@@ -2908,6 +2957,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // types/digests/sizes.
     let resp = minreq::get(&man_url)
         .with_header("Accept", accept)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
         .map_err(|e| format!("GET {man_url}: {e}"))?;
     if !(200..300).contains(&resp.status_code) {
@@ -2939,6 +2989,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // Read the base config blob for its uncompressed diff_ids.
     let cfg_url = format!("{push}/v2/{REGISTRY_REPO}/blobs/{config_digest}");
     let resp = minreq::get(&cfg_url)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
         .map_err(|e| format!("GET {cfg_url}: {e}"))?;
     if !(200..300).contains(&resp.status_code) {
@@ -3196,6 +3247,7 @@ fn push_blob(config: &Config, digest: &str, data: &[u8]) -> Result<(), String> {
     let base = config.registry_push_url.trim_end_matches('/');
     let start = format!("{base}/v2/{REGISTRY_REPO}/blobs/uploads/");
     let response = minreq::post(&start)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
         .map_err(|e| format!("POST {start}: {e}"))?;
     if response.status_code != 202 {
@@ -3219,6 +3271,7 @@ fn push_blob(config: &Config, digest: &str, data: &[u8]) -> Result<(), String> {
     let response = minreq::put(&put)
         .with_header("Content-Type", "application/octet-stream")
         .with_body(data.to_vec())
+        .with_timeout(upload_timeout_secs(data.len()))
         .send()
         .map_err(|e| format!("PUT {put}: {e}"))?;
     if !(200..300).contains(&response.status_code) {
@@ -3239,6 +3292,7 @@ fn push_manifest(config: &Config, digest: &str, data: &[u8]) -> Result<(), Strin
         let response = minreq::put(&url)
             .with_header("Content-Type", "application/vnd.oci.image.manifest.v1+json")
             .with_body(data.to_vec())
+            .with_timeout(REGISTRY_TIMEOUT_SECS)
             .send()
             .map_err(|e| format!("PUT {url}: {e}"))?;
         if (200..300).contains(&response.status_code) {
@@ -5020,6 +5074,150 @@ mod receipt_tests {
         assert_eq!(header(&response, "X-Caos-Cache"), Some("miss"));
         assert_eq!(header(&response, "X-Caos-Image"), None);
         assert_eq!(response.body, b"tree x\n");
+    }
+}
+
+/// A registry that accepts and never answers must fail the call, naming the
+/// URL, and leave the conversion lock free.
+#[cfg(test)]
+mod registry_deadline_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const SLEEPER_ENV: &str = "CAOS_TEST_SLEEPER";
+
+    /// The stub's URL, and how many connections it has accepted. It holds each
+    /// one open for as long as the test process lives.
+    fn silent_registry() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream.unwrap());
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (url, accepted)
+    }
+
+    /// A config over a fresh object database, with no redis to answer.
+    fn config(registry: &str) -> (Config, PathBuf) {
+        let dir = temp_dir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let config = Config {
+            registry_push_url: registry.into(),
+            registry_pull_host: "unused".into(),
+            redis_addr: "127.0.0.1:1".into(),
+            cache_namespace: String::new(),
+            trace_root: String::new(),
+            git_dir: dir.display().to_string(),
+            secrets_git: dir.display().to_string(),
+            blacklist: dir.join("blacklist").display().to_string(),
+            repo: gix::open(&dir).unwrap().into_sync(),
+        };
+        (config, dir)
+    }
+
+    #[test]
+    fn a_silent_registry_fails_the_conversion_and_frees_the_lock() {
+        let (registry, accepted) = silent_registry();
+        let (config, dir) = config(&registry);
+        let repo = config.repo.to_thread_local();
+        let entry = |name: &str, content: &str| gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Blob.into(),
+            filename: name.into(),
+            oid: repo.write_blob(content).unwrap().detach(),
+        };
+        let base = format!("docker://registry.invalid/base@sha256:{}", "a".repeat(64));
+        let tree = gix::objs::Tree {
+            entries: vec![entry("base", &base), entry("config.json", "{}")],
+        };
+        let image = repo.write_object(&tree).unwrap().to_string();
+
+        // Two callers of one key: whichever waits gets the lock once the first
+        // gives up, and makes its own request.
+        let (sent, answers) = mpsc::channel();
+        for _ in 0..2 {
+            let (config, image, sent) = (config.clone(), image.clone(), sent.clone());
+            std::thread::spawn(move || sent.send(convert_git_image(&config, &image)));
+        }
+        for _ in 0..2 {
+            let error = answers
+                .recv_timeout(Duration::from_secs(60))
+                .expect("a conversion is still waiting on the silent registry")
+                .unwrap_err();
+            assert!(
+                error.starts_with(&format!("GET {registry}/v2/caos/manifests/base-")),
+                "{error}"
+            );
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_silent_registry_fails_both_pushes() {
+        let (registry, _) = silent_registry();
+        let (config, dir) = config(&registry);
+        let (sent, answers) = mpsc::channel();
+        std::thread::spawn(move || {
+            sent.send(push_blob(&config, "sha256:00", b"blob")).unwrap();
+            sent.send(push_manifest(&config, "sha256:00", b"{}"))
+                .unwrap();
+        });
+        for start in [
+            format!("POST {registry}/v2/caos/blobs/uploads/: "),
+            format!("PUT {registry}/v2/caos/manifests/sha256:00: "),
+        ] {
+            let error = answers
+                .recv_timeout(Duration::from_secs(60))
+                .expect("a push is still waiting on the silent registry")
+                .unwrap_err();
+            assert!(error.starts_with(&start), "{error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_large_upload_is_allowed_longer() {
+        assert_eq!(upload_timeout_secs(4 << 30), REGISTRY_TIMEOUT_SECS + 4096);
+    }
+
+    /// Not a test by itself: the child the deadline test below kills. The test
+    /// binary is the one program sure to exist where these run.
+    #[test]
+    fn sleeper() {
+        if std::env::var_os(SLEEPER_ENV).is_some() {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_limit_is_killed() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "compute::registry_deadline_tests::sleeper"])
+            .env(SLEEPER_ENV, "1");
+        let started = Instant::now();
+        assert_eq!(
+            status_within(&mut command, Duration::from_secs(1)).unwrap(),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(60));
+
+        command.env_remove(SLEEPER_ENV);
+        let status = status_within(&mut command, Duration::from_secs(60)).unwrap();
+        assert!(status.is_some_and(|status| status.success()));
     }
 }
 
