@@ -62,6 +62,8 @@ impl Pool {
             // A thread that was woken counts as idle until it has taken its job.
             if state.idle > state.jobs.len() {
                 state.jobs.push_back(job);
+                // The woken thread needs the lock at once.
+                drop(state);
                 self.more.notify_one();
                 return Ok(());
             }
