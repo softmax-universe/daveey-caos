@@ -247,6 +247,8 @@ Capacity lives runner-side: the set of hanging `/runner/poll`s *is* the pool.
 |---|---|
 | `GET /object/<hash>` | Return the serialized object (`<type> <size>\0<content>`, the bytes git hashes). `400` if malformed, `404` if absent. |
 | `POST /object/` | Store the serialized object in the body, return its git hash. Content-addressed, so idempotent. |
+| `POST /objects` | Store several objects, then move refs to them, in one request. See `design/batch-requests.md`. |
+| `POST /read` | Read several refs, with the commit, tree and small blobs behind each that the caller lacks. See `design/batch-requests.md`. |
 | `GET /run?req=<argTreeHash>` | Run the ArgTree `<argTreeHash>` (`req` is the query param's historical name; its value is the ArgTree hash) and return `"<type> <hash>"` (the fully-resolved result). See [compute](#compute). |
 | `POST /sub-run` | Start one exact request without waiting, inheriting the in-flight launching job's server-side run context. |
 | `GET /status/<argTreeHash>[?all=1]` | The work currently running under an ArgTree, as a JSON tree — or, with `all=1`, what happened. `null` when there is nothing to show. See [tracing](#tracing). |

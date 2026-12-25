@@ -127,6 +127,8 @@ pub fn allowed(method: &str, target: &str) -> bool {
                     | "/runner/lease"
                     | "/object"
                     | "/object/"
+                    | "/objects"
+                    | "/read"
                     | "/ref"
                     | "/sub-run"
                     | "/trace/child"
@@ -311,6 +313,8 @@ mod tests {
             ("HEAD", "/object/abc123"),
             ("POST", "/object/"),
             ("POST", "/object"),
+            ("POST", "/objects"),
+            ("POST", "/read"),
             ("GET", "/info/refs?service=git-upload-pack"),
             ("POST", "/git-upload-pack"),
             ("POST", "/git-receive-pack"),

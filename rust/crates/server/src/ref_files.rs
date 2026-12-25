@@ -290,7 +290,14 @@ fn append_reflog(git_dir: &Path, name: &str, old: Option<&str>, new: &str) -> io
 /// Move every ref in `updates`, or none. The caller has checked the names and
 /// that the new values are stored. An error means nothing moved, except for one
 /// from a rename after the first, which says so.
-pub(crate) fn move_refs(git_dir: &Path, updates: &[Update]) -> io::Result<Outcome> {
+///
+/// `flush` makes the new values' objects durable; it is called once the refs
+/// are locked and their new values flushed, before the first one moves.
+pub(crate) fn move_refs(
+    git_dir: &Path,
+    updates: &[Update],
+    flush: &dyn Fn() -> io::Result<()>,
+) -> io::Result<Outcome> {
     // git also writes HEAD's reflog when the branch HEAD names moves.
     let head = match read_loose(git_dir, "HEAD") {
         Ok(Loose::Symbolic(target)) => target,
@@ -326,6 +333,7 @@ pub(crate) fn move_refs(git_dir: &Path, updates: &[Update]) -> io::Result<Outcom
         lock: Lock,
     }
     let mut moves: Vec<Move> = Vec::with_capacity(updates.len());
+    let mut files = Vec::with_capacity(updates.len());
     // Locks of refs that already hold their new value: held to the end, since
     // the other moves depend on it.
     let mut unchanged = Vec::new();
@@ -362,7 +370,7 @@ pub(crate) fn move_refs(git_dir: &Path, updates: &[Update]) -> io::Result<Outcom
             continue;
         }
         file.write_all(format!("{new}\n").as_bytes())?;
-        file.sync_all()?;
+        files.push(file);
         moves.push(Move {
             name,
             old,
@@ -372,6 +380,8 @@ pub(crate) fn move_refs(git_dir: &Path, updates: &[Update]) -> io::Result<Outcom
         });
     }
 
+    crate::loose::sync_files(&files)?;
+    flush()?;
     for change in &moves {
         append_reflog(git_dir, change.name, change.old.as_deref(), change.new)?;
     }
@@ -444,7 +454,7 @@ mod tests {
         }
 
         fn set(&self, name: &str, new: &str, expected: Expected) -> Outcome {
-            move_refs(&self.0, &[update(name, new, expected)]).unwrap()
+            move_refs(&self.0, &[update(name, new, expected)], &|| Ok(())).unwrap()
         }
 
         fn locks(&self) -> Vec<PathBuf> {
@@ -587,7 +597,7 @@ mod tests {
             update("refs/x/0", &b, is("absent")),
         ];
         assert_eq!(
-            move_refs(&repo.0, &updates).unwrap(),
+            move_refs(&repo.0, &updates, &|| Ok(())).unwrap(),
             Outcome::Stale {
                 index: 0,
                 current: Value::Oid(a.clone())
@@ -600,6 +610,19 @@ mod tests {
         ));
         assert_eq!(read(&repo.0, "refs/x/0").unwrap(), None);
         assert_eq!(read(&repo.0, "refs/x/1").unwrap(), Some(a));
+        assert_eq!(repo.locks(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn no_ref_moves_before_what_it_names_is_flushed() {
+        let repo = Repo::new();
+        let a = repo.commit("a");
+        let moved = move_refs(&repo.0, &[update(REF, &a, Expected::Any)], &|| {
+            assert_eq!(read(&repo.0, REF).unwrap(), None);
+            Err(io::Error::other("the disk is full"))
+        });
+        assert!(moved.is_err());
+        assert_eq!(read(&repo.0, REF).unwrap(), None);
         assert_eq!(repo.locks(), Vec::<PathBuf>::new());
     }
 
@@ -656,7 +679,10 @@ mod tests {
         }
         // Two that cannot both exist.
         let both = ["refs/y/a", "refs/y/a/b"].map(|name| update(name, &a, Expected::Any));
-        assert_eq!(move_refs(&repo.0, &both).unwrap(), Outcome::UseGit);
+        assert_eq!(
+            move_refs(&repo.0, &both, &|| Ok(())).unwrap(),
+            Outcome::UseGit
+        );
         assert_eq!(read(&repo.0, "refs/y/a").unwrap(), None);
         // A lock that stays held.
         fs::write(repo.0.join(format!("{REF}.lock")), "").unwrap();
