@@ -77,6 +77,7 @@ mod secret_store;
 mod secrets;
 mod status;
 mod storage;
+mod usage;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -987,6 +988,16 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         // when the starter did not say (a dev or test stack), so a caller can
         // tell "not told" from "empty".
         Method::Get if path == "/version" => Ok(server_rev().into_bytes()),
+        // What the presented keys' work has used (`mod usage`).
+        Method::Get if path == "/usage" => {
+            let readers = request
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv(caos_world::secrets::READERS_HEADER))
+                .map(|h| h.value.as_str().to_string())
+                .unwrap_or_default();
+            usage::endpoint(&readers)
+        }
         Method::Get if path == "/resolve-image" => compute::resolve_image_endpoint(config, &query),
         Method::Get if path == "/secrets/tool-tree" => {
             let secrets = secret_context(config, request)?;

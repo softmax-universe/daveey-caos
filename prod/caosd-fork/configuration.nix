@@ -1,0 +1,88 @@
+# caosd-fork: this fork's own server, on one EC2 machine of its own.
+#
+#   nix run github:softmax-universe/daveey-caos/<rev>#deploy-caosd-fork
+#
+# It is caosd-prod's stack with everything that ties that host to production
+# taken off, so that neither machine can disturb the other:
+#
+#  - no Datadog: the tags in base.nix would put it under production's monitors;
+#  - no binary cache of the production account, which this host cannot read;
+#  - it also runs jobs itself, beside the runners that hold its tickets
+#    (stack/serve, CAOS_STACK_RUNNER_TICKETS). The redis ticket has no password
+#    behind it: only hosts that run containers get it.
+#
+# The server's own ticket is made on this host. A data volume copied from
+# another server must lose that server's `iroh`, `iroh-runner` directories
+# before the first start (README.md), or two servers answer to one identity.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  docker = "${config.virtualisation.docker.package}/bin/docker";
+  # Cogora's refs: knowing one gives access, so the server must list none
+  # (cogora, `cogorad runtime`, refuses a server that does). Git can then neither
+  # fetch them by name nor push to them; `/ref` still reads and writes them.
+  hidden = "refs/cogora/";
+  hideRefs = pkgs.writeShellScript "caosd-hide-refs" ''
+    set -eu
+    repo_git() { ${docker} exec caos-stack git --git-dir=/state/git "$@"; }
+    if ! repo_git config --fixed-value --get transfer.hideRefs ${hidden} > /dev/null; then
+      repo_git config --add transfer.hideRefs ${hidden}
+    fi
+  '';
+  # Made here once and kept with the stack's state. `CAOS_RUNNER_TOKEN=…`, one line.
+  tokenFile = "/data/caos/runner-token.env";
+in
+{
+  imports = [
+    ../caosd/configuration.nix
+    # How many jobs wait, which is what adds runner machines.
+    ../runner-fork/queue-metric.nix
+    ./disk-metric.nix
+  ];
+
+  caos.datadog.enable = false;
+
+  nix.settings.substituters = lib.mkForce [ "https://cache.nixos.org" ];
+
+  # The `server` runner ticket reaches the job queue, and Cogora has one too. Only
+  # who also has this token is handed jobs, with the secrets in them. Runners on
+  # other machines read it from Secrets Manager (prod/README.md).
+  systemd.services.caosd-runner-token = {
+    description = "Make the token that runners show to get jobs";
+    requiredBy = [ "caosd.service" ];
+    before = [ "caosd.service" ];
+    unitConfig.RequiresMountsFor = dirOf tokenFile;
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      UMask = "0077";
+    };
+    script = ''
+      set -euo pipefail
+      if [ ! -s ${tokenFile} ]; then
+        token=$(${pkgs.openssl}/bin/openssl rand -hex 32)
+        printf 'CAOS_RUNNER_TOKEN=%s\n' "$token" > ${tokenFile}.new
+        mv ${tokenFile}.new ${tokenFile}
+      fi
+    '';
+  };
+
+  systemd.services.caosd = {
+    # Missing or unreadable, and the server does not start.
+    serviceConfig.EnvironmentFile = tokenFile;
+    environment = {
+      CAOS_RUNNER_SLOTS = lib.mkForce "6";
+      CAOS_STACK_NIX_SLOTS = lib.mkForce "2";
+      # Docker publishes ports past the host's firewall. Neither has any
+      # authentication, so both stay on this machine.
+      CAOS_HTTP_PUBLISH = "127.0.0.1:9090:80";
+      CAOS_REGISTRY_PUBLISH = "127.0.0.1:5000:5000";
+    };
+    # A server that would list these refs must not count as started.
+    serviceConfig.ExecStartPost = hideRefs;
+  };
+}

@@ -463,6 +463,10 @@ struct Job {
     since: Instant,
     /// The request it serves came from a prober, so its times are kept apart.
     probe: bool,
+    /// The digests of the SecretReaderKeys its work counts for (`mod usage`).
+    reader_digests: Vec<String>,
+    /// A runner has taken it at least once, so it is counted as started.
+    started: bool,
     events: mpsc::Sender<DispatchEvent>,
     /// `(base, affinity)` for a keyed job (see [`job_key`]).
     key: Option<String>,
@@ -525,6 +529,8 @@ struct State {
     /// Short 1-for-1 turnaround tokens `(pool, expires_at)` bridging 0.5–2.5s
     /// `preflight_cmd` / Tailscale re-poll gaps on idle expiry or result post.
     repoll_grace: Vec<(String, Instant)>,
+    /// What each SecretReaderKey's jobs have used.
+    usage: crate::usage::Ledger,
     /// The most jobs of one client that run at once (`CAOS_MAX_RUNNING_PER_KEY`).
     max_running: Option<usize>,
     /// The most jobs of one client that may wait before new requests are
@@ -960,6 +966,8 @@ pub(crate) struct RequestMeta {
     pub(crate) probe: bool,
     /// Scheduling priority, already in range ([`clamp_priority`]).
     pub(crate) priority: i32,
+    /// The digests of the SecretReaderKeys it presented (`mod usage`).
+    pub(crate) reader_digests: Vec<String>,
     /// The keys the job counts against (`secrets::Context::clients`).
     pub(crate) clients: Vec<String>,
     /// The request's place among those that wait, until it has its first job.
@@ -1090,6 +1098,8 @@ pub(crate) fn dispatch(
                 clients: request.clients,
                 since: Instant::now(),
                 probe: request.probe,
+                reader_digests: request.reader_digests,
+                started: false,
                 events: event_tx,
                 key,
                 tenure: None,
@@ -1326,7 +1336,32 @@ fn valid_hex(value: &str, len: usize) -> bool {
 fn remove_job(st: &mut State, id: u64) -> Job {
     let job = st.jobs.remove(&id).expect("job present under lock");
     st.by_nonce.remove(&job.nonce);
+    count_run_time(&mut st.usage, &job);
     job
+}
+
+/// A job is leaving the runner that holds it, if one does: count the time it
+/// had there for the job's keys. Every way out of [`Phase::Inflight`] calls it.
+fn count_run_time(usage: &mut crate::usage::Ledger, job: &Job) {
+    if matches!(job.phase, Phase::Inflight) {
+        usage.ran(&job.reader_digests, job.since.elapsed());
+    }
+}
+
+/// What the keys with these digests have used, for `GET /usage`.
+pub(crate) fn usage(digests: &[String]) -> serde_json::Value {
+    usage_of(&lock(), digests)
+}
+
+fn usage_of(st: &State, digests: &[String]) -> serde_json::Value {
+    let live = st.jobs.values().map(|job| {
+        let live = match job.phase {
+            Phase::Inflight => crate::usage::Live::Running(job.since.elapsed()),
+            Phase::Pending { .. } | Phase::Queued => crate::usage::Live::Waiting,
+        };
+        (job.reader_digests.as_slice(), live)
+    });
+    st.usage.report(digests, live)
 }
 
 /// Put job `id` back in Pending under a fresh nonce (result-deadline miss, or
@@ -1335,6 +1370,7 @@ fn requeue(st: &mut State, id: u64, defer_generic: Option<Duration>) {
     let nonce = new_nonce(id);
     let old = {
         let job = st.jobs.get_mut(&id).expect("job present under lock");
+        count_run_time(&mut st.usage, job);
         let old = std::mem::replace(&mut job.nonce, nonce.clone());
         job.since = Instant::now();
         job.phase = Phase::Pending {
@@ -1613,6 +1649,10 @@ fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
     job.phase = Phase::Inflight;
     QUEUE_SECONDS.observe(job.probe, job.since.elapsed());
     job.since = Instant::now();
+    if !job.started {
+        job.started = true;
+        st.usage.started(&job.reader_digests);
+    }
     let _ = job.events.send(DispatchEvent::Note(Note::Started));
     let body = payload(job);
     let _ = reply.send(PollReply::Job(body));
@@ -2596,6 +2636,8 @@ mod tests {
                 clients: Vec::new(),
                 since: Instant::now(),
                 probe: false,
+                reader_digests: Vec::new(),
+                started: false,
                 events,
                 tenure: None,
                 kicked: false,
@@ -2982,6 +3024,8 @@ mod tests {
                 clients: Vec::new(),
                 since: Instant::now(),
                 probe: false,
+                reader_digests: Vec::new(),
+                started: false,
                 events,
                 key: None,
                 tenure: None,
@@ -3098,6 +3142,8 @@ mod tests {
                 clients: Vec::new(),
                 since: now,
                 probe: false,
+                reader_digests: Vec::new(),
+                started: false,
                 events: jtx1,
                 key: None,
                 tenure: None,
@@ -3123,6 +3169,8 @@ mod tests {
                 clients: Vec::new(),
                 since: now,
                 probe: false,
+                reader_digests: Vec::new(),
+                started: false,
                 events: jtx2,
                 key: None,
                 tenure: None,
@@ -3148,6 +3196,8 @@ mod tests {
                 clients: Vec::new(),
                 since: now,
                 probe: false,
+                reader_digests: Vec::new(),
+                started: false,
                 events: jtx3,
                 key: None,
                 tenure: None,
@@ -3195,6 +3245,8 @@ mod tests {
             clients: Vec::new(),
             since: now,
             probe: false,
+            reader_digests: Vec::new(),
+            started: false,
             events: htx,
             key: None,
             tenure: None,
@@ -3247,6 +3299,8 @@ mod tests {
                 clients: Vec::new(),
                 since: now - Duration::from_secs(35),
                 probe: false,
+                reader_digests: Vec::new(),
+                started: false,
                 events: tx,
                 key: None,
                 tenure: None,
@@ -3285,6 +3339,8 @@ mod tests {
                 clients: Vec::new(),
                 since: now - Duration::from_secs(10),
                 probe: false,
+                reader_digests: Vec::new(),
+                started: false,
                 events: tx2,
                 key: None,
                 tenure: None,
@@ -3317,6 +3373,8 @@ mod tests {
             clients: Vec::new(),
             since: now - Duration::from_secs(35),
             probe: false,
+            reader_digests: Vec::new(),
+            started: false,
             events: mpsc::channel().0,
             key: None,
             tenure: None,
@@ -3504,6 +3562,59 @@ mod tests {
         assert_eq!(id, urgent);
         claim(&mut st, id, &reply);
         assert_eq!(payload_req(&rx), "new-urgent");
+    }
+
+    /// `GET /usage`'s entry for the key with this digest.
+    fn usage_for(st: &State, digest: &str) -> serde_json::Value {
+        usage_of(st, &[digest.to_string()])["keys"][0].clone()
+    }
+
+    /// A job counts for its keys once it is on a runner, is started once however
+    /// often it is handed back, and keeps the time of every hold.
+    #[test]
+    fn usage_counts_a_job_once_and_every_hold_of_it() {
+        let mut st = State::default();
+        let (id, _events) = submit(&mut st, args(&[("base", "image")]), "job");
+        st.jobs.get_mut(&id).unwrap().reader_digests = vec!["owner".to_string()];
+        let waiting = usage_for(&st, "owner");
+        assert_eq!(waiting["jobs_waiting"], 1);
+        assert_eq!(waiting["jobs_started"], 0);
+
+        let hold = |st: &mut State, secs: u64| {
+            let _poll = park_generic(st);
+            offer_job(st, id);
+            let job = st.jobs.get_mut(&id).unwrap();
+            assert!(matches!(job.phase, Phase::Inflight));
+            job.since -= Duration::from_secs(secs);
+        };
+        hold(&mut st, 10);
+        let running = usage_for(&st, "owner");
+        assert_eq!(running["jobs_running"], 1);
+        assert_eq!(running["jobs_waiting"], 0);
+        assert!(running["runner_seconds"].as_f64().unwrap() >= 10.0);
+
+        requeue(&mut st, id, None);
+        assert_eq!(usage_for(&st, "owner")["jobs_waiting"], 1);
+        hold(&mut st, 20);
+        remove_job(&mut st, id);
+        let done = usage_for(&st, "owner");
+        assert_eq!(done["jobs_started"], 1);
+        assert_eq!(done["jobs_running"], 0);
+        let seconds = done["runner_seconds"].as_f64().unwrap();
+        assert!((30.0..35.0).contains(&seconds), "{seconds}");
+        assert_eq!(usage_for(&st, "somebody else")["jobs_started"], 0);
+    }
+
+    /// A job nobody took leaves no trace in the usage of its keys.
+    #[test]
+    fn usage_ignores_a_job_no_runner_took() {
+        let mut st = State::default();
+        let (id, _events) = submit(&mut st, args(&[("base", "image")]), "job");
+        st.jobs.get_mut(&id).unwrap().reader_digests = vec!["owner".to_string()];
+        remove_job(&mut st, id);
+        let entry = usage_for(&st, "owner");
+        assert_eq!(entry["jobs_started"], 0);
+        assert_eq!(entry["runner_seconds"], 0.0);
     }
 
     #[test]

@@ -96,6 +96,10 @@ pub const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// runner and its workers use. Left out on purpose, because only a client needs
 /// them: `/mcp`, `/metrics`, `GET /runner/pools`, `/start`, `/wait/`, `/result/`,
 /// `/submit`, `/version`, `/resolve-image`, `/secrets/*` and `POST /git/import`.
+///
+/// `GET /usage` is the one entry a runner does not call. Cogora sends its jobs with
+/// this ticket and reads what each owner's key used; the server answers only about
+/// the keys the request presents.
 pub fn allowed(method: &str, target: &str) -> bool {
     let path = target.split(['?', '#']).next().unwrap_or("");
     if !path.starts_with('/')
@@ -112,6 +116,7 @@ pub fn allowed(method: &str, target: &str) -> bool {
                 || path == "/run"
                 || path == "/eval"
                 || path == "/info/refs"
+                || path == "/usage"
                 || path.strip_prefix("/object/").is_some_and(|h| !h.is_empty())
                 || path.strip_prefix("/status/").is_some_and(|h| !h.is_empty())
                 || path.starts_with("/eval/")
@@ -458,6 +463,7 @@ mod tests {
             ("GET", "/eval/run"),
             ("POST", "/eval/run"),
             ("GET", "/status/abc"),
+            ("GET", "/usage"),
             ("POST", "/sub-run"),
             ("POST", "/trace/child"),
             ("POST", "/trace/phase"),
@@ -473,6 +479,8 @@ mod tests {
         for (method, path) in [
             ("POST", "/mcp"),
             ("GET", "/metrics"),
+            ("POST", "/usage"),
+            ("GET", "/usage/x"),
             ("GET", "/runner/pools"),
             ("POST", "/start"),
             ("POST", "/start/x"),

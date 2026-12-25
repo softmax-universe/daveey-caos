@@ -1905,6 +1905,18 @@ sandbox = false''
             vendorHash = "sha256-9o/RfpfUqi6wCw3fZT/ysWjHD8nMnS5lyyFUGuu3GLw=";
           };
 
+          # The same driver for the fork's own server (prod/caosd-fork).
+          deploy-caosd-fork = self.packages.${system}.deploy-caosd-prod.overrideAttrs (_: {
+            pname = "deploy-caosd-fork";
+            ldflags = [
+              "-X main.hostAttr=caosd-fork"
+              "-X main.revisionParam="
+              "-X main.defaultFlake=${
+                if self ? rev then "github:softmax-universe/daveey-caos/${self.rev}" else "path:${self}"
+              }"
+            ];
+          });
+
           # The watchdog-prod host's program (prod/watchdog): probes, the
           # Datadog poller and the Claude session runner, one binary. Same
           # shape as the deploy driver above, same caos/w error policy.
@@ -2058,6 +2070,20 @@ sandbox = false''
         ];
       };
 
+      # The fork's own server: one machine, separate from everything in
+      # production (prod/caosd-fork).
+      nixosConfigurations.caosd-fork = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          "${nixpkgs}/nixos/modules/virtualisation/amazon-image.nix"
+          ./prod/caosd-fork/configuration.nix
+          {
+            networking.hostName = "caosd-fork";
+            caos.package = self.packages.x86_64-linux.caos-tools;
+          }
+        ];
+      };
+
       # Compute for caosd-prod on another machine (prod/runner). Pure, like
       # the watchdog: the server is named by tickets fetched at boot, so every
       # runner host is this one config.
@@ -2070,6 +2096,39 @@ sandbox = false''
             networking.hostName = "runner-prod";
             caos.runner.runnerd = self.packages.x86_64-linux.runnerd;
             caos.runner.irohVhost = self.packages.x86_64-linux.iroh-vhost;
+          }
+        ];
+      };
+
+      # Compute for the fork's own server, in two auto-scaling groups
+      # (prod/runner-fork/tofu): container runners and one Wasm coglet runner.
+      nixosConfigurations.runner-fork = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          "${nixpkgs}/nixos/modules/virtualisation/amazon-image.nix"
+          ./prod/runner-fork/configuration.nix
+          {
+            networking.hostName = "runner-fork";
+            caos.runner.runnerd = self.packages.x86_64-linux.runnerd;
+            caos.runner.irohVhost = self.packages.x86_64-linux.iroh-vhost;
+          }
+        ];
+      };
+      nixosConfigurations.coglet-runner-fork = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          "${nixpkgs}/nixos/modules/virtualisation/amazon-image.nix"
+          ./prod/coglet-runner/configuration.nix
+          ./prod/runner-fork/cache.nix
+          {
+            networking.hostName = "coglet-runner-fork";
+            caos.cogletRunner = {
+              name = "ec2";
+              cogora = "wss://cogora.nexus.softmax.com";
+              secretPrefix = "daveey-caos/coglet-runner";
+              releaseParameter = "/daveey-caos/cogorad-release";
+              bucket = "daveey-caos-767406518141";
+            };
           }
         ];
       };

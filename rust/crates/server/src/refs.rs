@@ -306,8 +306,39 @@ pub(crate) fn set_many(git_dir: &str, updates: &[Update]) -> Result<(), HttpErro
     }
     Err(HttpError::new(
         500,
-        format!("moving refs: git update-ref failed: {stderr}"),
+        format!(
+            "moving refs: git update-ref failed: {}",
+            hide_other_refs(&stderr, updates)
+        ),
     ))
+}
+
+/// git's `message` without the name of any ref the caller did not name.
+///
+/// Knowing a ref's name is what gives access to it, and a server can leave names
+/// out of its listings (`transfer.hideRefs`). git still gives one away when a ref
+/// stands in the way: `cannot lock ref 'refs/a': 'refs/a/<name>' exists`.
+fn hide_other_refs(message: &str, updates: &[Update]) -> String {
+    message
+        .split_inclusive(char::is_whitespace)
+        .map(|word| {
+            let Some(start) = word.find("refs/") else {
+                return word.to_string();
+            };
+            let end = word
+                .trim_end_matches(|c: char| c.is_whitespace() || "':;,.".contains(c))
+                .len();
+            let named = word.get(start..end).is_some_and(|name| {
+                let name = name.strip_suffix(".lock").unwrap_or(name);
+                updates.iter().any(|update| update.name == name)
+            });
+            if named {
+                word.to_string()
+            } else {
+                "<another ref> ".to_string()
+            }
+        })
+        .collect()
 }
 
 /// `git update-ref --stdin` over `commands`.
@@ -580,6 +611,26 @@ mod tests {
         set(repo.path(), REF, &a, &Expected::Any).unwrap();
         set(repo.path(), REF, &b, &Expected::Any).unwrap();
         assert_eq!(read(repo.path(), REF).unwrap(), b);
+    }
+
+    #[test]
+    fn a_ref_in_the_way_is_not_named() {
+        let repo = Repo::new("in-the-way");
+        let c = repo.commit("c");
+        let secret = "refs/private/a'b;c/s3cret";
+        set(repo.path(), secret, &c, &Expected::Any).unwrap();
+
+        for expected in [Expected::Any, Expected::Is(Value::Absent)] {
+            for name in ["refs/private", "refs/private/a'b;c", &format!("{secret}/x")] {
+                let refused = set(repo.path(), name, &c, &expected).unwrap_err();
+                let message = refused.message();
+                assert!(message.contains(name), "{message}");
+                assert!(message.contains("<another ref>"), "{message}");
+                if !name.contains("s3cret") {
+                    assert!(!message.contains("s3cret"), "{message}");
+                }
+            }
+        }
     }
 
     #[test]

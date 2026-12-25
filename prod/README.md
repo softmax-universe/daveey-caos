@@ -8,6 +8,9 @@ A machine here is a **role**, named `<daemon>-<environment>`, defined as a
 | `caosd-prod` | `caosd/configuration.nix` | `caosd up --iroh` as a systemd unit |
 | `watchdog-prod` | `watchdog/configuration.nix` | `caos-watchdog`: probes caosd-prod, responds to its Datadog alerts |
 | `runner-prod` | `runner/configuration.nix` | `caos-runnerd` on another machine, reaching caosd-prod by iroh |
+| `caosd-fork` | `caosd-fork/configuration.nix` | this fork's own server: the same stack with nothing of production's |
+| `runner-fork` | `runner-fork/configuration.nix` | runner-prod for the fork's own server, in a group that follows the queue |
+| `coglet-runner-fork` | `coglet-runner/configuration.nix` | `cogorad runtime`: Wasm coglets on the fork's own server |
 | `nix-prod` | `nix/configuration.nix` | runner-prod with `required-nix=true` and a persistent data volume: the only runner for test stacks and flake builds |
 
 All import `base.nix`: the EC2 base (SSM shell, amazon-init off, the dhcpcd
@@ -296,6 +299,41 @@ advertises a private address and makes every client fall back to an iroh relay
   should not change under clients. The driver refuses if there is none.
 * **Inbound UDP 11204**, the iroh transport's fixed port. Nothing else needs to
   be open: there is no sshd, and shell access is over SSM.
+
+## The fork's own server
+
+`caosd-fork` is one machine that is separate from production: no Datadog, no
+access to the production binary cache, and its own six runner slots beside the
+runners that hold its tickets. It needs what "What the machine needs first" lists, and is deployed with
+
+```sh
+nix run github:softmax-universe/daveey-caos/<rev>#deploy-caosd-fork
+```
+
+Its runner machines are two auto-scaling groups: [runner-fork/tofu](runner-fork/tofu/README.md).
+
+If its data volume is a copy of another server's, remove the other server's
+identity before the first start, with `caosd` stopped. Otherwise both answer to
+one ticket, and every runner that holds the old server's tickets may connect here:
+
+```sh
+sudo rm -r /data/caos/stack/iroh /data/caos/stack/iroh-runner
+```
+
+`secrets.git` beside the git store holds the secrets that people pushed to the
+other server. Decide whether they belong here before the first start.
+
+Getting jobs also takes a token, which the server makes at its first start and keeps in
+`/data/caos/runner-token.env` (`CAOS_RUNNER_TOKEN`, root only). The tickets alone are not
+enough, because not everyone with the `server` ticket is a runner. Start the server only
+with `systemctl`: `caosd up` by hand starts it without the token. To give the token to
+the runners, without showing it:
+
+```sh
+sudo sh -c '. /data/caos/runner-token.env && printf %s "$CAOS_RUNNER_TOKEN"' |
+  aws secretsmanager put-secret-value --region us-west-2 \
+    --secret-id daveey-caos/runner-ticket/token --secret-string file:///dev/stdin >/dev/null
+```
 
 ## After deploying
 

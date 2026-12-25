@@ -77,6 +77,18 @@ pub(crate) fn key_digest(key: &str) -> String {
     format!("{:x}", sha2::Sha256::digest(key.as_bytes()))
 }
 
+/// The digest of each key, once however often it was named.
+pub(crate) fn key_digests<K: AsRef<str>>(keys: impl IntoIterator<Item = K>) -> Vec<String> {
+    let mut digests = Vec::new();
+    for key in keys {
+        let digest = key_digest(key.as_ref());
+        if !digests.contains(&digest) {
+            digests.push(digest);
+        }
+    }
+    digests
+}
+
 /// Refuse a request that presents a blocked reader key.
 pub(crate) fn check_reader_keys(config: &Config, digests: &[String]) -> Result<(), HttpError> {
     let entries = entries(config)?;

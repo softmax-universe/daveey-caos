@@ -9,7 +9,8 @@ a `metrics` function that writes its own series) and `main.rs` (`handle`), which
 joins them. The production scrape is in `prod/caosd/configuration.nix`.
 
 The endpoint takes no parameters and needs no credentials. It says how much
-there is of something, never what: no hashes, names or paths appear in it.
+there is of something, never what: no hashes, names or paths appear in it. What
+one key used is a route of its own, [`GET /usage`](usage.md).
 
 ## Probe traffic
 
