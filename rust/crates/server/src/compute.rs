@@ -3409,9 +3409,24 @@ pub(crate) fn sorted_set_count(addr: &str, key: &str, min: u64) -> Result<i64, S
     read_integer_reply(&mut BufReader::new(stream))
 }
 
-/// Connect to Redis with read/write timeouts so a stuck server can't hang us.
+/// Connect to Redis with connect/read/write timeouts so a stuck server can't
+/// hang us. A dead container address swallows SYNs instead of refusing them.
 fn redis_connect(addr: &str) -> Result<TcpStream, String> {
-    let stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let fail = |e: std::io::Error| format!("connect {addr}: {e}");
+    let targets: Vec<_> = addr.to_socket_addrs().map_err(fail)?.collect();
+    // One REDIS_TIMEOUT for the whole connect, shared between the addresses
+    // the name resolves to.
+    let deadline = Instant::now() + REDIS_TIMEOUT;
+    let mut connected = Err(std::io::Error::other("no address"));
+    for (tried, target) in targets.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let share = left / (targets.len() - tried) as u32;
+        connected = TcpStream::connect_timeout(target, share.max(Duration::from_millis(1)));
+        if connected.is_ok() {
+            break;
+        }
+    }
+    let stream = connected.map_err(fail)?;
     let _ = stream.set_read_timeout(Some(REDIS_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REDIS_TIMEOUT));
     Ok(stream)
