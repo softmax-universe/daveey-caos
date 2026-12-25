@@ -3,8 +3,10 @@
 //!
 //! ```text
 //! caos-iroh serve --state <dir> --to <host:port> --relay <url> [--port <n>] [--runner-only]
+//!                 [--known-clients <file> | --known-clients-report <file>]
 //! caos-iroh listen [--ticket-file <path> | <url>] [--bind <addr:port>] [--port <n>]
-//!                  [--bearer-file <path>] [--url-file <path>]
+//!                  [--bearer-file <path>] [--url-file <path>] [--key-file <path>]
+//! caos-iroh id --key-file <path>
 //! caos-iroh ticket --state <dir>
 //! caos-iroh pipe <url>
 //! ```
@@ -32,15 +34,19 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use caos_iroh::{load_or_create_secret, splice, Server, Ticket, ALPN, ONLINE_TIMEOUT};
+use caos_iroh::known::KnownClients;
+use caos_iroh::{load_or_create_secret, splice, Admission, Server, Ticket, ALPN, ONLINE_TIMEOUT};
 use iroh::SecretKey;
 
 const USAGE: &str = "\
 usage:
   caos-iroh serve --state <dir> --to <host:port> --relay <url>
                   [--port <n>] [--advertise <host:port> ...] [--runner-only]
+                  [--known-clients <file> | --known-clients-report <file>]
   caos-iroh listen [--ticket-file <path> | <caos://ticket>] [--bind <addr:port>]
                    [--port <n>] [--bearer-file <path>] [--url-file <path>]
+                   [--key-file <path>]
+  caos-iroh id --key-file <path>
   caos-iroh ticket --state <dir>
   caos-iroh pipe <url>
   caos-iroh probe <url> [seconds]
@@ -60,6 +66,11 @@ usage:
           /eval, /status, /sub-run, /trace/*, git smart HTTP), plus GET
           /usage for Cogora; anything else is a 403 and never reaches the server. Mint a ticket for a runner
           host with it, so that host cannot reach /mcp or /secrets/push.
+          --known-clients lets in only the clients the file lists, one
+          `<endpoint id> <name>` a line; the ticket alone is then not enough. It
+          is read again when it changes. A missing or broken file lets NOBODY
+          in. --known-clients-report lets everyone in and logs who would have
+          been refused.
   listen  bind a loopback port (default: any free one) and forward every
           connection to the ticket, so a program that only dials
           http://127.0.0.1:<port> reaches the server. The ticket is a
@@ -73,6 +84,11 @@ usage:
           `Authorization: Bearer <contents>` to requests that carry none.
           --url-file writes the bridge's http:// URL there once it is bound
           (0600), for whatever is waiting on it. Runs until killed.
+          --key-file keeps this client's key there (created 0600 on first use),
+          so that it has the same id each time, for a server that lets in only
+          known clients. One running process per key file.
+  id      print the id of the client that uses --key-file, for the server's
+          list. Creates the key if there is none. Connects to nothing.
   ticket  print the ticket, for handing to a client.
   probe   report how a client reaches that server, once a second: a RELAY path
           costs a round trip to the relay on every request.
@@ -93,6 +109,7 @@ async fn run() -> Result<(), String> {
     match args.next().as_deref() {
         Some("serve") => serve(Options::parse(args)?).await,
         Some("ticket") => ticket(Options::parse(args)?),
+        Some("id") => id(args),
         Some("listen") => listen(ListenOptions::parse(args)?).await,
         Some("probe") => {
             let url = args.next().ok_or_else(|| USAGE.to_string())?;
@@ -127,6 +144,10 @@ struct Options {
     relay: Option<iroh::RelayUrl>,
     /// `serve --runner-only`: answer only a runner's requests, one per stream.
     runner_only: bool,
+    /// `serve --known-clients`: let in only the clients this file lists.
+    known_clients: Option<PathBuf>,
+    /// `serve --known-clients-report`: log the ones it does not list.
+    known_clients_report: Option<PathBuf>,
 }
 
 impl Options {
@@ -142,6 +163,10 @@ impl Options {
                 "--state" => options.state = Some(value()?.into()),
                 "--to" => options.to = Some(value()?),
                 "--runner-only" => options.runner_only = true,
+                "--known-clients" => options.known_clients = Some(value()?.into()),
+                "--known-clients-report" => {
+                    options.known_clients_report = Some(value()?.into());
+                }
                 "--relay" => {
                     let raw = value()?;
                     let url = raw
@@ -167,6 +192,18 @@ impl Options {
             }
         }
         Ok(options)
+    }
+
+    /// Whom to let in.
+    fn admission(&self) -> Result<Admission, String> {
+        match (&self.known_clients, &self.known_clients_report) {
+            (Some(_), Some(_)) => Err(format!(
+                "--known-clients and --known-clients-report are mutually exclusive\n{USAGE}"
+            )),
+            (Some(path), None) => Ok(Admission::Enforce(KnownClients::new(path))),
+            (None, Some(path)) => Ok(Admission::Report(KnownClients::new(path))),
+            (None, None) => Ok(Admission::Everyone),
+        }
     }
 
     fn state(&self) -> Result<&Path, String> {
@@ -298,11 +335,12 @@ async fn serve(options: Options) -> Result<(), String> {
         .to
         .clone()
         .ok_or_else(|| format!("--to is required\n{USAGE}"))?;
-    let server = Arc::new(if options.runner_only {
+    let server = if options.runner_only {
         Server::runner_only(to)
     } else {
         Server::new(to)
-    });
+    };
+    let server = Arc::new(server.admitting(options.admission()?));
     let (endpoint, relay) = bind_endpoint(&options, key, ALPN).await?;
     let (ticket, direct, relays) = mint_ticket(&options, &endpoint, relay)?;
     // REPORTED FROM THE TICKET, not from the endpoint: with `--advertise` the
@@ -319,6 +357,17 @@ async fn serve(options: Options) -> Result<(), String> {
             ""
         }
     );
+    match &server.admission {
+        Admission::Everyone => {}
+        Admission::Report(known) => eprintln!(
+            "caos-iroh: logging the clients that {} does not list; everyone gets in",
+            known.path().display()
+        ),
+        Admission::Enforce(known) => eprintln!(
+            "caos-iroh: only the clients that {} lists get in",
+            known.path().display()
+        ),
+    }
     if direct.is_empty() {
         eprintln!("caos-iroh: ticket has no direct addresses — every client will be relayed");
     } else {
@@ -377,6 +426,19 @@ fn ticket(options: Options) -> Result<(), String> {
     Ok(())
 }
 
+/// `id --key-file <path>`: what to write on the server's list for this client.
+fn id(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    match (args.next().as_deref(), args.next(), args.next()) {
+        (Some("--key-file"), Some(path), None) => {
+            println!("{}", load_or_create_secret(Path::new(&path))?.public());
+            Ok(())
+        }
+        _ => Err(format!(
+            "id needs --key-file <path> and nothing else\n{USAGE}"
+        )),
+    }
+}
+
 /// Flags for `listen`.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ListenOptions {
@@ -390,6 +452,8 @@ struct ListenOptions {
     bearer_file: Option<PathBuf>,
     /// Where to write the bridge's `http://` URL once it is bound.
     url_file: Option<PathBuf>,
+    /// A file holding this client's key, so that it keeps one id.
+    key_file: Option<PathBuf>,
 }
 
 impl ListenOptions {
@@ -430,6 +494,7 @@ impl ListenOptions {
                 "--ticket-file" => options.ticket_file = Some(value()?.into()),
                 "--bearer-file" => options.bearer_file = Some(value()?.into()),
                 "--url-file" => options.url_file = Some(value()?.into()),
+                "--key-file" => options.key_file = Some(value()?.into()),
                 other if other.starts_with("--") => {
                     return Err(format!("unknown argument {other:?}\n{USAGE}"))
                 }
@@ -506,7 +571,12 @@ async fn listen(options: ListenOptions) -> Result<(), String> {
     let bind = options
         .bind
         .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-    let bridge = caos_iroh::LoopbackBridge::bind_addr(ticket, bind, bearer).await?;
+    let key = options
+        .key_file
+        .as_deref()
+        .map(load_or_create_secret)
+        .transpose()?;
+    let bridge = caos_iroh::LoopbackBridge::bind_addr(ticket, bind, bearer, key).await?;
     let bridge_url = bridge.url();
     // WRITTEN AFTER THE BIND, so whatever waits on the file finds a port that is
     // already accepting. 0600 and replaced, like the ticket file.

@@ -84,7 +84,7 @@ const REMOVE_HELP: &str = "Remove a file or directory, and everything under it, 
 const TOOL_HELP_HELP: &str = "Describe the repository tool at a session path: what it does and which parameters `run_tool` accepts for it. A tool is a directory carrying a `.caos-expr` that binds a `help`, such as feature/01-change/caos-tools/test. Tools are NOT listed for you; they are documented in each repository's own docs (AGENTS.md, README, and so on), and this tool is the authoritative description of what one takes. Call it before `run_tool` whenever you have not been told a tool's parameters, or the docs might be stale. It evaluates the path, including the target expression, and reads the resulting help. This may build the tool but does not invoke it.
 @param path Session-relative directory of the tool, such as feature/01-change/caos-tools/test.";
 
-const GREP_HELP: &str = "Search the session tree, including code references, with a regular expression (Rust regex syntax, line-based). Returns matches as `path:linenum:line`. Scope with `path` (a directory or file) to narrow the search; results are cached per unchanged subtree, so repeated and scoped greps are cheap. Pass `root` (a commit or tree hash, such as one `eval_path` printed) to search as of another revision or inside an evaluated result. Prefer this over grep/find via bash.
+const GREP_HELP: &str = "Search the session tree, including code references, with a regular expression (Rust regex syntax, line-based). Returns matches as `path:linenum:line`. Scope with `path` (a directory or file) to narrow the search; a grep is one job over all of it. Pass `root` (a commit or tree hash, such as one `eval_path` printed) to search as of another revision or inside an evaluated result. Prefer this over grep/find via bash.
 @param pattern The regular expression to search for.
 @param [path] Directory or file to search (relative to `root`, or to the session root); omit for everything.
 @param [root] Optional commit or tree hash to search as of another revision. Omit for the current session tree.";
@@ -123,7 +123,7 @@ pub fn declarations() -> Vec<Value> {
 }
 
 /// The grep tool's registry entry (present only when a `grep-image` is
-/// curried — see `Config`). It runs as the rgrep fold sub-run; this module
+/// curried — see `Config`). It runs as the rgrep sub-run; this module
 /// contributes the declaration, the pre-launch validation, and the
 /// transcript-boundary rendering of its sparse result tree.
 pub fn grep_declaration() -> Value {

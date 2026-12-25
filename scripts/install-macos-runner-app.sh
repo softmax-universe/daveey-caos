@@ -347,6 +347,12 @@ try:
     url_file = server_url_file or existing_env.get("CAOS_SERVER_URL_FILE", "").strip()
     if url_file:
         env["CAOS_SERVER_URL_FILE"] = url_file
+    # Where the bridge to a caos:// ticket keeps its key, for a server that lets in
+    # only the clients it knows. Taken from the environment or the last install.
+    key_file = (os.environ.get("CAOS_SERVER_KEY_FILE", "")
+                or existing_env.get("CAOS_SERVER_KEY_FILE", "")).strip()
+    if key_file:
+        env["CAOS_SERVER_KEY_FILE"] = key_file
     gh_helper = home / ".hermes/bin/gh-installation.py"
     if gh_helper.is_file():
         env.update({

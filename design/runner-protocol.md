@@ -256,6 +256,11 @@ because it carries the job's secrets and bearer token: as an argument it was
 in the argv of both the `docker run` client and the container's PID 1, which
 any user on the host reads with `ps`. (`caos runner` still takes
 `--job=<json>` from an older runnerd.)
+An image whose `caos` predates `--job=-` (2026-12-25) takes the `-` for the job
+and exits at once. runnerd then creates the container with a copy of itself as
+the entrypoint, which reads stdin and is the same runner; the worker keeps the
+image's own `caos`. It remembers the image, so only the first job pays for the
+failed start.
 Not `--rm`: an attached `--rm` run waits on `condition=removed`, which podman
 services by spinning a core until the container is actually gone (and it
 sometimes never is). Containers carry a `caos.runnerd.owner` label so a
@@ -310,6 +315,11 @@ KEYED, and the runner that holds a key's ownership names it on three calls.
   its first lease is an ordinary one. 410 means the tenure is not live. A lapse fails the job in flight
   (a failure is never cached, so the caller can retry), and the queue goes back to
   the pending table, unowned.
+- **Giving a key up with a job under way.** The key is free at once, and the
+  runner may still report the job. Until then it goes on renewing the same
+  `tenure`: the job fails when nothing was heard from its runner for
+  `CAOS_LEASE_SECS`. A runner that needs less than that to finish need not renew.
+  (`caos runner` reports before it releases, so it never has such a job.)
 - **`POST /runner/result … "keep": true`** says the runner stays the owner and is
   about to poll for its queue. A result WITHOUT `keep` ends the ownership, and
   anything queued behind it is offered afresh. `caos next` posts with `keep`;

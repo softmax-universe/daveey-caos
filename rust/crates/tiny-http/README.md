@@ -1,6 +1,6 @@
 # tiny_http, patched
 
-A copy of [tiny_http](https://github.com/tiny-http/tiny-http) 0.12.0 with two
+A copy of [tiny_http](https://github.com/tiny-http/tiny-http) 0.12.0 with three
 fixes. Only `crates/server` uses it; `std/llm-stub` and `crates/bake-anchor` stay
 on the crates.io release.
 
@@ -9,8 +9,8 @@ on the crates.io release.
   `212b1c45852fef2093dc1374875a9393c55eb4b9`. `Cargo.toml` is ours: a different
   package name, no TLS features and no upstream dev-dependencies.
 - **License:** MIT or Apache-2.0, at your choice, as upstream.
-- **Changes in `src/`:** `src/util/task_pool.rs` and `src/connection.rs`, marked
-  `CAOS PATCH`.
+- **Changes in `src/`:** `src/util/task_pool.rs`, `src/connection.rs` and
+  `src/response.rs`, marked `CAOS PATCH`.
 
 ## Connections that arrive together
 
@@ -36,3 +36,10 @@ on. An answer that did not fit was sent in several writes, and the kernel held
 back the second until the client had confirmed the first. A client on a kept-open
 connection delays that for 40 ms, so almost every such answer took 44 ms instead
 of 0.2 ms. Now each connection sets `TCP_NODELAY`.
+
+## Answers that end the connection
+
+The library closes a connection when the request says `Connection: close`, but its
+answer did not say so. `caos-iroh` puts that header into every request of a runner
+ticket, so a client that keeps connections open sent its second request into a
+closed one. Now such an answer carries `Connection: close`.

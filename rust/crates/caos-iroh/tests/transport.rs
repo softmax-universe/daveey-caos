@@ -407,6 +407,44 @@ async fn runner_only_refuses_a_client_path_without_reaching_the_backend() {
     assert!(seen.lock().unwrap().is_empty(), "the backend was reached");
 }
 
+/// `--runner-only`: a Git import reaches the backend whole, and only when it
+/// names github.com. The body is sent apart from the head, as a client may.
+#[tokio::test]
+async fn runner_only_imports_from_github_only() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener_with(Server::runner_only(to)).await;
+    let client = client_for(&fixture.ticket).await;
+
+    for (source, status) in [
+        ("https://169.254.169.254/x", "403"),
+        ("https://github.com/o/r.git", "200"),
+    ] {
+        let body = format!(r#"{{"commit":"c","source":"{source}"}}"#);
+        let (mut send, mut recv) = client.open().await.expect("open a stream");
+        let head = format!(
+            "POST /git/import HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        send.write_all(head.as_bytes()).await.expect("the head");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        send.write_all(body.as_bytes()).await.expect("the body");
+        let _ = send.finish();
+        let answer = recv.read_to_end(1 << 20).await.expect("read the answer");
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{source}: {answer}"
+        );
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].ends_with("\"source\":\"https://github.com/o/r.git\"}"),
+        "{}",
+        seen[0]
+    );
+}
+
 /// `--runner-only`: a second request pipelined behind an allowed one is not
 /// forwarded -- it is the smuggling shape the single-request rule exists for.
 #[tokio::test]
@@ -611,4 +649,226 @@ async fn a_loopback_bridge_carries_http_and_injects_the_bearer() {
     );
     assert!(seen[0].ends_with("\r\n\r\n{}"), "{}", seen[0]);
     assert!(bridge.url().starts_with("http://127.0.0.1:"));
+}
+
+/// A list of known clients that a test edits, the way an operator does.
+struct List {
+    dir: tempfile::TempDir,
+}
+
+impl List {
+    fn new(keys: &[&SecretKey]) -> Self {
+        let list = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        list.put(keys);
+        list
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.dir.path().join("known-clients")
+    }
+
+    fn put(&self, keys: &[&SecretKey]) {
+        let text: String = keys
+            .iter()
+            .map(|key| format!("{} a-machine\n", key.public()))
+            .collect();
+        let new = self.path().with_extension("new");
+        std::fs::write(&new, text).unwrap();
+        std::fs::rename(new, self.path()).unwrap();
+    }
+
+    fn enforced(&self) -> caos_iroh::Admission {
+        caos_iroh::Admission::Enforce(caos_iroh::known::KnownClients::new(self.path()))
+    }
+}
+
+/// A connection made as the holder of `key`, with nothing of `Client` on it: what
+/// a program outside this repository sees.
+async fn connection_as(key: &SecretKey, ticket: &Ticket) -> (Endpoint, iroh::endpoint::Connection) {
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .secret_key(key.clone())
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .expect("bind address")
+        .bind()
+        .await
+        .expect("bind the client");
+    let connection = endpoint
+        .connect(ticket.addr.clone(), ALPN)
+        .await
+        .expect("the handshake succeeds for everybody");
+    (endpoint, connection)
+}
+
+async fn within<T>(what: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), what)
+        .await
+        .expect("in time")
+}
+
+async fn ping(connection: &iroh::endpoint::Connection) -> Result<String, String> {
+    let (mut send, mut recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
+    send.write_all(b"helloping\n")
+        .await
+        .map_err(|e| e.to_string())?;
+    let answer = within(recv.read_to_end(1024))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(String::from_utf8(answer).unwrap())
+}
+
+fn assert_refused(error: &iroh::endpoint::ConnectionError) {
+    match error {
+        iroh::endpoint::ConnectionError::ApplicationClosed(close) => {
+            // Spelled out, not `REFUSED`: other programs match on the number.
+            assert_eq!(close.error_code, 403u32.into());
+        }
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
+/// The ticket alone is not enough: a client that is not on the list has its
+/// connection closed with the fixed code, and one that is on it is served.
+#[tokio::test]
+async fn only_known_clients_are_served() {
+    let (known, stranger) = (
+        SecretKey::from_bytes(&[21; 32]),
+        SecretKey::from_bytes(&[22; 32]),
+    );
+    let list = List::new(&[&known]);
+    let server = Server::new(echo_line_server().await).admitting(list.enforced());
+    let fixture = listener_with(server).await;
+
+    let (_e, connection) = connection_as(&known, &fixture.ticket).await;
+    assert_eq!(ping(&connection).await.unwrap(), "pong\n");
+
+    let (_e, connection) = connection_as(&stranger, &fixture.ticket).await;
+    assert_refused(&within(connection.closed()).await);
+
+    // `Client` says so in words, and an ordinary one (a new key) is a stranger.
+    let client = client_for(&fixture.ticket).await;
+    let started = std::time::Instant::now();
+    while !client.is_refused() {
+        assert!(started.elapsed().as_secs() < 10, "never refused");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let error = client.open().await.map(|_| ()).unwrap_err();
+    assert!(error.contains("not on the server's list"), "{error}");
+}
+
+/// Taking a client off the list stops it at its next request, on the connection
+/// it already has; what it is running then still finishes.
+#[tokio::test]
+async fn a_client_taken_off_the_list_finishes_what_it_runs_and_no_more() {
+    let key = SecretKey::from_bytes(&[23; 32]);
+    let other = SecretKey::from_bytes(&[24; 32]);
+    let list = List::new(&[&key, &other]);
+    let server = Server::new(echo_line_server().await).admitting(list.enforced());
+    let fixture = listener_with(server).await;
+    let (_e, connection) = connection_as(&key, &fixture.ticket).await;
+    let (_e2, others) = connection_as(&other, &fixture.ticket).await;
+    assert_eq!(ping(&connection).await.unwrap(), "pong\n");
+
+    // A request that is under way: the backend waits for its last bytes. The first
+    // `ping` after it proves the listener has accepted it.
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    send.write_all(b"hellopi").await.unwrap();
+    assert_eq!(ping(&connection).await.unwrap(), "pong\n");
+
+    list.put(&[&other]);
+    let (mut late_send, mut late_recv) = connection.open_bi().await.unwrap();
+    late_send.write_all(b"helloping\n").await.unwrap();
+    match within(late_recv.read_to_end(1024)).await.unwrap_err() {
+        iroh::endpoint::ReadToEndError::Read(iroh::endpoint::ReadError::Reset(code)) => {
+            assert_eq!(code, 403u32.into())
+        }
+        other => panic!("not a refused stream: {other:?}"),
+    }
+    assert!(connection.close_reason().is_none());
+
+    send.write_all(b"ng\n").await.unwrap();
+    send.finish().unwrap();
+    let answer = within(recv.read_to_end(1024)).await.unwrap();
+    assert_eq!(answer, b"pong\n");
+
+    // Nothing runs on it now, so the next request ends the connection. The
+    // listener may still be putting the last one away, hence more than one try.
+    within(async {
+        while connection.close_reason().is_none() {
+            let _ = ping(&connection).await;
+        }
+    })
+    .await;
+    assert_refused(&connection.close_reason().unwrap());
+    assert_eq!(ping(&others).await.unwrap(), "pong\n");
+}
+
+/// A broken list lets nobody in, and mending it needs no restart.
+#[tokio::test]
+async fn a_broken_list_lets_nobody_in_until_it_is_mended() {
+    let key = SecretKey::from_bytes(&[25; 32]);
+    let list = List::new(&[&key]);
+    std::fs::write(
+        list.path(),
+        format!("{} a-machine\nnonsense\n", key.public()),
+    )
+    .unwrap();
+    let server = Server::new(echo_line_server().await).admitting(list.enforced());
+    let fixture = listener_with(server).await;
+    let (_e, connection) = connection_as(&key, &fixture.ticket).await;
+    assert_refused(&within(connection.closed()).await);
+    list.put(&[&key]);
+    let (_e, connection) = connection_as(&key, &fixture.ticket).await;
+    assert_eq!(ping(&connection).await.unwrap(), "pong\n");
+}
+
+/// Reporting shuts nobody out.
+#[tokio::test]
+async fn a_reported_client_is_served() {
+    let list = List::new(&[]);
+    let report = caos_iroh::Admission::Report(caos_iroh::known::KnownClients::new(list.path()));
+    let server = Server::new(echo_line_server().await).admitting(report);
+    let fixture = listener_with(server).await;
+    let (_e, connection) = connection_as(&SecretKey::from_bytes(&[26; 32]), &fixture.ticket).await;
+    assert_eq!(ping(&connection).await.unwrap(), "pong\n");
+}
+
+/// A bridge dials as its key, says so when it is refused, and gets in without a
+/// restart once its id is on the list.
+#[tokio::test]
+async fn a_bridge_keeps_its_id_and_gets_in_once_it_is_listed() {
+    let key = SecretKey::from_bytes(&[27; 32]);
+    let list = List::new(&[]);
+    let (to, _seen) = recording_http_server().await;
+    let fixture = listener_with(Server::runner_only(to).admitting(list.enforced())).await;
+    let bridge = caos_iroh::LoopbackBridge::bind_addr(
+        fixture.ticket.clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        Some(key.clone()),
+    )
+    .await
+    .unwrap();
+    let ask = || async {
+        let mut socket = tokio::net::TcpStream::connect(bridge.addr()).await.unwrap();
+        let _ = socket
+            .write_all(b"GET /ref HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut answer = Vec::new();
+        let _ = within(socket.read_to_end(&mut answer)).await;
+        String::from_utf8(answer).unwrap()
+    };
+    assert_eq!(ask().await, "");
+    list.put(&[&key]);
+    // Refused a moment ago, the bridge waits before it dials again.
+    assert_eq!(ask().await, "");
+    let started = std::time::Instant::now();
+    loop {
+        if ask().await.starts_with("HTTP/1.1 200") {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 30, "never let in");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
 }

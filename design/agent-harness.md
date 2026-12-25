@@ -207,7 +207,11 @@ Tool classes:
   models abuse `paths`. The CAS carries git's exec bit on blobs — it rides on
   the materialized node's own mode — so declared files round-trip with their
   mode preserved, executables included.)
-- **grep** (decomposed; implemented — `crates/worker-rgrep`, the `grep`
+- **grep** (NO LONGER decomposed: `std/rgrep` greps the whole tree in one job.
+  One job per directory made every new pattern over this repository 837 jobs,
+  14 s on 12 runner slots, against 3 jobs and 1.3 s. After a small edit the same
+  pattern was 13 jobs and 1.4 s against 1.2 s. The sparse result tree is the
+  same. What follows is the first design; `crates/worker-rgrep`, the `grep`
   tool): an rgrep worker on the file-count model, one job per directory. It
   greps the files at its own level, map-thens over a synthetic tree of just
   the subdirectories (map = curry(self, pattern) — the pattern re-curried

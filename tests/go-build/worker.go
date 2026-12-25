@@ -87,7 +87,7 @@ func main() {
 			w.Step("ok: the binary is the image's worker")
 
 			// The same binary on std/go-runtime, the non-resident image the
-			// std tools are baked onto (move-sed, tree-map, rgrep/level): it has
+			// std tools are baked onto (move-sed, tree-map, rgrep): it has
 			// no Go toolchain and no /worker of its own. (This stage's own
 			// `result` is the baked image's answer, so build the binary again:
 			// the memoized build is a hit.)
