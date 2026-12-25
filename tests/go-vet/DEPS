@@ -1,0 +1,4 @@
+# What this test reaches for (format `<path> <name>`). `go` is the image it runs
+# on; `std` is the tree it vets.
+../../std/go go
+../../std std
