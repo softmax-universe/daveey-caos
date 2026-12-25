@@ -8,11 +8,12 @@
 #                                          copy, or the last one not after `until`
 #                                          (20261225T163000)
 #
-# The store only gains files: objects are never changed, and nothing repacks or deletes
-# them while the server runs. So a copy is a tar of the object files that are new since the
-# last one, plus the whole list of refs, which is small. The refs are read BEFORE the
-# objects are listed: whatever a ref names was stored before it, so it is in this copy or
-# an earlier one. Every OFFSITE_FULL_HOURS a copy has all objects and starts a new chain.
+# The store only gains objects: none is ever changed or dropped. pack.sh removes the
+# file of an object only after a pack has it, and a copy takes new packs too. So a copy
+# is a tar of the object files that are new since the last one, plus the whole list of
+# refs, which is small. The refs are read BEFORE the objects are listed: whatever a ref
+# names was stored before it, so it is in this copy or an earlier one. Every
+# OFFSITE_FULL_HOURS a copy has all objects and starts a new chain.
 #
 # It only reads the store and never holds a lock in it. If a copy fails, the next one
 # takes in what that one had.
