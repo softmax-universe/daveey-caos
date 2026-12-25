@@ -92,7 +92,7 @@ cp "$dir/bucket"/* "$dir/holes/"
 rm "$dir/holes/$(ls "$dir/holes" | sort | sed -n 3p)"
 if OFFSITE_TARGET=$dir/holes "$tool" restore "$dir/h.git" > /dev/null 2>&1; then fail "a missing part went unseen"; fi
 
-# After three days, a new chain that does not need the old one.
+# After a week, a new chain that does not need the old one.
 echo 0 > "$OFFSITE_STATE/full"
 sleep 1.1
 "$tool" once > /dev/null

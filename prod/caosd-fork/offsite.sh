@@ -26,7 +26,7 @@ set -euo pipefail
 target="${OFFSITE_TARGET:?s3://<bucket>/<prefix>, or a directory}" # without a slash at the end
 state=${OFFSITE_STATE:-/var/lib/caos-offsite}
 seconds=${OFFSITE_SECONDS:-30}
-full_hours=${OFFSITE_FULL_HOURS:-72}
+full_hours=${OFFSITE_FULL_HOURS:-168}
 key=${OFFSITE_KEY:?the file made by age-keygen, which lies on the data disk}
 
 put() { # <file> <name>
@@ -92,9 +92,9 @@ once() {
     return 0
   fi
   echo "$last" > "$work/after"
-  tar -C "$work" -cf "$work/copy" refs HEAD after
-  tar -C "$git" --null -T "$work/files" -rf "$work/copy"
-  zstd -q -3 -c "$work/copy" | age --encrypt -i "$key" -o "$work/sealed"
+  # Only the sealed copy is ever a file: a full one may be as large as the store.
+  tar -cf - -C "$work" refs HEAD after -C "$git" --null -T "$work/files" |
+    zstd -q -3 | age --encrypt -i "$key" -o "$work/sealed"
   put "$work/sealed" "$name-$kind.tar.zst.age"
   mv "$work/refs" "$state/refs"
   mv "$work/seen" "$state/seen"
