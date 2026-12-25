@@ -520,6 +520,10 @@ struct State {
     owners: HashMap<String, Owner>,
     /// Key → tenure. A key has at most one owner.
     by_key: HashMap<String, String>,
+    /// Jobs whose runner gave the key up while they ran: tenure → the job, and
+    /// until when it may go on without a word from that runner ([`give_up`]).
+    /// An entry outlives its job until the next [`sweep`].
+    given_up: HashMap<String, (u64, Instant)>,
     /// How long an owner must have been idle before a waiting job may evict
     /// it ([`evict_after_idle`] in the server; zero in a `State::default()`,
     /// which unit tests use to evict at once).
@@ -1840,15 +1844,95 @@ fn lapse_owner(st: &mut State, tenure: &str) {
     };
     release_owner(st, tenure);
     if st.jobs.contains_key(&current) {
-        let job = remove_job(st, current);
-        offer_held(st, &job.clients);
-        let _ = job
-            .events
-            .send(DispatchEvent::Outcome(Outcome::Failed(format!(
-                "the runner owning this job's instance stopped renewing its lease \
-                 (job {}); the instance is released, so a retry starts a new one",
-                job.arg_tree
-            ))));
+        fail_unheard(
+            st,
+            current,
+            "the runner owning this job's instance stopped renewing its lease",
+        );
+    }
+}
+
+/// Fail a job in flight whose runner is presumed dead.
+fn fail_unheard(st: &mut State, id: u64, why: &str) {
+    let job = remove_job(st, id);
+    offer_held(st, &job.clients);
+    let _ = job
+        .events
+        .send(DispatchEvent::Outcome(Outcome::Failed(format!(
+            "{why} (job {}); the instance is released, so a retry starts a new one",
+            job.arg_tree
+        ))));
+}
+
+/// The runner gives its key up. Without an owner no lease watches the job it is
+/// still running, if there is one, so that job gets a limit of its own: it fails
+/// unless its runner reports, or renews ([`renew`]), within a lease's time.
+fn give_up(st: &mut State, tenure: &str, now: Instant) {
+    let current = st.owners.get(tenure).and_then(|owner| owner.current);
+    release_owner(st, tenure);
+    if let Some(id) = current {
+        st.given_up
+            .insert(tenure.to_string(), (id, now + lease_ttl()));
+    }
+}
+
+/// The job that `tenure`'s runner still had when it gave the key up, if it is
+/// still running there. A job that was requeued has another tenure or none.
+fn given_up_job(st: &State, tenure: &str) -> Option<u64> {
+    let (id, _) = st.given_up.get(tenure)?;
+    let job = st.jobs.get(id)?;
+    (job.tenure.as_deref() == Some(tenure)).then_some(*id)
+}
+
+/// A runner is heard from. Returns whether its tenure is still good for
+/// something: it owns a key, or finishes a job after giving its key up.
+fn renew(st: &mut State, tenure: &str, now: Instant) -> bool {
+    let until = now + lease_ttl();
+    if let Some(owner) = st.owners.get_mut(tenure) {
+        owner.lease_until = until;
+        return true;
+    }
+    let Some(id) = given_up_job(st, tenure) else {
+        return false;
+    };
+    st.given_up.insert(tenure.to_string(), (id, until));
+    true
+}
+
+/// End every ownership whose lease has lapsed at `now`, and fail every job whose
+/// runner gave its key up and has not been heard from since.
+fn sweep(st: &mut State, now: Instant) {
+    let lapsed: Vec<String> = st
+        .owners
+        .iter()
+        .filter(|(_, owner)| owner.lease_until < now)
+        .map(|(tenure, _)| tenure.clone())
+        .collect();
+    for tenure in lapsed {
+        eprintln!("caos-server: owner {tenure}'s lease lapsed; releasing its key");
+        lapse_owner(st, &tenure);
+    }
+    let given_up: Vec<(String, Instant)> = st
+        .given_up
+        .iter()
+        .map(|(tenure, (_, until))| (tenure.clone(), *until))
+        .collect();
+    for (tenure, until) in given_up {
+        let running = given_up_job(st, &tenure);
+        if running.is_some() && until >= now {
+            continue;
+        }
+        st.given_up.remove(&tenure);
+        if let Some(id) = running {
+            eprintln!(
+                "caos-server: no word from {tenure} since it gave its key up; failing its job"
+            );
+            fail_unheard(
+                st,
+                id,
+                "the runner of this job gave its instance up and never reported",
+            );
+        }
     }
 }
 
@@ -1862,25 +1946,16 @@ fn spawn_sweeper() {
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_secs(1));
             let mut st = lock();
-            let now = Instant::now();
-            let lapsed: Vec<String> = st
-                .owners
-                .iter()
-                .filter(|(_, owner)| owner.lease_until < now)
-                .map(|(tenure, _)| tenure.clone())
-                .collect();
-            for tenure in lapsed {
-                eprintln!("caos-server: owner {tenure}'s lease lapsed; releasing its key");
-                lapse_owner(&mut st, &tenure);
-            }
+            sweep(&mut st, Instant::now());
             evict_idle_owners(&mut st);
         });
     });
 }
 
 /// `POST /runner/lease` — an owner's runner renewing its lease (or, with
-/// `release`, giving the key up). 410 if the tenure is not live, which is how a
-/// runner learns it was presumed dead and must stop.
+/// `release`, giving the key up). A runner that gave its key up with a job under
+/// way renews the same way until it has reported. 410 if the tenure is not live,
+/// which is how a runner learns it was presumed dead and must stop.
 pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, HttpError> {
     check_auth(authorization)?;
     let v: serde_json::Value = serde_json::from_str(body)
@@ -1888,15 +1963,13 @@ pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, 
     let tenure = v["tenure"].as_str().unwrap_or_default();
     let mut st = lock();
     if v["release"].as_bool() == Some(true) {
-        release_owner(&mut st, tenure);
+        give_up(&mut st, tenure, Instant::now());
         return Ok(b"{}".to_vec());
     }
-    match st.owners.get_mut(tenure) {
-        Some(owner) => {
-            owner.lease_until = Instant::now() + lease_ttl();
-            Ok(b"{}".to_vec())
-        }
-        None => Err(HttpError::new(410, "unknown or lapsed tenure")),
+    if renew(&mut st, tenure, Instant::now()) {
+        Ok(b"{}".to_vec())
+    } else {
+        Err(HttpError::new(410, "unknown or lapsed tenure"))
     }
 }
 
@@ -2847,6 +2920,75 @@ mod tests {
             tenure: Some(tenure.clone()),
         };
         assert!(owner_poll(&mut st, &tenure, poll).is_err());
+    }
+
+    fn failure(events: &mpsc::Receiver<DispatchEvent>) -> Option<String> {
+        std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            DispatchEvent::Outcome(Outcome::Failed(message)) => Some(message),
+            _ => None,
+        })
+    }
+
+    /// A runner that gives its key up with a job under way, and is never heard
+    /// from again, does not leave that job without a limit. One that goes on
+    /// renewing keeps it, however long it takes.
+    #[test]
+    fn a_job_whose_runner_gave_its_key_up_fails_only_when_the_runner_is_silent() {
+        let mut st = State::default();
+        let first = park_generic(&mut st);
+        let (job, events) = submit(&mut st, keyed("a"), "one");
+        let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+        let (next, _r) = submit(&mut st, keyed("a"), "two");
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        give_up(&mut st, &tenure, start);
+        assert!(st.owners.is_empty(), "the key is free at once");
+        assert!(matches!(st.jobs[&next].phase, Phase::Pending { .. }));
+
+        let mut heard = start;
+        for _ in 0..10 {
+            heard += lease_ttl() - second;
+            sweep(&mut st, heard);
+            assert!(renew(&mut st, &tenure, heard), "the job is still its own");
+        }
+        assert!(inflight(&st, job));
+        // Giving up again, as a retried request does, changes nothing.
+        give_up(&mut st, &tenure, start);
+        sweep(&mut st, heard + lease_ttl());
+        assert!(inflight(&st, job));
+
+        sweep(&mut st, heard + lease_ttl() + second);
+        let message = failure(&events).expect("the job failed");
+        assert!(message.contains("never reported"), "{message}");
+        assert!(!st.jobs.contains_key(&job));
+        assert!(st.given_up.is_empty());
+        assert!(!renew(&mut st, &tenure, heard));
+    }
+
+    /// The limit is for the job as that runner had it: not for one that was
+    /// requeued and runs elsewhere, nor for the key's next owner.
+    #[test]
+    fn a_given_up_job_that_was_requeued_has_no_limit_from_before() {
+        let mut st = State::default();
+        let first = park_generic(&mut st);
+        let (job, events) = submit(&mut st, keyed("a"), "one");
+        let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+        let start = Instant::now();
+        give_up(&mut st, &tenure, start);
+        st.jobs.get_mut(&job).expect("job present").tenure = None;
+        requeue(&mut st, job, None);
+        let second = park_generic(&mut st);
+        offer_job(&mut st, job);
+        let now_owns = answered_job(&second)["tenure"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(now_owns, tenure);
+        assert!(!renew(&mut st, &tenure, start));
+        // Past the old limit, within the new owner's first lease.
+        sweep(&mut st, start + lease_ttl() + Duration::from_secs(1));
+        assert!(inflight(&st, job) && failure(&events).is_none());
+        assert!(st.given_up.is_empty());
     }
 
     /// Eviction ends a parked owner's ownership, and it is only ever chosen
