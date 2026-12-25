@@ -92,11 +92,11 @@ Nothing enforces these today. Reviewers check them by hand.
   and what did not.
 - **Outcome types.** No check finds an operation that folds outcomes into a
   `bool`, `None`/`nil`, empty value or timeout.
-- **Catch-all arms.** In the `session-protocol` crate, Clippy rejects a
-  catch-all arm only where the matched value is itself an enum other than
-  `Option` or `Result`. It does not check enums inside a tuple, `Option` or
-  other wrapper, or `matches!`. Other Rust crates and Swift's `default` are
-  unchecked.
+- **Catch-all arms.** In the `session-protocol`, `caos-eval`, `caos-world` and
+  `git-locator` crates, Clippy rejects a catch-all arm only where the matched
+  value is itself an enum other than `Option` or `Result`. It does not check
+  enums inside a tuple, `Option` or other wrapper, or `matches!`. Other Rust
+  crates and Swift's `default` are unchecked.
 - **Go and Swift.** `tests/go-vet` runs `go vet` over `std/go/prelude` and the
   Go workers under `std/`; `test.yml` also vets the Go modules under `prod/`,
   `integrations/delta/connector` and the single-file Go scripts (not

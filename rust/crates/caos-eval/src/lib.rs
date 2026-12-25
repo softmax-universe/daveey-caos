@@ -1165,7 +1165,7 @@ pub fn lookup_in_tree(
         current = match e.mode.kind() {
             EntryKind::Tree => e.oid.to_string(),
             EntryKind::Commit => commit_tree(host, &e.oid.to_string())?,
-            _ => return Ok(None),
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => return Ok(None),
         };
     }
     unreachable!("loop returns on the last component")
@@ -1363,7 +1363,7 @@ pub fn kind_of_mode(mode: EntryMode) -> &'static str {
     match mode.kind() {
         EntryKind::Tree => "tree",
         EntryKind::Commit => "commit",
-        _ => "blob",
+        EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => "blob",
     }
 }
 
