@@ -64,6 +64,7 @@ in
     # How many jobs wait, which is what adds runner machines.
     ../runner-fork/queue-metric.nix
     ./disk-metric.nix
+    ./offsite.nix
   ];
 
   caos.datadog.enable = false;
@@ -113,6 +114,8 @@ in
     environment = {
       CAOS_RUNNER_SLOTS = lib.mkForce "9";
       CAOS_STACK_NIX_SLOTS = lib.mkForce "3";
+      # An idle resident worker must not keep a runner machine from leaving.
+      CAOS_OWNER_IDLE_MAX_SECS = "3600";
       # The Macs' pools, so that `/runner/pools` shows them by name.
       CAOS_KNOWN_HOST_PROFILES = lib.concatMapStringsSep "," (p: "host://daveey/darwin-arm64/${p}") [
         "xcode"

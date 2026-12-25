@@ -108,6 +108,9 @@
 #                             Only the dev placement, which runs the suite,
 #                             sets it.
 #   CAOS_PENDING_TIMEOUT_SECS how long a job waits for a runner to exist
+#   CAOS_OWNER_IDLE_MAX_SECS  after how long an idle resident worker is told to
+#                             leave though nothing waits (design/daemons.md).
+#                             Default never
 #   CAOS_STACK_IROH           "yes" to answer `caos://` clients as well
 #                             (design/iroh-transport.md): an iroh endpoint that
 #                             splices HTTP streams to this server and serves git
@@ -338,6 +341,7 @@ start server env \
   CAOS_REV="${CAOS_REV:-}" \
   CAOS_RUNNER_TOKEN="${CAOS_RUNNER_TOKEN:-}" \
   CAOS_PENDING_TIMEOUT_SECS="${CAOS_PENDING_TIMEOUT_SECS:-900}" \
+  CAOS_OWNER_IDLE_MAX_SECS="${CAOS_OWNER_IDLE_MAX_SECS:-}" \
   CAOS_ONLY_SERVER="${CAOS_ONLY_SERVER:-no}" \
   "$CAOS_STACK_BIN/server"
 ok=""

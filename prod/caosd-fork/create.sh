@@ -8,6 +8,8 @@
 #   ./create.sh check                    read-only: identity, AMI, dry run
 #   ./create.sh machine                  role, security group, instance, IP, daily snapshots
 #   ./create.sh watch                    hourly snapshots too, and an alarm on the data disk
+#   ./create.sh offsite <bucket>         the bucket for copies of the store (offsite.sh)
+#   ./create.sh offsite-read <bucket> on for a restore the server may read them; then: off
 #   ./create.sh deploy <rev>             start applying the caosd-fork role at <rev>
 #   ./create.sh deploy-status            how far that is ("exited" and "success" when done)
 #
@@ -109,6 +111,50 @@ watch)
     --evaluation-periods 3 --datapoints-to-alarm 3 --threshold 70 \
     --comparison-operator GreaterThanOrEqualToThreshold --treat-missing-data breaching \
     --alarm-actions "$topic" --ok-actions "$topic"
+  ;;
+offsite)
+  bucket="${2:?offsite needs a new bucket name}"
+  aws s3api create-bucket --bucket "$bucket" --create-bucket-configuration "LocationConstraint=$AWS_REGION" >/dev/null
+  aws s3api put-public-access-block --bucket "$bucket" --public-access-block-configuration \
+    BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+  aws s3api put-bucket-encryption --bucket "$bucket" --server-side-encryption-configuration \
+    '{"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]}'
+  aws s3api put-bucket-policy --bucket "$bucket" --policy "{\"Version\": \"2012-10-17\", \"Statement\": [
+    {\"Sid\": \"OnlyTls\", \"Effect\": \"Deny\", \"Principal\": \"*\", \"Action\": \"s3:*\",
+     \"Resource\": [\"arn:aws:s3:::$bucket\", \"arn:aws:s3:::$bucket/*\"], \"Condition\": {\"Bool\": {\"aws:SecureTransport\": \"false\"}}}]}"
+  aws s3api put-bucket-tagging --bucket "$bucket" \
+    --tagging "TagSet=[{Key=Name,Value=$NAME},{Key=Project,Value=daveey-caos}]"
+  # What the server overwrites stays for as long as a copy does. It cannot delete.
+  aws s3api put-bucket-versioning --bucket "$bucket" --versioning-configuration Status=Enabled
+  aws s3api put-bucket-lifecycle-configuration --bucket "$bucket" --lifecycle-configuration '{"Rules": [
+    {"ID": "two weeks", "Status": "Enabled", "Filter": {}, "Expiration": {"Days": 14},
+     "NoncurrentVersionExpiration": {"NoncurrentDays": 14}, "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}}]}'
+  aws iam put-role-policy --role-name $NAME --policy-name offsite --policy-document \
+    "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"s3:PutObject\", \"Resource\": \"arn:aws:s3:::$bucket/store/*\"}]}"
+  # No good look for five minutes.
+  topic=$(q sns create-topic --name daveey-caos-alarms --query TopicArn)
+  aws cloudwatch put-metric-alarm --alarm-name daveey-caos-offsite \
+    --alarm-description "No copy of the Chaos server's store has reached S3 for five minutes." \
+    --namespace daveey-caos --metric-name OffsiteCopyGood --statistic Sum --period 300 \
+    --evaluation-periods 1 --threshold 1 --comparison-operator LessThanThreshold --treat-missing-data breaching \
+    --alarm-actions "$topic" --ok-actions "$topic"
+  echo "On the server, as root, before the next deploy:"
+  echo "  (umask 077; nix shell nixpkgs#age -c age-keygen -o /data/caos/offsite.key 2>/dev/null)"
+  echo "  echo OFFSITE_TARGET=s3://$bucket/store > /data/caos/offsite.env"
+  echo "  echo OFFSITE_KEY=/data/caos/offsite.key >> /data/caos/offsite.env"
+  ;;
+offsite-read)
+  bucket="${2:?offsite-read needs the bucket}"
+  case "${3:-}" in
+    on)
+      aws iam put-role-policy --role-name $NAME --policy-name offsite-read --policy-document \
+        "{\"Version\": \"2012-10-17\", \"Statement\": [
+        {\"Effect\": \"Allow\", \"Action\": \"s3:GetObject\", \"Resource\": \"arn:aws:s3:::$bucket/store/*\"},
+        {\"Effect\": \"Allow\", \"Action\": \"s3:ListBucket\", \"Resource\": \"arn:aws:s3:::$bucket\"}]}"
+      ;;
+    off) aws iam delete-role-policy --role-name $NAME --policy-name offsite-read ;;
+    *) echo "offsite-read <bucket> on, or off" >&2; exit 2 ;;
+  esac
   ;;
 deploy)
   rev="${2:?deploy needs the commit of the fork}"
