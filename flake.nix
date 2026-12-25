@@ -1636,6 +1636,7 @@ sandbox = false''
                 -e "CAOS_RUNNER_SOCKET=$engine_socket" \
                 -e CAOS_RUNNER_TOKEN="''${CAOS_RUNNER_TOKEN:-}" \
                 -e CAOS_PENDING_TIMEOUT_SECS="''${CAOS_PENDING_TIMEOUT_SECS:-900}" \
+                -e CAOS_KNOWN_HOST_PROFILES="''${CAOS_KNOWN_HOST_PROFILES:-}" \
                 caos-stack:latest >/dev/null
 
               # WAIT FOR THE READY FILE, not for :9090. The server answering is
