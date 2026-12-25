@@ -317,3 +317,106 @@ impl Drop for Staging {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A source repository with one commit, which tracks a file its own
+    /// `.gitignore` matches, and a server store that does not hold the commit.
+    pub(crate) struct Fixture {
+        pub(crate) dir: PathBuf,
+        pub(crate) config: Config,
+        pub(crate) rev: String,
+        pub(crate) tree: String,
+    }
+
+    impl Fixture {
+        pub(crate) fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("caos-memo-fault-{}-{label}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let run = |args: &[&str]| {
+                let output = Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                String::from_utf8(output.stdout).unwrap().trim().to_string()
+            };
+            run(&["init", "-q", "--bare", "server"]);
+            run(&["init", "-q", "source"]);
+            fs::write(dir.join("source/.gitignore"), "*.log\n").unwrap();
+            fs::write(dir.join("source/x.log"), label).unwrap();
+            run(&["-C", "source", "add", "-f", ".gitignore", "x.log"]);
+            run(&[
+                "-C",
+                "source",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                label,
+            ]);
+            let rev = run(&["-C", "source", "rev-parse", "HEAD"]);
+            let tree = run(&["-C", "source", "rev-parse", "HEAD^{tree}"]);
+            let server = dir.join("server");
+            let config = Config {
+                registry_push_url: "http://127.0.0.1:1".into(),
+                registry_pull_host: "unused".into(),
+                redis_addr: "127.0.0.1:1".into(),
+                cache_namespace: String::new(),
+                trace_root: String::new(),
+                git_dir: server.display().to_string(),
+                secrets_git: server.display().to_string(),
+                blacklist: server.join("blacklist").display().to_string(),
+                repo: gix::open(&server).unwrap().into_sync(),
+            };
+            Self {
+                dir,
+                config,
+                rev,
+                tree,
+            }
+        }
+
+        pub(crate) fn locator(&self) -> String {
+            format!(
+                "git+file://{}?rev={}",
+                self.dir.join("source").display(),
+                self.rev
+            )
+        }
+
+        /// Hold `refname`'s lock in the server store, so no write of it can
+        /// succeed.
+        pub(crate) fn hold_lock(&self, refname: &str) {
+            let lock = Path::new(&self.config.git_dir).join(format!("{refname}.lock"));
+            fs::create_dir_all(lock.parent().unwrap()).unwrap();
+            fs::write(lock, "").unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_failed_tree_memo_write_still_resolves() {
+        let fixture = Fixture::new("locator");
+        let memo = format!("{TREE_REF_PREFIX}{}", fixture.rev);
+        fixture.hold_lock(&memo);
+        let git_ref = git_locator::parse_git_ref(&fixture.locator()).unwrap();
+        let tree = resolve_root(&fixture.config, &git_ref, None).unwrap();
+        assert_eq!(tree.to_string(), fixture.tree);
+        assert!(!Path::new(&fixture.config.git_dir).join(memo).exists());
+    }
+}
