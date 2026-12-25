@@ -77,6 +77,13 @@ in
     environment = {
       CAOS_RUNNER_SLOTS = lib.mkForce "6";
       CAOS_STACK_NIX_SLOTS = lib.mkForce "2";
+      # The Macs' pools, so that `/runner/pools` shows them by name.
+      CAOS_KNOWN_HOST_PROFILES = lib.concatMapStringsSep "," (p: "host://daveey/darwin-arm64/${p}") [
+        "xcode"
+        "gui"
+        "macbook"
+        "iphone-paired"
+      ];
       # Docker publishes ports past the host's firewall. Neither has any
       # authentication, so both stay on this machine.
       CAOS_HTTP_PUBLISH = "127.0.0.1:9090:80";

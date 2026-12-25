@@ -330,25 +330,38 @@ fn install_termination_handlers() {
 }
 
 /// Set by `SIGUSR1`: take no more jobs, finish the ones that run, then exit 0.
+/// `SIGUSR2` takes that back, as long as a job still runs.
 ///
 /// A host that wants to go away must ask for this first. The server keeps a
 /// claimed job until its result comes, so a host that is removed with a job on it
 /// leaves that job, and every caller that waits for it, hanging.
 static DRAINING: AtomicBool = AtomicBool::new(false);
 
+/// How many slots poll or run a job. The process ends when none does while it is
+/// [`DRAINING`], under this lock, so that no slot starts again beside its end.
+static ACTIVE_SLOTS: Mutex<u32> = Mutex::new(0);
+
 fn install_drain_handler() {
     extern "C" fn drain(_signum: std::ffi::c_int) {
         DRAINING.store(true, Ordering::Release);
+    }
+    extern "C" fn resume(_signum: std::ffi::c_int) {
+        DRAINING.store(false, Ordering::Release);
     }
     extern "C" {
         fn signal(signum: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
     }
     #[cfg(target_os = "linux")]
     const SIGUSR1: std::ffi::c_int = 10;
+    #[cfg(target_os = "linux")]
+    const SIGUSR2: std::ffi::c_int = 12;
     #[cfg(not(target_os = "linux"))]
     const SIGUSR1: std::ffi::c_int = 30;
+    #[cfg(not(target_os = "linux"))]
+    const SIGUSR2: std::ffi::c_int = 31;
     unsafe {
         signal(SIGUSR1, drain);
+        signal(SIGUSR2, resume);
     }
 }
 
@@ -505,16 +518,12 @@ fn main() {
         }
     );
     reap_leftovers(&config);
-    let mut threads = Vec::new();
+    *ACTIVE_SLOTS.lock().expect("active slots") = config.slots.max(1);
     for slot in 1..config.slots {
         let config = Arc::clone(&config);
-        threads.push(std::thread::spawn(move || slot_loop(&config, slot)));
+        std::thread::spawn(move || slot_loop(&config, slot));
     }
-    slot_loop(&config, 0);
-    for thread in threads {
-        let _ = thread.join();
-    }
-    eprintln!("caos-runnerd: drained");
+    slot_loop(&config, 0)
 }
 
 /// Does this image ASK for the engine socket (`SOCKET_GRANT_ENV` in its config
@@ -609,10 +618,27 @@ fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
 /// One slot: poll for a job, run its container, wait for the container to die,
 /// poll again. The container (a warm runner) may serve many jobs before dying;
 /// this slot stays parked on `wait` the whole time — one poll per slot lineage.
-/// Returns once the process is [`DRAINING`]: a poll that is already parked may
-/// still bring a job, which is run like any other, so this takes up to a poll's TTL.
-fn slot_loop(config: &Config, slot: u32) {
-    while !DRAINING.load(Ordering::Acquire) {
+/// While the process is [`DRAINING`] it waits instead of polling, and the last slot
+/// to get there ends the process. A poll that is already parked may still bring a
+/// job, which is run like any other, so this takes up to a poll's TTL.
+fn slot_loop(config: &Config, slot: u32) -> ! {
+    loop {
+        if DRAINING.load(Ordering::Acquire) {
+            *ACTIVE_SLOTS.lock().expect("active slots") -= 1;
+            loop {
+                let mut active = ACTIVE_SLOTS.lock().expect("active slots");
+                if !DRAINING.load(Ordering::Acquire) {
+                    *active += 1;
+                    break;
+                }
+                if *active == 0 {
+                    eprintln!("caos-runnerd: drained");
+                    std::process::exit(0);
+                }
+                drop(active);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
         match poll(config) {
             Ok(Some(job)) => run_container(config, slot, &job),
             Ok(None) => {} // idle (or evicted, which we ignore): poll again
