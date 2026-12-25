@@ -100,13 +100,13 @@ thread).
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
 | Scans under the same lock as renewal, for `/metrics`, `/usage` and `/runner/pools` | `runner::metrics`, `runner::usage`, `runner::pools` | yes: a poisoned lock is taken anyway (`runner::lock`) | not verified (in memory) | none |
-| Evicting owners idle too long, with no job waiting. It runs on the thread that also expires lapsed leases | `runner::evict_long_idle_owners`, from `runner::spawn_sweeper` | **no**: a panic ends lease expiry | **no** (in memory) | none that injects a fault |
-| Log line when the ticket lease cannot be written | `compute::hold_lease` | **no**: a panic ends the renewer | **no**: the write blocks renewal | none |
+| Evicting idle owners, for a waiting job or for being idle too long. It runs on the thread that also expires lapsed leases | `runner::evict_idle_owners` and `runner::evict_long_idle_owners`, from `runner::sweeper_tick` | yes: a panic is caught, and the next pass runs | **no** (in memory) | `runner::tests::a_panicking_eviction_step_does_not_end_lease_expiry` (panic). Hang: none |
+| Log line when the ticket lease cannot be written | `compute::renew_lease` | yes: the write's error is ignored | **no**: the write blocks renewal | `compute::ticket_lease_tests::ticket_lease_survives_an_unwritable_stderr` (failing, Linux). Hang: none |
 
-That log line is the only optional work on the ticket lease. It panics only if
-Redis fails while stderr cannot be written, and the renewer has no
-`catch_unwind`. The `HELD` `OnceLock` means it is never restarted, so once the
-lease expires peer servers treat this server's pending tickets as `Gone`.
+That log line is the only optional work on the ticket lease. The renewer is
+started once (the `HELD` `OnceLock`) and never restarted: if its thread ended,
+peer servers would treat this server's pending tickets as `Gone` once the lease
+expired.
 
 ## Tickets
 
