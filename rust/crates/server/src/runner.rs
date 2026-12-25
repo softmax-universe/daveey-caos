@@ -4329,6 +4329,21 @@ mod tests {
         (tenure, rx)
     }
 
+    #[test]
+    fn a_panicking_eviction_step_does_not_end_lease_expiry() {
+        let mut st = keeping_state();
+        let first = park_generic(&mut st);
+        let (j1, _r1) = submit(&mut st, keyed("a"), "one");
+        let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+        st.jobs.remove(&j1);
+        settle_owner(&mut st, &tenure, true);
+        sweeper_tick(&mut st, |_| panic!("injected eviction panic"));
+        assert_eq!(st.owners.len(), 1);
+        st.owners.get_mut(&tenure).unwrap().lease_until = Instant::now() - Duration::from_secs(1);
+        sweeper_tick(&mut st, |_| panic!("injected eviction panic"));
+        assert!(st.owners.is_empty() && st.by_key.is_empty());
+    }
+
     /// A parked owner idle for less than `evict_after_idle` is not kicked by a
     /// job that arrives; the sweep evicts it for that job once it has been.
     #[test]
