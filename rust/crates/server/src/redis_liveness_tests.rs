@@ -67,11 +67,11 @@ fn redis_liveness_hung_cache_write_delays_the_result_by_one_timeout() {
 fn redis_liveness_full_trace_queue_does_not_block() {
     let fixture = Fixture::with_faults(|args| trace_write(args).then_some(Fault::Hangs));
     let began = Instant::now();
-    for _ in 0..5000 {
+    for event in 0..5000 {
         crate::status::started(&fixture.config, &fixture.request);
+        let waited = began.elapsed();
+        assert!(waited < REDIS_TIMEOUT, "event {event} waited: {waited:?}");
     }
-    let waited = began.elapsed();
-    assert!(waited < REDIS_TIMEOUT, "recording took {waited:?}");
 }
 
 /// Linux drops the SYNs sent to a listener whose accept queue is full, which is
