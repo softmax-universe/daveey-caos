@@ -2989,6 +2989,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // Read the base config blob for its uncompressed diff_ids.
     let cfg_url = format!("{push}/v2/{REGISTRY_REPO}/blobs/{config_digest}");
     let resp = minreq::get(&cfg_url)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
         .map_err(|e| format!("GET {cfg_url}: {e}"))?;
     if !(200..300).contains(&resp.status_code) {
