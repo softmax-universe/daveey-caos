@@ -493,6 +493,11 @@ resource "aws_launch_template" "machine" {
     }
   }
 
+  # The CPU of each minute for the alarm below; without it EC2 reports every five.
+  monitoring {
+    enabled = each.key == "runner"
+  }
+
   # Containers are one hop further away, so they cannot use the machine's role.
   metadata_options {
     http_tokens                 = "required"
@@ -580,6 +585,36 @@ resource "aws_cloudwatch_metric_alarm" "waiting_without_machine" {
   threshold           = 1
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_autoscaling_policy.more.arn]
+}
+
+# Heavy jobs fill the processor while slots are still free: then nothing waits, and the
+# alarms above stay quiet while every job gets slower.
+resource "aws_autoscaling_policy" "one_more" {
+  name                   = "cpu"
+  autoscaling_group_name = aws_autoscaling_group.runner.name
+  policy_type            = "StepScaling"
+  adjustment_type        = "ChangeInCapacity"
+  step_adjustment {
+    metric_interval_lower_bound = 0
+    scaling_adjustment          = 1
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "cpu" {
+  alarm_name        = "daveey-caos-runner-cpu"
+  alarm_description = "The container runners' processors are full."
+  namespace         = "AWS/EC2"
+  metric_name       = "CPUUtilization"
+  dimensions        = { AutoScalingGroupName = aws_autoscaling_group.runner.name }
+  statistic         = "Average"
+  # Early, because a new machine takes four minutes. Each minute has a value only with
+  # `monitoring` in the launch template.
+  period              = 60
+  evaluation_periods  = 2
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 65
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_autoscaling_policy.one_more.arn]
 }
 
 # The machines share a fixed set of runtimes out among them (prod/coglet-runner), so one
