@@ -5138,9 +5138,10 @@ mod registry_deadline_tests {
             filename: name.into(),
             oid: repo.write_blob(content).unwrap().detach(),
         };
+        let base = format!("docker://registry.invalid/base@sha256:{}", "a".repeat(64));
         let tree = gix::objs::Tree {
             entries: vec![
-                entry("base", "docker://registry.invalid/base:latest"),
+                entry("base", &base),
                 entry("config.json", "{}"),
             ],
         };
