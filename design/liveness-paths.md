@@ -3,7 +3,7 @@
 The audit behind [ENGINEERING.md, "Optional work stays off liveness
 paths"](../ENGINEERING.md#optional-work-stays-off-liveness-paths), for
 `rust/crates/server` only. It describes the code at commit
-`0ca7245d463c53b6c2c4a6b0d33c3235a464f34f`.
+`9ea53ecfb400688b469fbae9b6e081414bc653f7`.
 
 ## How to read it
 
@@ -43,7 +43,7 @@ and 815220db36a248028fdc79c13e9711cd (registry and skopeo deadlines).
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
 | Trace events. Queued to writer threads, dropped when the queue is full | `status::record`, `status::writer` | yes | yes | T-fail; T-trace, T-queue |
-| Log lines. `eprintln!` panics if stderr cannot be written. A request thread loses its job (`threads::Pool::work`); a sweeper, pruner or trace writer thread ends for good | every file | no | no: the write blocks, in places under a lock | none |
+| Log lines. `eprintln!` panics if stderr cannot be written. A request thread loses its job (`threads::Pool::work`); a sweeper, pruner or trace writer or `ticket-lease` renewer thread ends for good | every file | no | no: the write blocks, in places under a lock | none |
 
 ## Admitting a request
 
@@ -60,15 +60,17 @@ Every request that asks for work and names a reader key.
 
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
-| `requested`, `started`, `child` events | `compute::run_dispatch`, `compute::run_dispatch_inner`, `compute::resolve_promise` | yes | yes | T-fail; T-trace (`child`: none) |
+| `requested`, `started` events | `compute::run_dispatch`, `compute::run_dispatch_inner` | yes | yes | T-fail; T-trace |
+| `child` events, recorded before the run they name | `compute::resolve_promise`, `compute::ServerEvalHost::dispatch`, `compute::start_bundle` | yes | yes | none |
+| Work request counter, in memory | `compute::run_work_request_receipt` | yes (atomic) | yes | none |
 | Result cache reads, one before and one after claiming the flight | `compute::run_prepared_request`, `compute::claim_flight_after_miss` | yes, logged | delays, twice | none |
 | Image and layer memo reads | `compute::convert_git_image`, `compute::ensure_layer` | yes, **not logged** | delays, twice each, under a per-key lock | none |
 | Image and layer memo writes | the same two | yes, not logged (407ce22f) | delays, under the lock | none |
 | Removing the layer's temporary directory | `compute::build_layer_tar` | yes, **not logged** | not verified | none |
-| Pool accounting and queue-time histogram, in memory, under the rendezvous lock | `runner::poll`, `runner::claim` | not verified | not verified | none |
+| Pool accounting, queue-time histogram and usage counts, in memory, under the rendezvous lock | `runner::poll`, `runner::claim` | not verified | not verified | none |
 
-The registry requests and `skopeo copy` are not optional, but have no deadline
-on the commit above (815220db).
+The registry requests and `skopeo copy` are not optional. They have deadlines
+on the commit above (815220db, `compute::registry_deadline_tests`).
 
 ## Result delivery
 
@@ -89,14 +91,19 @@ fails too).
 ## Lease renewal
 
 `POST /runner/lease`, the sweeper thread (`runner::spawn_sweeper`), and the
-ticket owner's lease (`compute::hold_lease`).
+ticket owner's lease (`compute::hold_lease`, renewed by the `ticket-lease`
+thread).
 
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
 | Scans under the same lock as renewal, for `/metrics`, `/usage` and `/runner/pools` | `runner::metrics`, `runner::usage`, `runner::pools` | yes: a poisoned lock is taken anyway (`runner::lock`) | not verified (in memory) | none |
 | Evicting owners idle too long, with no job waiting. It runs on the thread that also expires lapsed leases | `runner::evict_long_idle_owners`, from `runner::spawn_sweeper` | **no**: a panic ends lease expiry | **no** (in memory) | none that injects a fault |
+| Log line when the ticket lease cannot be written | `compute::hold_lease` | **no**: a panic ends the renewer | **no**: the write blocks renewal | none |
 
-The ticket lease has no optional work beyond its log lines.
+That log line is the only optional work on the ticket lease. It panics only if
+Redis fails while stderr cannot be written, and the renewer has no
+`catch_unwind`. The `HELD` `OnceLock` means it is never restarted, so once the
+lease expires peer servers treat this server's pending tickets as `Gone`.
 
 ## Tickets
 
@@ -104,7 +111,8 @@ The ticket lease has no optional work beyond its log lines.
 
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
-| `requested`, `started`, `name`, `ended` events | `compute::start_work` | yes | yes | none (the same queue as above) |
+| `requested`, `started`, `name`, `ended` events; a bundle's `child` | `compute::start_work`, `compute::start_bundle` | yes | yes | none (the same queue as above) |
+| Storing the session's trace root, for an MCP call | `compute::session_trace_root`, from `mcp::record_call` | yes, logged | not verified | none |
 | Opening the session's trace: a **synchronous** read, once per session and server process | `status::session_call`, from `compute::start_work` and `mcp::record_call` | yes, logged | delays the run or the ticket: up to 1 s for the writers, then the read | none |
 
 ## A job's own trace calls
@@ -124,7 +132,9 @@ The job's worker waits for the answer to `POST /trace/child` and
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
 | Walk memo read and write | `compute::evaluate` | yes, **not logged** (write: 407ce22f) | delays | none |
-| Per-expression memo read and write | `eval_cache::get`, `eval_cache::put` | yes, logged | delays, for every expression on the walk | none |
+| Per-expression memo read and write | `eval_cache::get`, `eval_cache::put` | yes, logged | delays, for each expression on the walk that is not in this process's memory (`eval_cache::get` looks there first) | none |
+| `child` event for each run the walk dispatches | `compute::ServerEvalHost::dispatch` | yes | yes | none |
+| Evaluation time histogram, in memory | `compute::evaluate` | yes (atomics) | yes | none |
 | Grant record write | `secrets::record_grant` | yes, logged | delays | none |
 | Session trace of a top-level walk | `compute::evaluate` | yes | delays (`status::session_call`) | none |
 | Locator tree memo ref | `locator::resolve_root` | **no**: the request fails | **no**: no deadline on git | none |
@@ -157,11 +167,13 @@ fails a ref move.
 
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
-| Pruning old request and result refs, on its own thread. It takes ref locks that pushes and pins also take | `main::spawn_request_ref_pruner` | **no**: see below | not verified: no deadline on git | none |
+| Pruning old request and result refs, on its own thread. It takes ref locks that pushes and pins also take | `main::spawn_request_ref_pruner` | yes: it fails no request; see below | not verified: no deadline on git | none |
 | Removing a crash's temporary objects, before the server listens | `loose::sweep_temporaries` | yes, not logged | **no** | none (success only) |
 | `/metrics`' count of keys, from Redis | `secrets::metrics` | yes, logged | delays the scrape | none |
 
 The ref pruner ignores git's exit status and logs that it pruned. It also
 takes every old file under `refs/caos/req` and `refs/caos/res` for a ref, and
 git refuses a whole `update-ref --stdin` batch that names a `.lock` file. So
-one leftover lock stops all pruning.
+one leftover lock stops all pruning. No request fails, but refs then pile up,
+and `main::spawn_request_ref_pruner`'s comment records suite runs slowing as
+they did.
