@@ -517,8 +517,11 @@ async fn runner_only_refuses_a_head_the_backend_might_read_differently() {
     )
     .await;
     assert!(hidden.starts_with("HTTP/1.1 400"), "{hidden}");
-    let encoded =
-        one_request(&client, b"GET /object/%2e%2e/mcp HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    let encoded = one_request(
+        &client,
+        b"GET /object/%2e%2e/mcp HTTP/1.1\r\nHost: x\r\n\r\n",
+    )
+    .await;
     assert!(encoded.starts_with("HTTP/1.1 403"), "{encoded}");
     assert!(seen.lock().unwrap().is_empty(), "the backend was reached");
 }

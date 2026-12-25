@@ -201,8 +201,8 @@ Only a few images are nix-built here: the `flake-builder`
 (`caos-worker-flake-builder-docker`), the shared `runner`
 (`caos-worker-runner-docker`) and the `cargo` worker
 (`caos-worker-cargo-docker`) — each host-built and streamed. Every other std
-worker is a flake-built worker image (`std/bash`, `std/merge` — complete flakes
-in `std/`, imaged on demand by the flake-builder) or a
+worker is a flake-built worker image (`std/bash` — a complete flake
+in `std/`, imaged on demand by the flake-builder), a compiled worker baked onto a flake image (`std/merge` on `std/git-runtime`, by `std/image-with-worker`) or a
 `curry(caos-core/runner, worker1=<binary>)` over the runner —
 see `design/flake-images.md`.
 
@@ -314,7 +314,7 @@ match on the worker alongside the rest, and a worker, seeing its args at
    `/runner/poll`s (a runner's required args are name → oid pairs the
    ArgTree's top level must equal; most specific match wins, so a warm runner
    already running this image beats the generic `caos-runnerd`, which starts a
-   fresh container `/bin/caos runner --job=<json>`);
+   fresh container `/bin/caos runner --job=-` with the job's JSON on stdin);
 7. the runner posts back either the result, `"<type> <hash>"`, or a
    **promise**, `"promise <hash>"`: a map-then continuation the worker recorded
    instead of a value (see
@@ -821,6 +821,18 @@ parse arm and a case in each resolver. The worker `caos` has no host filesystem
 - `put <src-path> <cas-path>` (`caos`) — store an outside path into the CAS and
   record it at a `/cas` path. Files become blobs, directories trees; a symlink
   into the CAS reuses the recorded hash.
+- `put (--over=<hash> | --over:@=<cas-path>) <cas-path> (<tree-path> <src-path> | <tree-path> --rm) …`
+  (`caos`) — the tree `--over` names (a tree, or a commit's tree) with changes
+  laid over it, recorded at a `/cas` path. Each change replaces one path inside
+  the tree with a source (an outside path is stored; a `/cas` path is taken by
+  its recorded hash, a commit as a gitlink; `--object=<kind>:<hash>` names a
+  stored object by hash) or removes it with `--rm`. Only the trees on the
+  changed paths are read, and only new objects are sent. Prints the tree's hash.
+- `put-commit <cas-path> --tree… [--parent…]… --author=<ident> [--committer=<ident>]
+  (--message=<text> | --message-file=<file>)` (`caos`) — mint a commit from its
+  fields (a tree or parent as `=<hash>` or `:@=<cas-path>`; an ident is
+  `Name <email> <unix-seconds> <+hhmm>`), with the checks of `put-commit
+  <src-file> <cas-path>`, which takes the raw commit instead.
 - `curry [--unbind=<name> …] --base:<type>=<image> [--name=value | --name:@=path …]`
   (both clients) — bind some
   args to an image, printing a ref to the curried image. It's a small
@@ -830,12 +842,15 @@ parse arm and a case in each resolver. The worker `caos` has no host filesystem
   `base` entry) — so a request only ever carries a plain args tree. Currying
   flattens, so it's canonical. On `caos-cli`, path args are host paths to
   ingest.
-- `runner --job=<json>` (`caos`) — the container runner; see below.
+- `runner --job=-` (`caos`) — the container runner, job JSON on stdin; see below.
 
 ### `runner`
 
-`caos runner --job=<json>` runs jobs inside the container until an idle TTL
-passes (see `design/runner-protocol.md`). Per job:
+`caos runner --job=-` runs jobs inside the container until an idle TTL
+passes (see `design/runner-protocol.md`). It reads the first job's JSON from
+stdin, never from an argument: the job carries its secrets and bearer token,
+and a container's argv is visible to every user on the host through `ps`.
+(`--job=<json>` is still accepted, from an older runnerd.) Per job:
 
 1. **unpack** — fetch the request tree named by the job's `req` (it IS the
    ArgTree) and read its reserved `salt` entry (image and salt both ride inside

@@ -12,7 +12,7 @@
   # NOT RESIDENT, on purpose: this image declares no CAOS_RESIDENT, so a worker
   # on it exits with its job as a script on std/go does, and `w.Serve` is plain
   # `w.Main`. A resident worker is baked onto std/resident-runtime or
-  # std/llm-step-runtime instead.
+  # std/git-runtime instead.
   #
   # The environment is std/go's where a program can observe it: PATH, the CA
   # bundle (Go trusts nothing without it) and TMPDIR. The Go toolchain's
