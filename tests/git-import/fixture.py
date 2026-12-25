@@ -363,8 +363,9 @@ def main():
                 for path, data in zip(hidden, saved):
                     path.write_bytes(data)
             checks = git_commands.read_text()[len(commands):].splitlines()
-            assert checks == ["pack-objects", "index-pack"], checks
-            assert not list((odb / "caos-commit-checks").iterdir())
+            # The commit is checked in the server's own process: no git, no folder.
+            assert not checks, checks
+            assert not (odb / "caos-commit-checks").exists()
             # Gitlinks are separate histories: an absent target is allowed and
             # neither ordinary Git nor the object API uploads its commit.
             absent = "1" * 40

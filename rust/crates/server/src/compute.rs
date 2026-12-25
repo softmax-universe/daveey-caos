@@ -2563,10 +2563,28 @@ fn pin_result(config: &Config, arg_tree: &str, result: &str) -> Result<(), HttpE
         ));
     }
     let refname = format!("refs/caos/res/{arg_tree}");
+    // git would look the result up; a pin moved without git has to as well.
+    if !crate::refs::is_stored(&config.repo.to_thread_local(), hash) {
+        return Err(HttpError::new(
+            500,
+            format!("cannot pin result {hash}: it is not in the store"),
+        ));
+    }
     pin_result_in(&config.git_dir, &refname, hash)
 }
 
 fn pin_result_in(git_dir: &str, refname: &str, hash: &str) -> Result<(), HttpError> {
+    let pin = crate::refs::Update {
+        name: refname.to_string(),
+        new: crate::refs::Value::parse(hash).map_err(|e| HttpError::new(500, e))?,
+        expected: crate::refs::Expected::Any,
+    };
+    if let Ok(crate::ref_files::Outcome::Moved) =
+        crate::ref_files::move_refs(std::path::Path::new(git_dir), &[pin])
+    {
+        return Ok(());
+    }
+    // Anything else is git's to do, or to say what is wrong.
     const ATTEMPTS: usize = 8;
     let mut last_error = String::new();
     for attempt in 0..ATTEMPTS {

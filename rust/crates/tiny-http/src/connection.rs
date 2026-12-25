@@ -24,9 +24,15 @@ impl Listener {
 
     pub(crate) fn accept(&self) -> std::io::Result<(Connection, Option<SocketAddr>)> {
         match self {
-            Self::Tcp(l) => l
-                .accept()
-                .map(|(conn, addr)| (Connection::from(conn), Some(addr))),
+            Self::Tcp(l) => l.accept().map(|(conn, addr)| {
+                // CAOS PATCH: upstream leaves Nagle's algorithm on. An answer
+                // that does not fit the 1 KiB write buffer goes out in several
+                // writes, and the second then waits until the client confirms
+                // the first, which the client puts off for 40 ms.
+                // Only speed is lost if this fails.
+                let _ = conn.set_nodelay(true);
+                (Connection::from(conn), Some(addr))
+            }),
             #[cfg(unix)]
             Self::Unix(l) => l.accept().map(|(conn, _)| (Connection::from(conn), None)),
         }
@@ -190,5 +196,49 @@ impl std::fmt::Display for ListenAddr {
             #[cfg(unix)]
             Self::Unix(s) => std::fmt::Debug::fmt(s, f),
         }
+    }
+}
+
+// CAOS PATCH: the test of the change above.
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_longer_answer_does_not_wait_for_the_client_to_confirm_its_start() {
+        let server = crate::Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        std::thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let _ = request.respond(crate::Response::from_data(vec![b'x'; 3000]));
+            }
+        });
+        // On a connection that is kept open; the first answers of a new one are
+        // confirmed at once.
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut times: Vec<Duration> = (0..41)
+            .map(|_| {
+                let start = Instant::now();
+                stream
+                    .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                    .unwrap();
+                let mut answer = Vec::new();
+                while answer.iter().filter(|&&byte| byte == b'x').count() < 3000 {
+                    let mut part = [0; 4096];
+                    let read = stream.read(&mut part).unwrap();
+                    assert!(read > 0, "the server closed the connection");
+                    answer.extend_from_slice(&part[..read]);
+                }
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        assert!(
+            times[20] < Duration::from_millis(20),
+            "median {:?}",
+            times[20]
+        );
     }
 }
