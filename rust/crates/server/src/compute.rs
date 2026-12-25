@@ -2905,13 +2905,21 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // registry from an earlier convert — the tag is deterministic per ref, so a
     // resolvable manifest means the blobs are present. This makes the stock base a
     // once-per-registry cost, not once-per-convert.
-    let cached = minreq::get(&man_url)
+    let cached = match minreq::get(&man_url)
         .with_header("Accept", accept)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
-        .map(|r| (200..300).contains(&r.status_code))
-        .unwrap_or(false);
+    {
+        Ok(r) => (200..300).contains(&r.status_code),
+        // A silent registry fails here rather than after a pull into it.
+        Err(minreq::Error::IoError(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(format!("GET {man_url}: {e}"));
+        }
+        Err(_) => false,
+    };
     if !cached {
-        let status = Command::new("skopeo")
+        let mut skopeo = Command::new("skopeo");
+        skopeo
             .args([
                 "--insecure-policy",
                 "copy",
