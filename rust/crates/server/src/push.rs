@@ -214,11 +214,13 @@ pub(crate) fn endpoint(
 // The destination lock owns this scratch directory, including leftovers after
 // a crash. Only an index and path list are written: skip-worktree lets Git read
 // nested .gitignore blobs from the index without checking out source files.
+// `remove` is the final cleanup, passed in so a test can make it fail.
 fn ignored_files(
     destination: &str,
     git_dir: &str,
     commit: &str,
     directory: &std::path::Path,
+    remove: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
 ) -> Result<Vec<Vec<u8>>, HttpError> {
     use std::fs::{self, File};
     if directory.exists() {
