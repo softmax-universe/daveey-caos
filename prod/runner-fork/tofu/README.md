@@ -82,3 +82,24 @@ The server and the container runners must run the same one.
 The coglet runner follows cogora instead. Upload the binary as `cogorad/<commit>` to
 the bucket, write `<commit> <sha256>` to `/daveey-caos/cogorad-release`, and
 `systemctl restart coglet-runner` on the machine. Its coglets continue from Chaos.
+
+## The Macs
+
+The Mac mini and the MacBook Pro run the CAOS Runner app against the shared
+caosd-prod, and take the `host://daveey/darwin-arm64/...` jobs that Athena sends
+there. A runner asks one server for jobs, so they move **together with Athena**: a
+Mac that moves alone gets nothing, and Athena's Mac jobs then wait forever.
+
+1. Athena's workers can reach this server, and a container job and a Mac job from
+   there have passed.
+2. On each Mac, start a second runner beside the present one, with the ticket file of
+   this server and its own `CAOS_MACOS_WORK_ROOT`, `CAOS_MACOS_CACHE_ROOT` and
+   `CAOS_MACOS_CONTROL_SOCKET`. The lock file lies beside the cache root, so two can
+   run. Give it one slot, and run one job of each kind: xcode, gui, macbook and
+   iphone-paired. Not tried yet.
+3. Point Athena at this server. New jobs come here.
+4. When the old runner has no job, drain it from the app, stop it, and give the new
+   one all slots (mini: 6 xcode and 1 gui; MacBook: 1 macbook and 1 iphone-paired).
+
+Back: point Athena at caosd-prod again and start the old runner, whose settings stay
+where they are. The Macs get the server ticket only, never the redis or registry one.
