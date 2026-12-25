@@ -43,6 +43,22 @@ def wait_for(predicate):
     raise AssertionError("timed out")
 
 
+def config_and_hooks(repo):
+    """Name, mode and content of `config` and of everything under `hooks/`."""
+    hooks = repo / "hooks"
+    entries = {}
+    for path in [repo / "config", hooks, *sorted(hooks.rglob("*"))]:
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            content = os.readlink(path)
+        elif stat.S_ISREG(mode):
+            content = path.read_bytes()
+        else:
+            content = None
+        entries[str(path.relative_to(repo))] = (mode, content)
+    return entries
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve())
     cli = str(Path(sys.argv[2]).resolve()) if len(sys.argv) > 2 else None
