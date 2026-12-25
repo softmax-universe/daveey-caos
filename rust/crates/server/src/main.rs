@@ -1271,6 +1271,10 @@ fn sweep_request_refs(git_dir: &str, keep: Duration) -> Result<usize, String> {
             output.status
         ));
     }
+    // A warning from a successful run still reaches the log.
+    if !stderr.is_empty() {
+        eprintln!("caos-server: pruning request refs: {stderr}");
+    }
     Ok(count)
 }
 
