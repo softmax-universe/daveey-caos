@@ -370,6 +370,7 @@ attributed to the current job for a failure report.
 | eviction (`exit`) | the daemon is a cache of work, not a lease: it is told to leave, given a grace period, then killed. The next message wakes a new one |
 | daemon exits | the runner stops polling and the container exits; the server releases the key |
 | explicit stop op | the worker leaves its loop and exits normally; the full reset runs |
+| its host leaves (runnerd got `SIGUSR1`) | runnerd passes the signal on to its containers, and the runner tells the daemon to leave as soon as it has no job. Messages that wait go to another host |
 | lifetime cap | same as eviction; enforced by the runner, not trusted to the daemon |
 | container or host loss | the lease lapses; runnerd's `caos.runnerd.owner` reaping on restart removes the container |
 

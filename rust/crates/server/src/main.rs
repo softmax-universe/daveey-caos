@@ -259,6 +259,14 @@ fn main() {
 
     let addr = std::env::var("SERVER_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string());
     let git_dir = env_or("CAOS_GIT_DIR", DEFAULT_GIT_DIR);
+    match std::env::var("CAOS_ONLY_SERVER").as_deref() {
+        Ok("yes") => ref_files::only_server(),
+        Ok("no") | Ok("") | Err(std::env::VarError::NotPresent) => {}
+        Ok(_) | Err(_) => {
+            eprintln!("fatal: CAOS_ONLY_SERVER is \"yes\" or \"no\"");
+            std::process::exit(1);
+        }
+    }
 
     // This server's git settings live in ITS OWN ENVIRONMENT, never in the
     // repository's config (see `git_settings`). Several servers, of different
@@ -368,11 +376,10 @@ fn main() {
     // runner's poll parks for its whole TTL, and several top-level runs may be
     // in flight at once. Threads are cheap here: each mostly blocks (compute
     // fans out its own threads for parallel promise maps — see
-    // compute::resolve_promise).
+    // compute::resolve_promise), and threads::run uses them again.
     for request in server.incoming_requests() {
         let config = Arc::clone(&config);
-        let builder = std::thread::Builder::new().stack_size(compute::EVAL_STACK_BYTES);
-        threads::start(builder, move || {
+        threads::run(move || {
             if let Err(err) = handle(config, request) {
                 // Only reachable if writing the response itself fails.
                 eprintln!("failed to send response: {err}");

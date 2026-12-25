@@ -342,12 +342,13 @@ tickets where only the group's own role can read them, and set the token.
 narrowed to what a runner, its workers and git's helper call, plus `GET /usage`,
 which Cogora reads with this ticket ([Usage per key](../spec/usage.md)); the unit test
 `every_entry_is_a_route_the_server_has` pairs each with a route and lists the
-client-only routes that stay refused (`/mcp`, `/metrics`, `/runner/pools`,
-`/start`, `/wait`, `/result`, `/submit`, `/secrets/*`). `POST /git/import`, which
-`std/github` calls from a job, is let through only for a source under
-`https://github.com/`: the server makes that fetch from inside its own network,
-so the ticket's holder must not choose the host. The listener reads that body
-(16 KiB at most) before the server sees the request.
+client-only routes that stay refused (`/mcp`, `/metrics`, `/start`, `/wait`,
+`/result`, `/submit`, `/secrets/*`). `GET /runner/pools`, by which a machine of a
+group sees that it may leave, needs the runner token as well. `POST /git/import`
+and `/git/push`, which `std/github` calls from a job, are let through only for a
+repository under `https://github.com/`: the server makes those connections from
+inside its own network, so the ticket's holder must not choose the host. The
+listener reads their body (16 KiB at most) before the server sees the request.
 `transport.rs` drives a whole runner cycle through `Server::runner_only`. A path
 containing `%`, `\`, `..`, `//` or a control character is refused, as is a head
 that is not strictly CRLF-framed, so the filter and the server cannot read one

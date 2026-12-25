@@ -1,5 +1,6 @@
 //! `SIGUSR1`: runnerd takes no more jobs, finishes the one it has, and exits 0.
-//! `SIGUSR2` before that: it goes on taking jobs.
+//! `SIGUSR2` before that: it goes on taking jobs. It passes `SIGUSR1` on to its
+//! containers, because one with a resident worker ends only when it is told to.
 //!
 //! No `kill`, `sleep` or shell here: the image that the suite tests in has none. This
 //! program is runnerd's `docker` itself, which is why it has a `main` of its own.
@@ -15,12 +16,25 @@ const SIGUSR1: std::ffi::c_int = 10;
 const SIGUSR2: std::ffi::c_int = 12;
 /// Set for the `docker` of a runner: the file that gets a line for each finished job.
 const FINISHED: &str = "DRAIN_TEST_FINISHED";
+/// Set as well if the container has a resident worker: the file that is there once it
+/// has been told to end.
+const TOLD: &str = "DRAIN_TEST_TOLD";
 
 fn main() {
     if let Some(finished) = std::env::var_os(FINISHED) {
-        // The job is a container that takes two seconds.
-        if std::env::args().nth(1).as_deref() == Some("run") {
+        let told = std::env::var_os(TOLD).map(PathBuf::from);
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args[0] == "ps" && args.iter().any(|arg| arg == "status=running") {
+            println!("one\ntwo");
+        } else if let (Some(told), "kill") = (&told, args[0].as_str()) {
+            assert_eq!(args[1..], ["--signal", "USR1", "one", "two"]);
+            std::fs::write(told, "").unwrap();
+        } else if args[0] == "run" {
+            // The job is a container that takes two seconds.
             std::thread::sleep(Duration::from_secs(2));
+            while told.as_ref().is_some_and(|told| !told.exists()) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             let mut file = std::fs::File::options()
                 .create(true)
                 .append(true)
@@ -29,7 +43,8 @@ fn main() {
             writeln!(file, "done").unwrap();
         }
     } else if cfg!(target_os = "linux") {
-        a_draining_runner_finishes_its_job_and_takes_no_other();
+        a_draining_runner_finishes_its_job_and_takes_no_other(false);
+        a_draining_runner_finishes_its_job_and_takes_no_other(true);
         a_runner_that_need_not_drain_after_all_takes_jobs_again();
     }
 }
@@ -43,7 +58,7 @@ struct Runner {
     polls: mpsc::Receiver<()>,
 }
 
-fn start(name: &str) -> Runner {
+fn start(name: &str, resident: bool) -> Runner {
     let dir = std::env::temp_dir().join(format!("runnerd-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -75,7 +90,9 @@ fn start(name: &str) -> Runner {
         }
     });
 
+    let told = resident.then(|| (TOLD, dir.join("told")));
     let process = Command::new(env!("CARGO_BIN_EXE_runnerd"))
+        .envs(told)
         .env("CAOS_SERVER_URL", &url)
         .env("CAOS_DOCKER_BIN", std::env::current_exe().unwrap())
         .env(FINISHED, dir.join("finished"))
@@ -114,8 +131,8 @@ impl Drop for Runner {
     }
 }
 
-fn a_draining_runner_finishes_its_job_and_takes_no_other() {
-    let mut runner = start("drain");
+fn a_draining_runner_finishes_its_job_and_takes_no_other(resident: bool) {
+    let mut runner = start("drain", resident);
     runner.signal(SIGUSR1);
     let started = Instant::now();
     let status = loop {
@@ -134,7 +151,7 @@ fn a_draining_runner_finishes_its_job_and_takes_no_other() {
 }
 
 fn a_runner_that_need_not_drain_after_all_takes_jobs_again() {
-    let runner = start("resume");
+    let runner = start("resume", false);
     runner.signal(SIGUSR1);
     // Two signals that arrive together are handled in no useful order.
     std::thread::sleep(Duration::from_millis(500));

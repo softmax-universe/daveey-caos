@@ -54,6 +54,11 @@ endpoint unread, so the protocol need not be HTTP. A failed dial is a hangup
 on another machine uses it to reach its server's API, registry and redis
 (`prod/runner` in this repo).
 
+The tickets must come from `caos-iroh serve`. A job makes a request for every
+file it reads, so pinned connections share an iroh connection, 64 streams on
+each, instead of paying a handshake apiece. `dumbpipe listen-tcp` closes an
+iroh connection after its first stream, so it fits the gateway only.
+
 ## Limits
 
 Plain HTTP only. `Location:` headers and other URLs in responses are not
@@ -69,6 +74,6 @@ without a reply) are logged with the close reason. `IROH_VHOST_TRACE=1` adds a
 line per request with its byte count; `IROH_VHOST_RELAY_ONLY=1` drops the
 ticket's direct addresses, to test the path a remote listener is reached by.
 
-Each TCP connection gets its own iroh connection, because `dumbpipe
+Each TCP connection to the gateway gets its own iroh connection, because `dumbpipe
 listen-tcp` serves one stream per connection and then closes it. Only the
 endpoint (the slow part) is kept between requests.

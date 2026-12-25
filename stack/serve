@@ -48,6 +48,10 @@
 #   CAOS_CACHE_NAMESPACE      prefix for this stack's cache keys, so sharing a
 #                             redis does not mean sharing answers. Identifies
 #                             the BUILD: see server Config::cache_namespace.
+#   CAOS_ONLY_SERVER          "yes" when no other server ever uses this store: a
+#                             ref that a killed server was moving can then move
+#                             again at once, not after five minutes. Never for a
+#                             host whose dev stacks share its store.
 #   CAOS_TRACE_ROOT           a trace id the server hangs every top-level request
 #                             off (server Config::trace_root), so the OUTER job
 #                             that started this stack can watch it from the
@@ -334,6 +338,7 @@ start server env \
   CAOS_REV="${CAOS_REV:-}" \
   CAOS_RUNNER_TOKEN="${CAOS_RUNNER_TOKEN:-}" \
   CAOS_PENDING_TIMEOUT_SECS="${CAOS_PENDING_TIMEOUT_SECS:-900}" \
+  CAOS_ONLY_SERVER="${CAOS_ONLY_SERVER:-no}" \
   "$CAOS_STACK_BIN/server"
 ok=""
 # 30s in 0.1s steps. The server reads nothing in proportion to its store before
@@ -437,8 +442,8 @@ if [ "$CAOS_STACK_RUNNERD" = yes ]; then
 fi
 
 # --- caos-iroh: the same server, reachable by ticket -------------------------
-# A member like any other, so it shares the group's lifetime and its log, and
-# `caosd logs` shows the ticket it published.
+# A member like any other, so it shares the group's lifetime and its log. The log
+# says which FILE holds the ticket, never the ticket: whoever reads one gets in.
 #
 # It needs only `--to`, the server's HTTP port (already up, checked above):
 # every stream it accepts is a TCP connection to it, git included, which the
