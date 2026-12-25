@@ -2099,6 +2099,39 @@ sandbox = false''
         ];
       };
 
+      # Compute for the fork's own server, in two auto-scaling groups
+      # (prod/runner-fork/tofu): container runners and one Wasm coglet runner.
+      nixosConfigurations.runner-fork = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          "${nixpkgs}/nixos/modules/virtualisation/amazon-image.nix"
+          ./prod/runner-fork/configuration.nix
+          {
+            networking.hostName = "runner-fork";
+            caos.runner.runnerd = self.packages.x86_64-linux.runnerd;
+            caos.runner.irohVhost = self.packages.x86_64-linux.iroh-vhost;
+          }
+        ];
+      };
+      nixosConfigurations.coglet-runner-fork = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          "${nixpkgs}/nixos/modules/virtualisation/amazon-image.nix"
+          ./prod/coglet-runner/configuration.nix
+          ./prod/runner-fork/cache.nix
+          {
+            networking.hostName = "coglet-runner-fork";
+            caos.cogletRunner = {
+              name = "ec2";
+              cogora = "wss://cogora.nexus.softmax.com";
+              secretPrefix = "daveey-caos/coglet-runner";
+              releaseParameter = "/daveey-caos/cogorad-release";
+              bucket = "daveey-caos-767406518141";
+            };
+          }
+        ];
+      };
+
       # The nix runner: a runner-prod with `required-nix=true` and a persistent
       # data volume (prod/nix). One machine, not a fleet: its nix store is the
       # point.

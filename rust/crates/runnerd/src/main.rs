@@ -58,6 +58,7 @@
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -311,6 +312,29 @@ fn install_termination_handlers() {
     }
 }
 
+/// Set by `SIGUSR1`: take no more jobs, finish the ones that run, then exit 0.
+///
+/// A host that wants to go away must ask for this first. The server keeps a
+/// claimed job until its result comes, so a host that is removed with a job on it
+/// leaves that job, and every caller that waits for it, hanging.
+static DRAINING: AtomicBool = AtomicBool::new(false);
+
+fn install_drain_handler() {
+    extern "C" fn drain(_signum: std::ffi::c_int) {
+        DRAINING.store(true, Ordering::Release);
+    }
+    extern "C" {
+        fn signal(signum: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
+    }
+    #[cfg(target_os = "linux")]
+    const SIGUSR1: std::ffi::c_int = 10;
+    #[cfg(not(target_os = "linux"))]
+    const SIGUSR1: std::ffi::c_int = 30;
+    unsafe {
+        signal(SIGUSR1, drain);
+    }
+}
+
 /// Resolve the server URL's host to an ADDRESS, once, and hand that on.
 ///
 /// A name costs about a second per lookup inside a worker's netns — the
@@ -416,6 +440,7 @@ fn main() {
     let server_url = resolve_server_url(&raw_server_url, backend);
 
     install_termination_handlers();
+    install_drain_handler();
     let required = required_args(&env_or("CAOS_RUNNER_REQUIRE", ""));
     let volumes = grants_volumes(&required);
     let config = Arc::new(Config {
@@ -461,6 +486,10 @@ fn main() {
         threads.push(std::thread::spawn(move || slot_loop(&config, slot)));
     }
     slot_loop(&config, 0);
+    for thread in threads {
+        let _ = thread.join();
+    }
+    eprintln!("caos-runnerd: drained");
 }
 
 /// Does this image ASK for the engine socket (`SOCKET_GRANT_ENV` in its config
@@ -555,8 +584,10 @@ fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
 /// One slot: poll for a job, run its container, wait for the container to die,
 /// poll again. The container (a warm runner) may serve many jobs before dying;
 /// this slot stays parked on `wait` the whole time — one poll per slot lineage.
+/// Returns once the process is [`DRAINING`]: a poll that is already parked may
+/// still bring a job, which is run like any other, so this takes up to a poll's TTL.
 fn slot_loop(config: &Config, slot: u32) {
-    loop {
+    while !DRAINING.load(Ordering::Acquire) {
         match poll(config) {
             Ok(Some(job)) => run_container(config, slot, &job),
             Ok(None) => {} // idle (or evicted, which we ignore): poll again

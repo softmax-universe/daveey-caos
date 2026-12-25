@@ -9,6 +9,8 @@ A machine here is a **role**, named `<daemon>-<environment>`, defined as a
 | `watchdog-prod` | `watchdog/configuration.nix` | `caos-watchdog`: probes caosd-prod, responds to its Datadog alerts |
 | `runner-prod` | `runner/configuration.nix` | `caos-runnerd` on another machine, reaching caosd-prod by iroh |
 | `caosd-fork` | `caosd-fork/configuration.nix` | this fork's own server: the same stack with nothing of production's |
+| `runner-fork` | `runner-fork/configuration.nix` | runner-prod for the fork's own server, in a group that follows the queue |
+| `coglet-runner-fork` | `coglet-runner/configuration.nix` | `cogorad runtime`: Wasm coglets on the fork's own server |
 | `nix-prod` | `nix/configuration.nix` | runner-prod with `required-nix=true` and a persistent data volume: the only runner for test stacks and flake builds |
 
 All import `base.nix`: the EC2 base (SSM shell, amazon-init off, the dhcpcd
@@ -292,6 +294,8 @@ slots. It needs what "What the machine needs first" lists, and is deployed with
 ```sh
 nix run github:softmax-universe/daveey-caos/<rev>#deploy-caosd-fork
 ```
+
+Its runner machines are two auto-scaling groups: [runner-fork/tofu](runner-fork/tofu/README.md).
 
 If its data volume is a copy of another server's, remove the other server's
 identity before the first start, with `caosd` stopped. Otherwise both answer to

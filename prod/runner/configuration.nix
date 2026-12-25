@@ -57,8 +57,14 @@ let
     ${cfg.runnerd}/bin/runnerd &
     runner=$!
     trap 'kill "$gateway" "$runner" 2>/dev/null; wait; exit 0' TERM INT
+    # Take no more jobs and exit once the running ones are done (runnerd, DRAINING).
+    trap 'kill -USR1 "$runner"' USR1
     status=0
-    wait -n || status=$?
+    # A trap ends `wait` too, so only a member that is gone counts.
+    while kill -0 "$gateway" 2>/dev/null && kill -0 "$runner" 2>/dev/null; do
+      status=0
+      wait -n || status=$?
+    done
     echo "caos-runner: a member exited ($status); taking the container down" >&2
     exit 1
   '';
@@ -139,6 +145,11 @@ in
       type = lib.types.package;
       description = "The iroh-vhost build whose `pin` reaches the server's services.";
     };
+    ticketPrefix = lib.mkOption {
+      type = lib.types.str;
+      default = "caos/runner-ticket";
+      description = "Where Secrets Manager has the three tickets: `<prefix>/<server|registry|redis>`. They decide which server this host works for.";
+    };
     slots = lib.mkOption {
       type = lib.types.ints.positive;
       default = 8;
@@ -168,7 +179,7 @@ in
     # The tickets, from `caosd runner-ticket <service>` on the server, put in
     # Secrets Manager by hand once (prod/README.md).
     caos.secrets = lib.listToAttrs (
-      map (s: lib.nameValuePair "runner-ticket-${s}" { secretId = "caos/runner-ticket/${s}"; }) services
+      map (s: lib.nameValuePair "runner-ticket-${s}" { secretId = "${cfg.ticketPrefix}/${s}"; }) services
     );
 
     # EVERY RUNNER HOST IS NAMED runner-prod (one config), so the agent must
@@ -177,7 +188,7 @@ in
     # written before it starts; `role:runner-prod` still groups them.
     services.datadog-agent.hostname = lib.mkForce null;
     services.datadog-agent.extraConfig.hostname_file = "/run/caos-instance-id";
-    systemd.services.caos-instance-id = {
+    systemd.services.caos-instance-id = lib.mkIf config.caos.datadog.enable {
       description = "Write this instance's EC2 id for the Datadog agent's hostname";
       wantedBy = [ "multi-user.target" ];
       before = [ "datadog-agent.service" ];
@@ -201,7 +212,9 @@ in
           '${cfg.namePrefix}' "$(cut -c3-10 /run/caos-instance-id)" > /run/caos-instance-tags
       '';
     };
-    systemd.services.datadog-agent.serviceConfig.EnvironmentFile = "/run/caos-instance-tags";
+    systemd.services.datadog-agent = lib.mkIf config.caos.datadog.enable {
+      serviceConfig.EnvironmentFile = "/run/caos-instance-tags";
+    };
     caos.datadog.dynamicName = true;
 
     caos.datadog.units = [

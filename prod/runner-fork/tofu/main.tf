@@ -1,0 +1,460 @@
+# The runner machines of the fork's own server, daveey-caos: an auto-scaling group of
+# container runners and one of a single Wasm coglet runner. The server itself is made
+# by prod/caosd-fork/create.sh and only looked up here. README.md says how to use this.
+#
+# Modelled on production's, metta devops/tf/caos/runner.tf.
+
+terraform {
+  required_version = ">= 1.8"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+  # Bucket and region come from the command line (README.md).
+  backend "s3" {
+    key          = "daveey-caos/runners.tfstate"
+    use_lockfile = true
+  }
+}
+
+provider "aws" {
+  region              = "us-west-2"
+  allowed_account_ids = ["767406518141"]
+  default_tags {
+    tags = { Project = "daveey-caos" }
+  }
+}
+
+variable "server_instance_id" {
+  description = "The server. The runners go into its subnet."
+  type        = string
+  default     = "i-093ff6b882c6588f6"
+}
+
+variable "server_role" {
+  description = "Its instance role, which reports the queue, fills the nix cache and writes the tickets."
+  type        = string
+  default     = "caosd-fork"
+}
+
+variable "runner_min" {
+  description = "Container runners that are always there."
+  type        = number
+  default     = 0
+}
+
+variable "runner_max" {
+  description = "The most container runners at once. This bounds the cost."
+  type        = number
+  default     = 3
+}
+
+variable "runner_instance_type" {
+  description = "8 slots each (prod/runner/configuration.nix), as in production."
+  type        = string
+  default     = "m7i.4xlarge"
+}
+
+variable "coglet_runner_count" {
+  description = "0 or 1. One name and secret id is one runtime, so never more (prod/coglet-runner)."
+  type        = number
+  default     = 0
+  validation {
+    condition     = contains([0, 1], var.coglet_runner_count)
+    error_message = "A second coglet runner needs a name, a secret id and a group of its own."
+  }
+}
+
+variable "coglet_runner_instance_type" {
+  description = "Not a burstable type: a step that gets no CPU for 2 s faults its coglet."
+  type        = string
+  default     = "m7i.large"
+}
+
+data "aws_region" "current" {}
+data "aws_caller_identity" "current" {}
+data "aws_instance" "server" { instance_id = var.server_instance_id }
+data "aws_subnet" "server" { id = data.aws_instance.server.subnet_id }
+
+data "aws_ami" "nixos" {
+  owners      = ["427812963091"] # NixOS's own
+  most_recent = true
+  filter {
+    name   = "name"
+    values = ["nixos/26.*"]
+  }
+  filter {
+    name   = "architecture"
+    values = ["x86_64"]
+  }
+}
+
+locals {
+  region  = data.aws_region.current.region
+  account = data.aws_caller_identity.current.account_id
+}
+
+# --- what the machines read -------------------------------------------------------
+
+# The nix cache, and the cogorad binaries below `cogorad/`.
+resource "aws_s3_bucket" "store" {
+  bucket = "daveey-caos-${local.account}"
+}
+
+resource "aws_s3_bucket_public_access_block" "store" {
+  bucket                  = aws_s3_bucket.store.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+# Created empty. The values are written by hand once and never enter the state.
+resource "aws_secretsmanager_secret" "runner_ticket" {
+  for_each    = toset(["server", "registry", "redis"])
+  name        = "daveey-caos/runner-ticket/${each.key}"
+  description = "Iroh ticket to daveey-caos's ${each.key}. Container runners only."
+}
+
+resource "aws_secretsmanager_secret" "coglet_runner" {
+  for_each = {
+    ticket       = "Iroh ticket (caos://...) to daveey-caos's server."
+    runtime-id   = "The runtime's secret id. Who has it can read and change its coglets."
+    cogora-token = "COGORA_TOKEN of the runtime."
+  }
+  name        = "daveey-caos/coglet-runner/${each.key}"
+  description = each.value
+}
+
+resource "aws_secretsmanager_secret" "nix_cache_signing_key" {
+  name        = "daveey-caos/nix-cache-signing-key"
+  description = "Signs what the server puts into the nix cache. The public half is in prod/runner-fork/cache.nix."
+}
+
+# The revisions that a new machine boots. A runner of another revision than the server
+# may not speak its protocol.
+resource "aws_ssm_parameter" "deployed_revision" {
+  name        = "/daveey-caos/deployed-revision"
+  description = "The commit of softmax-universe/daveey-caos that the server and its runners run."
+  type        = "String"
+  value       = "unset"
+  lifecycle { ignore_changes = [value] }
+}
+
+resource "aws_ssm_parameter" "cogorad_release" {
+  name        = "/daveey-caos/cogorad-release"
+  description = "'<cogora commit> <sha256 of the binary>' that the coglet runner runs."
+  type        = "String"
+  value       = "unset"
+  lifecycle { ignore_changes = [value] }
+}
+
+# --- roles ------------------------------------------------------------------------
+
+data "aws_iam_policy_document" "ec2" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["ec2.amazonaws.com"]
+    }
+  }
+}
+
+locals {
+  kinds = {
+    runner = {
+      secrets    = [for s in aws_secretsmanager_secret.runner_ticket : s.arn]
+      parameters = [aws_ssm_parameter.deployed_revision.arn]
+    }
+    coglet-runner = {
+      secrets    = [for s in aws_secretsmanager_secret.coglet_runner : s.arn]
+      parameters = [aws_ssm_parameter.deployed_revision.arn, aws_ssm_parameter.cogorad_release.arn]
+    }
+  }
+}
+
+resource "aws_iam_role" "machine" {
+  for_each           = local.kinds
+  name               = "daveey-caos-${each.key}"
+  assume_role_policy = data.aws_iam_policy_document.ec2.json
+}
+
+resource "aws_iam_instance_profile" "machine" {
+  for_each = local.kinds
+  name     = "daveey-caos-${each.key}"
+  role     = aws_iam_role.machine[each.key].name
+}
+
+resource "aws_iam_role_policy_attachment" "shell" {
+  for_each   = local.kinds
+  role       = aws_iam_role.machine[each.key].name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+data "aws_iam_policy_document" "machine" {
+  for_each = local.kinds
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = each.value.secrets
+  }
+  statement {
+    actions   = ["ssm:GetParameter"]
+    resources = each.value.parameters
+  }
+  statement {
+    actions   = ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"]
+    resources = [aws_s3_bucket.store.arn, "${aws_s3_bucket.store.arn}/*"]
+  }
+  # A machine that is idle, or never became a runner, removes itself.
+  statement {
+    actions   = ["autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeAutoScalingGroups"]
+    resources = ["*"]
+  }
+  statement {
+    actions   = ["autoscaling:TerminateInstanceInAutoScalingGroup"]
+    resources = ["arn:aws:autoscaling:${local.region}:${local.account}:autoScalingGroup:*:autoScalingGroupName/daveey-caos-${each.key}"]
+  }
+}
+
+resource "aws_iam_role_policy" "machine" {
+  for_each = local.kinds
+  name     = "daveey-caos-${each.key}"
+  role     = aws_iam_role.machine[each.key].id
+  policy   = data.aws_iam_policy_document.machine[each.key].json
+}
+
+data "aws_iam_policy_document" "server" {
+  statement {
+    actions   = ["cloudwatch:PutMetricData"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "cloudwatch:namespace"
+      values   = ["daveey-caos"]
+    }
+  }
+  statement {
+    actions   = ["secretsmanager:PutSecretValue"]
+    resources = concat([for s in aws_secretsmanager_secret.runner_ticket : s.arn], [aws_secretsmanager_secret.coglet_runner["ticket"].arn])
+  }
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.nix_cache_signing_key.arn]
+  }
+  statement {
+    actions   = ["s3:GetObject", "s3:PutObject", "s3:ListBucket", "s3:GetBucketLocation"]
+    resources = [aws_s3_bucket.store.arn, "${aws_s3_bucket.store.arn}/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "server" {
+  name   = "daveey-caos-runners"
+  role   = var.server_role
+  policy = data.aws_iam_policy_document.server.json
+}
+
+# --- machines ---------------------------------------------------------------------
+
+# One group per kind, so that access to the server can be given to one of them alone.
+resource "aws_security_group" "machine" {
+  for_each    = local.kinds
+  name        = "daveey-caos-${each.key}"
+  description = "Nothing comes in; shell through SSM"
+  vpc_id      = data.aws_subnet.server.vpc_id
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+locals {
+  # Made once at setup (README.md). Without it a machine builds its system itself.
+  cache_key = fileexists("${path.module}/../nix-cache.pub") ? trimspace(file("${path.module}/../nix-cache.pub")) : ""
+
+  # First boot from a bare NixOS image: 30 s later a timer switches the machine to its
+  # role. A timer and not a unit, because `nixos-rebuild switch` inside the switch that
+  # waits for it would deadlock. The role has none of this, so it runs once.
+  #
+  # Production's has no `caos-give-up`. With it a container runner that cannot join is not
+  # paid for longer than half an hour; while jobs wait, the alarm asks for another. The
+  # coglet runner is replaced instead, because its group must have one.
+  boot = { for kind, role in { runner = "runner-fork", coglet-runner = "coglet-runner-fork" } : kind => <<-EOT
+    { config, modulesPath, pkgs, ... }:
+    {
+      imports = [ "$${modulesPath}/virtualisation/amazon-image.nix" ];
+      networking.hostName = "${role}";
+      services.amazon-ssm-agent.enable = true;
+      nix.settings.experimental-features = [ "nix-command" "flakes" ];
+      environment.systemPackages = [ pkgs.git ];
+      systemd.timers.caos-join = {
+        wantedBy = [ "timers.target" ];
+        timerConfig.OnActiveSec = "30s";
+      };
+      systemd.services.caos-join = {
+        path = [ config.system.build.nixos-rebuild pkgs.git config.nix.package pkgs.awscli2 ];
+        serviceConfig = {
+          Type = "oneshot";
+          Restart = "on-failure";
+          RestartSec = "30s";
+        };
+        script = ''
+          rev=$(aws ssm get-parameter --region ${local.region} \
+            --name ${aws_ssm_parameter.deployed_revision.name} --query Parameter.Value --output text)
+          nixos-rebuild switch --refresh --flake "github:softmax-universe/daveey-caos/$rev#${role}" \
+            --option extra-substituters 's3://${aws_s3_bucket.store.bucket}?region=${local.region}' \
+            --option extra-trusted-public-keys "${local.cache_key}"
+        '';
+      };
+      systemd.timers.caos-give-up = {
+        wantedBy = [ "timers.target" ];
+        timerConfig.OnActiveSec = "30min";
+      };
+      systemd.services.caos-give-up = {
+        path = [ pkgs.awscli2 pkgs.curl ];
+        script = ''
+          token=$(curl -sf -X PUT http://169.254.169.254/latest/api/token \
+            -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
+          me=$(curl -sf -H "X-aws-ec2-metadata-token: $token" \
+            http://169.254.169.254/latest/meta-data/instance-id)
+          aws autoscaling terminate-instance-in-auto-scaling-group --region ${local.region} \
+            --instance-id "$me" ${kind == "runner" ? "--should-decrement-desired-capacity" : "--no-should-decrement-desired-capacity"}
+        '';
+      };
+      system.stateVersion = "25.11";
+    }
+  EOT
+  }
+  size = {
+    runner        = { type = var.runner_instance_type, disk = 200 }
+    coglet-runner = { type = var.coglet_runner_instance_type, disk = 30 }
+  }
+}
+
+resource "aws_launch_template" "machine" {
+  for_each               = local.kinds
+  name                   = "daveey-caos-${each.key}"
+  image_id               = data.aws_ami.nixos.id
+  instance_type          = local.size[each.key].type
+  user_data              = base64encode(local.boot[each.key])
+  update_default_version = true
+
+  iam_instance_profile {
+    arn = aws_iam_instance_profile.machine[each.key].arn
+  }
+
+  # A public address for going out only: the VPC has no NAT gateway.
+  network_interfaces {
+    associate_public_ip_address = true
+    security_groups             = [aws_security_group.machine[each.key].id]
+  }
+
+  block_device_mappings {
+    device_name = data.aws_ami.nixos.root_device_name
+    ebs {
+      volume_size           = local.size[each.key].disk
+      volume_type           = "gp3"
+      encrypted             = true
+      delete_on_termination = true
+    }
+  }
+
+  # /dev/kvm for the workers that ask for it, as in production.
+  dynamic "cpu_options" {
+    for_each = each.key == "runner" ? [1] : []
+    content {
+      nested_virtualization = "enabled"
+    }
+  }
+
+  # Containers are one hop further away, so they cannot use the machine's role.
+  metadata_options {
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }
+
+  tag_specifications {
+    resource_type = "instance"
+    tags          = { Name = "daveey-caos-${each.key}" }
+  }
+  tag_specifications {
+    resource_type = "volume"
+    tags          = { Name = "daveey-caos-${each.key}" }
+  }
+}
+
+resource "aws_autoscaling_group" "runner" {
+  name                = "daveey-caos-runner"
+  min_size            = var.runner_min
+  max_size            = var.runner_max
+  vpc_zone_identifier = [data.aws_subnet.server.id]
+
+  # Only the machine itself knows whether it has a job (prod/runner-fork).
+  protect_from_scale_in = true
+  suspended_processes   = ["AZRebalance"]
+
+  # About how long a machine takes until it runs jobs.
+  default_instance_warmup = 360
+
+  enabled_metrics = ["GroupInServiceInstances", "GroupDesiredCapacity"]
+
+  launch_template {
+    id      = aws_launch_template.machine["runner"].id
+    version = "$Latest"
+  }
+
+  # The alarm and the machines change it.
+  lifecycle { ignore_changes = [desired_capacity] }
+}
+
+resource "aws_autoscaling_policy" "more" {
+  name                   = "waiting-jobs"
+  autoscaling_group_name = aws_autoscaling_group.runner.name
+  policy_type            = "StepScaling"
+  adjustment_type        = "ChangeInCapacity"
+
+  # One machine has 8 slots.
+  step_adjustment {
+    metric_interval_lower_bound = 0
+    metric_interval_upper_bound = 8
+    scaling_adjustment          = 1
+  }
+  step_adjustment {
+    metric_interval_lower_bound = 8
+    scaling_adjustment          = 2
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "waiting" {
+  alarm_name          = "daveey-caos-waiting-jobs"
+  alarm_description   = "Container jobs have waited for a slot for two minutes."
+  namespace           = "daveey-caos"
+  metric_name         = "WaitingJobs"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 2
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 1
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_autoscaling_policy.more.arn]
+}
+
+# It replaces a dead machine and does nothing else. The new one has the same name and
+# secret id and finds its coglets in Chaos.
+resource "aws_autoscaling_group" "coglet_runner" {
+  name                = "daveey-caos-coglet-runner"
+  min_size            = var.coglet_runner_count
+  max_size            = var.coglet_runner_count
+  desired_capacity    = var.coglet_runner_count
+  vpc_zone_identifier = [data.aws_subnet.server.id]
+  enabled_metrics     = ["GroupInServiceInstances"]
+
+  launch_template {
+    id      = aws_launch_template.machine["coglet-runner"].id
+    version = "$Latest"
+  }
+}
