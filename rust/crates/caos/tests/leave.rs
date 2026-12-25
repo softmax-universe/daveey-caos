@@ -25,6 +25,15 @@ extern "C" {
 
 fn main() {
     if let Some(caos) = std::env::var_os(CAOS) {
+        // Its runner waits for the signal, which must not keep it from the worker's
+        // own programs.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let blocked = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigBlk:"))
+            .unwrap();
+        let blocked = u64::from_str_radix(blocked.trim(), 16).unwrap();
+        assert_eq!(blocked & (1 << (SIGUSR1 - 1)), 0, "SIGUSR1 is blocked");
         // Done with its job, whose outcome does not matter here.
         let next = Command::new(caos)
             .args(["next", "--error", "none"])

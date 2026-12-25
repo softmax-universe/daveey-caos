@@ -255,32 +255,47 @@ impl Leave {
 /// that a poll under way still brings is run.
 static HOST_LEAVES: AtomicBool = AtomicBool::new(false);
 
-/// Sets [`HOST_LEAVES`] from a thread that waits for the signal, which is blocked
-/// everywhere else. A handler would interrupt a poll under way, and the job that the
-/// server gives as its answer would be lost. To be called before any other thread
-/// starts. `Command` unblocks all signals for the worker.
+/// As large as glibc's and musl's, 1024 bits.
 #[cfg(target_os = "linux")]
-fn watch_for_leave() -> Result<(), String> {
-    // As large as glibc's and musl's, 1024 bits.
-    #[repr(C)]
-    struct SigSet([u64; 16]);
+#[repr(C)]
+struct SigSet([u64; 16]);
+
+/// Block `SIGUSR1` for this thread and those it starts, or stop that. Fit for a
+/// `pre_exec`.
+#[cfg(target_os = "linux")]
+fn block_leave(blocked: bool) -> Result<SigSet, i32> {
     extern "C" {
         fn sigemptyset(set: *mut SigSet) -> i32;
         fn sigaddset(set: *mut SigSet, signum: i32) -> i32;
         fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
-        fn sigwait(set: *const SigSet, signum: *mut i32) -> i32;
     }
     const SIG_BLOCK: i32 = 0;
+    const SIG_UNBLOCK: i32 = 1;
     const SIGUSR1: i32 = 10;
+    let how = if blocked { SIG_BLOCK } else { SIG_UNBLOCK };
     let mut set = SigSet([0; 16]);
-    let blocked = unsafe {
+    let error = unsafe {
         sigemptyset(&mut set);
         sigaddset(&mut set, SIGUSR1);
-        pthread_sigmask(SIG_BLOCK, &set, std::ptr::null_mut())
+        pthread_sigmask(how, &set, std::ptr::null_mut())
     };
-    if blocked != 0 {
-        return Err(format!("blocking SIGUSR1: error {blocked}"));
+    if error == 0 {
+        Ok(set)
+    } else {
+        Err(error)
     }
+}
+
+/// Sets [`HOST_LEAVES`] from a thread that waits for the signal, which is blocked
+/// everywhere else. A handler would interrupt a poll under way, and the job that the
+/// server gives as its answer would be lost. To be called before any other thread
+/// starts. The worker would inherit the block, so `spawn_worker` ends it there.
+#[cfg(target_os = "linux")]
+fn watch_for_leave() -> Result<(), String> {
+    extern "C" {
+        fn sigwait(set: *const SigSet, signum: *mut i32) -> i32;
+    }
+    let set = block_leave(true).map_err(|error| format!("blocking SIGUSR1: error {error}"))?;
     std::thread::spawn(move || {
         let mut signum = 0;
         while unsafe { sigwait(&set, &mut signum) } != 0 {}
@@ -731,6 +746,8 @@ impl Runner {
                 if new_session {
                     setsid();
                 }
+                #[cfg(target_os = "linux")]
+                block_leave(false).map_err(std::io::Error::from_raw_os_error)?;
                 if root && drop_privileges(uid, gid) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
