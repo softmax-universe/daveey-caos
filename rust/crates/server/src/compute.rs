@@ -47,6 +47,9 @@ const REGISTRY_REPO: &str = "caos";
 #[cfg(test)]
 #[path = "native_identity_tests.rs"]
 mod native_identity_tests;
+#[cfg(test)]
+#[path = "redis_liveness_tests.rs"]
+mod redis_liveness_tests;
 
 /// Prefix marking the `image` parameter as an ordinary docker reference rather
 /// than one of our git images (the default).
