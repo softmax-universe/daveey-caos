@@ -2057,13 +2057,21 @@ fn spawn_sweeper() {
     STARTED.call_once(|| {
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_secs(1));
-            let mut st = lock();
-            sweep(&mut st, Instant::now());
-            sweep_silent(&mut st, Instant::now());
-            evict_idle_owners(&mut st);
-            evict_long_idle_owners(&mut st, Instant::now());
+            sweeper_tick(&mut lock(), |st| {
+                evict_idle_owners(st);
+                evict_long_idle_owners(st, Instant::now());
+            });
         });
     });
+}
+
+/// One pass of the sweeper. Eviction is optional work on the thread that expires
+/// leases, so a panic in `evict` ends that pass's evictions, not the thread.
+fn sweeper_tick(st: &mut State, evict: impl FnOnce(&mut State)) {
+    sweep(st, Instant::now());
+    sweep_silent(st, Instant::now());
+    // The panic hook has already logged it.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evict(st)));
 }
 
 /// `POST /runner/lease` — an owner's runner renewing its lease (or, with
@@ -4319,6 +4327,21 @@ mod tests {
         let (parked, rx) = nix_owner_polls(st, &tenure, instance);
         assert!(parked);
         (tenure, rx)
+    }
+
+    #[test]
+    fn a_panicking_eviction_step_does_not_end_lease_expiry() {
+        let mut st = keeping_state();
+        let first = park_generic(&mut st);
+        let (j1, _r1) = submit(&mut st, keyed("a"), "one");
+        let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+        st.jobs.remove(&j1);
+        settle_owner(&mut st, &tenure, true);
+        sweeper_tick(&mut st, |_| panic!("injected eviction panic"));
+        assert_eq!(st.owners.len(), 1);
+        st.owners.get_mut(&tenure).unwrap().lease_until = Instant::now() - Duration::from_secs(1);
+        sweeper_tick(&mut st, |_| panic!("injected eviction panic"));
+        assert!(st.owners.is_empty() && st.by_key.is_empty());
     }
 
     /// A parked owner idle for less than `evict_after_idle` is not kicked by a
