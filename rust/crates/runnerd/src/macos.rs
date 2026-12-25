@@ -4751,7 +4751,7 @@ mod tests {
             ],
         );
         let mut v1_msg = Vec::new();
-        v1_msg.extend_from_slice(b"caos-host-auth-v1\0host://darwin-arm64/macbook\01800000120\0");
+        v1_msg.extend_from_slice(b"caos-host-auth-v1\0host://darwin-arm64/macbook\x001800000120\0");
         v1_msg.extend_from_slice(&unsigned_body);
         let v1_sig = hex_of(&hmac_sha256(&key, &v1_msg));
         let auth_oid = put_blob(&mut store, format!("v1:{dl}:{v1_sig}").as_bytes());
