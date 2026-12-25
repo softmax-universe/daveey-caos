@@ -3862,23 +3862,27 @@ fn hold_lease(config: &Config) {
     static HELD: OnceLock<()> = OnceLock::new();
     HELD.get_or_init(|| {
         let addr = config.redis_addr.clone();
-        let renew = |addr: &str| {
-            let key = lease_key(server_instance());
-            if let Err(e) = cache_set_ex(addr, &key, "1", TICKET_LEASE_SECS) {
-                eprintln!("ticket lease {key}: {e}");
-            }
-        };
-        renew(&addr);
+        renew_lease(&addr);
         let spawned = std::thread::Builder::new()
             .name("ticket-lease".to_string())
             .spawn(move || loop {
                 std::thread::sleep(TICKET_LEASE_RENEW);
-                renew(&addr);
+                renew_lease(&addr);
             });
         if let Err(e) = spawned {
             eprintln!("ticket lease: cannot start its renewer: {e}");
         }
     });
+}
+
+/// Set this server's lease once. A failure is logged with `writeln!`, not
+/// `eprintln!`, which panics if stderr cannot be written and would end the
+/// renewer for good.
+fn renew_lease(addr: &str) {
+    let key = lease_key(server_instance());
+    if let Err(e) = cache_set_ex(addr, &key, "1", TICKET_LEASE_SECS) {
+        let _ = writeln!(std::io::stderr(), "ticket lease {key}: {e}");
+    }
 }
 
 /// The owner a ticket state names if it is pending: `pending <instance>`, or
