@@ -5140,10 +5140,7 @@ mod registry_deadline_tests {
         };
         let base = format!("docker://registry.invalid/base@sha256:{}", "a".repeat(64));
         let tree = gix::objs::Tree {
-            entries: vec![
-                entry("base", &base),
-                entry("config.json", "{}"),
-            ],
+            entries: vec![entry("base", &base), entry("config.json", "{}")],
         };
         let image = repo.write_object(&tree).unwrap().to_string();
 
