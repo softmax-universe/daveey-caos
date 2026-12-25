@@ -129,7 +129,7 @@ locals {
           systems=github:softmax-universe/daveey-caos/$rev#nixosConfigurations
           nix build --no-link --print-out-paths \
             --option extra-substituters "$cache" --option extra-trusted-public-keys "$public" \
-            "$systems.runner-fork.config.system.build.toplevel" \
+            "$systems.${var.runner_coglets ? "runner-fork-coglets" : "runner-fork"}.config.system.build.toplevel" \
             "$systems.coglet-runner-fork.config.system.build.toplevel" > "$RUNTIME_DIRECTORY/built"
 
           # With what was needed to build them, as in production, so that the next

@@ -2126,6 +2126,25 @@ sandbox = false''
           }
         ];
       };
+      # The same with coglets beside the container jobs, and without nix jobs. Nothing uses
+      # it unless `runner_coglets` is set in prod/runner-fork/tofu.
+      nixosConfigurations.runner-fork-coglets = self.nixosConfigurations.runner-fork.extendModules {
+        modules = [
+          {
+            networking.hostName = nixpkgs.lib.mkForce "runner-fork-coglets";
+            caos.runner.nixSlots = 0;
+            caos.cogletRunner = {
+              enable = true;
+              # Not those of coglet-runner-fork: machines share names only within a group.
+              names = map (i: "runner-${toString i}") (nixpkgs.lib.range 1 3);
+              cogora = "wss://cogora.nexus.softmax.com";
+              secretPrefix = "daveey-caos/coglet-runner";
+              releaseParameter = "/daveey-caos/cogorad-release";
+              bucket = "daveey-caos-767406518141";
+            };
+          }
+        ];
+      };
       nixosConfigurations.coglet-runner-fork = nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
         modules = [
@@ -2136,6 +2155,7 @@ sandbox = false''
           {
             networking.hostName = "coglet-runner-fork";
             caos.cogletRunner = {
+              enable = true;
               # Each needs a line in the secret `runtime-ids` and `cogorad add-runtime`.
               names = map (i: "ec2-${toString i}") (nixpkgs.lib.range 1 8);
               cogora = "wss://cogora.nexus.softmax.com";

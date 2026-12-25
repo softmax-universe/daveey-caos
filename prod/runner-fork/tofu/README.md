@@ -41,6 +41,20 @@ among them, so the coglets stay with their runtime while machines come and go
 (`../../coglet-runner/configuration.nix`). It may have as many machines as
 `coglet_runner_max` says; 0, the default, means none.
 
+**Coglets on the container runners** are possible too, with `-var runner_coglets=true` at each
+apply. It is off, because the coglet group does the same for less. What changes with it, for
+machines that boot afterwards (`runner-fork-coglets`):
+
+* They run the runtimes `runner-1` to `runner-3` beside their container jobs. Add these to
+  `runtime-ids` and with `cogorad add-runtime` first.
+* They take no nix jobs, whose builds would keep the coglets from the CPU. **Another machine
+  has to take those first, or no flake build runs any more.**
+* One machine is always there, about $600 a month for an m7i.4xlarge. The group could
+  otherwise shrink to none, and then the coglets would stand still.
+
+To turn it off, take the coglets of those runtimes back in Cogora, apply without the
+variable, and let the machines leave as described above.
+
 The machines are in the server's subnet and reach it at its private address, although
 the tickets name the public one (`../server-address.nix`): AWS charges for traffic to a
 public address. `iptables -t nat -L caos-server -v -n` on a machine shows whether it is used.

@@ -1,7 +1,8 @@
-# coglet-runner: a machine that runs Wasm coglets for the fork's own server.
+# coglet-runner: a machine that runs Wasm coglets for the fork's own server. A container
+# runner can do it beside its jobs (../runner-fork/configuration.nix, off by default).
 #
 # Each process, `cogorad runtime` (softmax-universe/cogora, crates/cogorad/src/chaos), is
-# a runner of its own and starts no containers, so there is no docker here. All state
+# a runner of its own and starts no containers, so it needs no docker. All state
 # is in Chaos: a machine can be replaced at any time, and the next one continues with
 # the same coglets.
 #
@@ -144,6 +145,7 @@ in
   imports = [ ../base.nix ];
 
   options.caos.cogletRunner = {
+    enable = lib.mkEnableOption "coglet runtimes on this machine";
     names = lib.mkOption {
       type = lib.types.nonEmptyListOf (lib.types.strMatching "[a-z0-9-]+");
       description = "The runtimes' public names, as Cogora knows them (`/user/<handle>/runtimes/<name>`). At least as many as machines.";
@@ -176,7 +178,7 @@ in
     };
   };
 
-  config = {
+  config = lib.mkIf cfg.enable {
     caos.datadog.enable = false;
     programs.nix-ld.enable = true;
 

@@ -44,6 +44,7 @@ for attr in \
   nixosConfigurations.watchdog-prod.config.system.build.toplevel \
   nixosConfigurations.runner-prod.config.system.build.toplevel \
   nixosConfigurations.runner-fork.config.system.build.toplevel \
+  nixosConfigurations.runner-fork-coglets.config.system.build.toplevel \
   nixosConfigurations.coglet-runner-fork.config.system.build.toplevel \
   nixosConfigurations.nix-prod.config.system.build.toplevel; do
   echo "== $attr evaluates ==" >&2
