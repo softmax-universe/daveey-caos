@@ -134,7 +134,12 @@ locals {
             fi
           done < "$RUNTIME_DIRECTORY/built" > "$RUNTIME_DIRECTORY/all"
           grep -v '\.drv$' "$RUNTIME_DIRECTORY/all" | sort -u > "$RUNTIME_DIRECTORY/paths"
-          nix copy --to "$cache&compression=zstd&parallel-compression=true&secret-key=$key" \
+          # Asked once for the sign-in: under load the machine does not answer each of
+          # nix's own requests for it in time, and the upload breaks off.
+          credentials=$(aws configure export-credentials --format env)
+          eval "$credentials"
+          nix copy --option http-connections 8 \
+            --to "$cache&compression=zstd&parallel-compression=true&secret-key=$key" \
             --stdin < "$RUNTIME_DIRECTORY/paths"
           echo "in the cache for $rev:"
           cat "$RUNTIME_DIRECTORY/built"
