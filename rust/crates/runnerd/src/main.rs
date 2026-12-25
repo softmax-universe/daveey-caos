@@ -532,6 +532,84 @@ fn main() {
     slot_loop(&config, 0)
 }
 
+/// What asking the engine about an image's config env came to.
+enum Inspection {
+    /// The image was read; this is what it declares, which may be nothing.
+    Inspected(ImageGrants),
+    /// The engine could not say, and why.
+    CouldNotInspect(String),
+}
+
+fn inspect_image(config: &Config, image_ref: &str) -> Inspection {
+    let engine = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new(&config.docker_bin)
+            .args(&config.docker_args)
+            .args(args)
+            .output()
+            .map_err(|e| format!("running {}: {e}", config.docker_bin))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(format!("{}: {}", out.status, stderr.trim()))
+        }
+    };
+    let inspect = || {
+        engine(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{range .Config.Env}}{{println .}}{{end}}",
+            image_ref,
+        ])
+    };
+    let env = inspect().or_else(|_| {
+        // Not pulled yet: `run` would have fetched it, so fetch it here.
+        let pulled = engine(&["pull", image_ref]);
+        inspect().map_err(|inspect_error| match pulled {
+            Ok(_) => format!("inspect: {inspect_error}"),
+            Err(pull_error) => format!("pull: {pull_error}; inspect: {inspect_error}"),
+        })
+    });
+    match env {
+        Ok(env) => Inspection::Inspected(declared_grants(image_ref, &env)),
+        Err(why) => Inspection::CouldNotInspect(why),
+    }
+}
+
+/// The grants in an image's config env, one `NAME=value` per line.
+fn declared_grants(image_ref: &str, env: &str) -> ImageGrants {
+    let mut grants = ImageGrants::default();
+    for line in env.lines() {
+        let line = line.trim();
+        if line == format!("{SOCKET_GRANT_ENV}=1") {
+            grants.socket = true;
+        } else if line == format!("{SYS_ADMIN_GRANT_ENV}=1") {
+            grants.sys_admin = true;
+        } else if let Some(list) = line.strip_prefix(&format!("{DEVICE_GRANT_ENV}=")) {
+            for path in list.split_whitespace() {
+                if valid_mountpoint(path) {
+                    grants.devices.push(path.to_string());
+                } else {
+                    eprintln!("caos-runnerd: {image_ref} asks for device {path:?}, which is not an absolute traversal-free path; ignoring it");
+                }
+            }
+        } else if let Some(list) = line.strip_prefix(&format!("{VOLUME_GRANT_ENV}=")) {
+            for path in list.split_whitespace() {
+                if valid_mountpoint(path) {
+                    grants.volumes.push(path.to_string());
+                } else {
+                    eprintln!(
+                        "caos-runnerd: {image_ref} asks for mountpoint {path:?}, \
+                         which is not an absolute traversal-free path; ignoring it"
+                    );
+                }
+            }
+        }
+    }
+    grants
+}
+
 /// Does this image ASK for the engine socket (`SOCKET_GRANT_ENV` in its config
 /// env)? Read from the image itself, not from the job or its args, so a caller
 /// cannot talk its way into the grant — only the image's author can, and the
