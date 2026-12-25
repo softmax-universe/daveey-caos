@@ -166,12 +166,13 @@ locals {
               > "$RUNTIME_DIRECTORY/core"
             workspace=$(nix path-info --derivation "$packages.worker-cargo")
             nix-store --query --references "$workspace" > "$RUNTIME_DIRECTORY/inputs"
-            while read -r input; do
-              if [[ "$input" = *.drv ]]; then nix-store --query --outputs "$input"; else echo "$input"; fi
-            done < "$RUNTIME_DIRECTORY/inputs" > "$RUNTIME_DIRECTORY/outputs"
-            while read -r out; do
-              if [ -e "$out" ]; then echo "$out"; fi
-            done < "$RUNTIME_DIRECTORY/outputs" >> "$RUNTIME_DIRECTORY/core"
+            grep -v '\.drv$' "$RUNTIME_DIRECTORY/inputs" >> "$RUNTIME_DIRECTORY/core"
+            # Made and not only asked for: the workspace itself came from the cache, so
+            # what it is built from need not be here.
+            grep '\.drv$' "$RUNTIME_DIRECTORY/inputs" | xargs nix-store --realise \
+              --option extra-substituters "$cache" --option extra-trusted-public-keys "$public" \
+              > "$RUNTIME_DIRECTORY/outputs"
+            grep -vE -- '-(debug|doc|info|man)$' "$RUNTIME_DIRECTORY/outputs" >> "$RUNTIME_DIRECTORY/core"
             nix copy --option http-connections 8 \
               --to "$cache&compression=zstd&parallel-compression=true&secret-key=$key" \
               --stdin < "$RUNTIME_DIRECTORY/core"
