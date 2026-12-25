@@ -119,13 +119,18 @@ pub(crate) fn resolve_root(
         ));
     }
     let tree = fetch_tree(config, &url, &rev, token)?;
-    crate::run_required_git(&[
+    // The ref is only a memo: the tree is already stored and known, so a failed
+    // write costs the next caller a fetch and this one nothing.
+    let memo = format!("{TREE_REF_PREFIX}{rev}");
+    if let Err(error) = crate::run_required_git(&[
         "--git-dir",
         &config.git_dir,
         "update-ref",
-        &format!("{TREE_REF_PREFIX}{rev}"),
+        &memo,
         &tree.to_string(),
-    ])?;
+    ]) {
+        eprintln!("cannot remember the locator tree at {memo}: {error}");
+    }
     Ok(tree)
 }
 
