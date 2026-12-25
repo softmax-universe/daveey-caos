@@ -259,6 +259,14 @@ fn main() {
 
     let addr = std::env::var("SERVER_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string());
     let git_dir = env_or("CAOS_GIT_DIR", DEFAULT_GIT_DIR);
+    match std::env::var("CAOS_ONLY_SERVER").as_deref() {
+        Ok("yes") => ref_files::only_server(),
+        Ok("no") | Ok("") | Err(std::env::VarError::NotPresent) => {}
+        Ok(_) | Err(_) => {
+            eprintln!("fatal: CAOS_ONLY_SERVER is \"yes\" or \"no\"");
+            std::process::exit(1);
+        }
+    }
 
     // This server's git settings live in ITS OWN ENVIRONMENT, never in the
     // repository's config (see `git_settings`). Several servers, of different
