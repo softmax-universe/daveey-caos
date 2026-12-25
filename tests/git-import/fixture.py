@@ -211,7 +211,7 @@ def main():
                 soft = min(soft, hard)
             resource.setrlimit(resource.RLIMIT_STACK, (soft, hard))
         def start(git_dir=odb):
-            process = subprocess.Popen([binary], env=dict(os.environ, PATH=str(git_bin) + os.pathsep + os.environ["PATH"], SERVER_ADDR=f"127.0.0.1:{port}", CAOS_GIT_DIR=str(odb), GIT_SSL_CAINFO=str(cert)), stdout=log, stderr=log, start_new_session=True, preexec_fn=default_stack)
+            process = subprocess.Popen([binary], env=dict(os.environ, PATH=str(git_bin) + os.pathsep + os.environ["PATH"], SERVER_ADDR=f"127.0.0.1:{port}", CAOS_GIT_DIR=str(git_dir), GIT_SSL_CAINFO=str(cert)), stdout=log, stderr=log, start_new_session=True, preexec_fn=default_stack)
             def ready():
                 if process.poll() is not None:
                     raise AssertionError((root / "server.log").read_text())
