@@ -43,6 +43,9 @@ let
     "redis"
   ];
   secretFile = service: "/run/caos-secrets/runner-ticket-${service}";
+  # runnerd takes the token only from a file that nobody else can read, and
+  # caos-secrets writes its files 0440.
+  tokenFile = "/run/caos-runner-token";
 
   # PID 1 of the container. Either member exiting takes the container down, and
   # the unit's Restart= brings it back: a runner whose gateway has died would
@@ -98,37 +101,45 @@ let
         "CAOS_RUNNER_SLOTS=${toString cfg.slots}"
       ]
       # Only when set, so a plain runner's image (and its hash) is unchanged.
-      ++ lib.optional (cfg.require != "") "CAOS_RUNNER_REQUIRE=${cfg.require}";
+      ++ lib.optional (cfg.require != "") "CAOS_RUNNER_REQUIRE=${cfg.require}"
+      ++ lib.optional cfg.token "CAOS_RUNNER_TOKEN_FILE=/tickets/token";
     };
   };
   imageRef = "${image.imageName}:${image.imageTag}";
 
-  start = pkgs.writeShellScript "caos-runner-start" ''
-    set -euo pipefail
-    if ! docker image inspect ${imageRef} >/dev/null 2>&1; then
-      docker load < ${image}
-    fi
-    docker network inspect caos-net >/dev/null 2>&1 || docker network create caos-net >/dev/null
-    docker rm -f caos-runner >/dev/null 2>&1 || true
-    # Every worker on this engine is an orphan once the runner that started it
-    # is gone: its runnerd's owner label names a container that no longer
-    # exists, so no later runnerd reaps it. caosd up does the same, for the same
-    # reason; here the whole engine is the runner's, so all of them go.
-    mapfile -t orphans < <(docker ps -aq --filter label=caos.runnerd.owner)
-    if [ "''${#orphans[@]}" -gt 0 ]; then
-      echo "caos-runner: removing ''${#orphans[@]} orphaned worker(s)" >&2
-      docker rm -f "''${orphans[@]}" >/dev/null
-    fi
-    exec docker run --name caos-runner \
-      --network caos-net \
-      --network-alias caos-server \
-      --network-alias caos-registry \
-      --network-alias caos-redis \
-      -p 127.0.0.1:5000:5000 \
-      -v /var/run/docker.sock:/var/run/docker.sock \
-      ${lib.concatMapStringsSep " " (s: "-v ${secretFile s}:/tickets/${s}:ro") services} \
-      ${imageRef}
-  '';
+  start = pkgs.writeShellScript "caos-runner-start" (
+    ''
+      set -euo pipefail
+      if ! docker image inspect ${imageRef} >/dev/null 2>&1; then
+        docker load < ${image}
+      fi
+      docker network inspect caos-net >/dev/null 2>&1 || docker network create caos-net >/dev/null
+      docker rm -f caos-runner >/dev/null 2>&1 || true
+      # Every worker on this engine is an orphan once the runner that started it
+      # is gone: its runnerd's owner label names a container that no longer
+      # exists, so no later runnerd reaps it. caosd up does the same, for the same
+      # reason; here the whole engine is the runner's, so all of them go.
+      mapfile -t orphans < <(docker ps -aq --filter label=caos.runnerd.owner)
+      if [ "''${#orphans[@]}" -gt 0 ]; then
+        echo "caos-runner: removing ''${#orphans[@]} orphaned worker(s)" >&2
+        docker rm -f "''${orphans[@]}" >/dev/null
+      fi
+    ''
+    + lib.optionalString cfg.token ''
+      install -m 0400 ${secretFile "token"} ${tokenFile}
+    ''
+    + ''
+      exec docker run --name caos-runner \
+        --network caos-net \
+        --network-alias caos-server \
+        --network-alias caos-registry \
+        --network-alias caos-redis \
+        -p 127.0.0.1:5000:5000 \
+        -v /var/run/docker.sock:/var/run/docker.sock \
+        ${lib.concatMapStringsSep " " (s: "-v ${secretFile s}:/tickets/${s}:ro") services} \
+        ${lib.optionalString cfg.token "-v ${tokenFile}:/tickets/token:ro "}${imageRef}
+    ''
+  );
 in
 {
   imports = [
@@ -149,6 +160,11 @@ in
       type = lib.types.str;
       default = "caos/runner-ticket";
       description = "Where Secrets Manager has the three tickets: `<prefix>/<server|registry|redis>`. They decide which server this host works for.";
+    };
+    token = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Whether the server asks its runners for a token (CAOS_RUNNER_TOKEN). It is then the secret `<ticketPrefix>/token`.";
     };
     slots = lib.mkOption {
       type = lib.types.ints.positive;
@@ -179,7 +195,9 @@ in
     # The tickets, from `caosd runner-ticket <service>` on the server, put in
     # Secrets Manager by hand once (prod/README.md).
     caos.secrets = lib.listToAttrs (
-      map (s: lib.nameValuePair "runner-ticket-${s}" { secretId = "${cfg.ticketPrefix}/${s}"; }) services
+      map (s: lib.nameValuePair "runner-ticket-${s}" { secretId = "${cfg.ticketPrefix}/${s}"; }) (
+        services ++ lib.optional cfg.token "token"
+      )
     );
 
     # EVERY RUNNER HOST IS NAMED runner-prod (one config), so the agent must

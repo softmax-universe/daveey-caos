@@ -113,14 +113,20 @@ resource "aws_s3_bucket_public_access_block" "store" {
 
 # Created empty. The values are written by hand once and never enter the state.
 resource "aws_secretsmanager_secret" "runner_ticket" {
-  for_each    = toset(["server", "registry", "redis"])
+  for_each = {
+    server   = "Iroh ticket to daveey-caos's server. Container runners only."
+    registry = "Iroh ticket to daveey-caos's registry. Container runners only."
+    redis    = "Iroh ticket to daveey-caos's redis. Container runners only."
+    token    = "What daveey-caos's server asks its runners for (CAOS_RUNNER_TOKEN)."
+  }
   name        = "daveey-caos/runner-ticket/${each.key}"
-  description = "Iroh ticket to daveey-caos's ${each.key}. Container runners only."
+  description = each.value
 }
 
 resource "aws_secretsmanager_secret" "coglet_runner" {
   for_each = {
     ticket       = "Iroh ticket (caos://...) to daveey-caos's server."
+    token        = "What daveey-caos's server asks its runners for (CAOS_RUNNER_TOKEN)."
     runtime-id   = "The runtime's secret id. Who has it can read and change its coglets."
     cogora-token = "COGORA_TOKEN of the runtime."
   }
@@ -240,7 +246,7 @@ data "aws_iam_policy_document" "server" {
   }
   statement {
     actions   = ["secretsmanager:PutSecretValue"]
-    resources = concat([for s in aws_secretsmanager_secret.runner_ticket : s.arn], [aws_secretsmanager_secret.coglet_runner["ticket"].arn])
+    resources = concat([for s in aws_secretsmanager_secret.runner_ticket : s.arn], [for k in ["ticket", "token"] : aws_secretsmanager_secret.coglet_runner[k].arn])
   }
 }
 

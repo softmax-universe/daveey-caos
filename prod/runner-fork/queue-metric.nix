@@ -15,6 +15,8 @@
   };
   systemd.services.caos-queue-metric = {
     description = "Report waiting container jobs to CloudWatch";
+    requires = [ "caosd-runner-token.service" ];
+    after = [ "caosd-runner-token.service" ];
     path = [
       pkgs.awscli2
       pkgs.curl
@@ -23,13 +25,16 @@
     serviceConfig = {
       Type = "oneshot";
       DynamicUser = true;
+      # The server tells its queue only to who has the runner token (prod/caosd-fork).
+      EnvironmentFile = "/data/caos/runner-token.env";
       TimeoutStartSec = 50;
     };
     script = ''
       set -euo pipefail
       # A server that is still starting is no error: a unit that fails while the host
       # switches fails the whole deploy. Refused, timed out, empty answer, reset.
-      pools=$(curl -sf --max-time 10 http://127.0.0.1:9090/runner/pools) || {
+      pools=$(curl -sf --max-time 10 -H @- http://127.0.0.1:9090/runner/pools \
+        <<<"Authorization: Bearer $CAOS_RUNNER_TOKEN") || {
         status=$?
         case "$status" in
           7 | 28 | 52 | 56)

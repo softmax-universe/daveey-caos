@@ -49,7 +49,8 @@ let
   start = pkgs.writeShellScript "coglet-runner-start" ''
     set -euo pipefail
     COGORA_TOKEN=$(cat "$CREDENTIALS_DIRECTORY/cogora-token")
-    export COGORA_TOKEN
+    CAOS_RUNNER_TOKEN=$(cat "$CREDENTIALS_DIRECTORY/token")
+    export COGORA_TOKEN CAOS_RUNNER_TOKEN
     exec ${binary} runtime \
       --server-ticket-file "$CREDENTIALS_DIRECTORY/ticket" \
       --name ${lib.escapeShellArg cfg.name} \
@@ -72,7 +73,7 @@ in
     };
     secretPrefix = lib.mkOption {
       type = lib.types.str;
-      description = "Secrets Manager has `<prefix>/<ticket|runtime-id|cogora-token>`.";
+      description = "Secrets Manager has `<prefix>/<ticket|token|runtime-id|cogora-token>`. `token` is what the server asks its runners for.";
     };
     releaseParameter = lib.mkOption {
       type = lib.types.str;
@@ -93,7 +94,7 @@ in
     caos.datadog.enable = false;
     programs.nix-ld.enable = true;
 
-    caos.secrets = lib.genAttrs [ "ticket" "runtime-id" "cogora-token" ] (s: {
+    caos.secrets = lib.genAttrs [ "ticket" "token" "runtime-id" "cogora-token" ] (s: {
       secretId = "${cfg.secretPrefix}/${s}";
     });
 
@@ -120,6 +121,7 @@ in
         ExecStart = start;
         LoadCredential = [
           "ticket:${secret "ticket"}"
+          "token:${secret "token"}"
           "runtime-id:${secret "runtime-id"}"
           "cogora-token:${secret "cogora-token"}"
         ];

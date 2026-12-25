@@ -49,6 +49,10 @@ Different from production: the container group follows the work.
    done
    ```
 
+   Write the runner token to `daveey-caos/runner-ticket/token` and
+   `daveey-caos/coglet-runner/token` ([prod/README.md](../../README.md), "The fork's
+   own server").
+
    For the coglet runner, `daveey-caos/coglet-runner/{ticket,runtime-id,cogora-token}`.
 5. Do "A new revision", then `tofu apply`. Try one machine by hand first:
    `aws autoscaling set-desired-capacity --auto-scaling-group-name daveey-caos-runner --desired-capacity 1`.
@@ -86,7 +90,8 @@ Mac that moves alone gets nothing, and Athena's Mac jobs then wait forever.
    server beside the one for caosd-prod, with the client ticket and the profile
    prefix, protocol and signing keys that the Macs use today.
 2. On each Mac, start a second runner beside the present one, with the ticket file of
-   this server and its own `CAOS_MACOS_WORK_ROOT`, `CAOS_MACOS_CACHE_ROOT` and
+   this server, the runner token (`CAOS_RUNNER_TOKEN_FILE`, mode 600) and its own
+   `CAOS_MACOS_WORK_ROOT`, `CAOS_MACOS_CACHE_ROOT` and
    `CAOS_MACOS_CONTROL_SOCKET`. The lock file lies beside the cache root, so two can
    run. Give it one slot, and run one job of each kind: xcode, gui, macbook and
    iphone-paired. Not tried yet.
@@ -96,4 +101,5 @@ Mac that moves alone gets nothing, and Athena's Mac jobs then wait forever.
    one all slots (mini: 6 xcode and 1 gui; MacBook: 1 macbook and 1 iphone-paired).
 
 Back: point Athena at caosd-prod again and start the old runner, whose settings stay
-where they are. The Macs get the server ticket only, never the redis or registry one.
+where they are. The Macs get the server ticket and the runner token, never the redis or
+registry ticket.

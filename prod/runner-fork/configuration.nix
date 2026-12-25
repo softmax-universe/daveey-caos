@@ -33,6 +33,7 @@ in
   config = {
     caos.datadog.enable = false;
     caos.runner.ticketPrefix = "daveey-caos/runner-ticket";
+    caos.runner.token = true;
 
     systemd.timers.caos-idle = {
       wantedBy = [ "timers.target" ];
