@@ -24,7 +24,7 @@
 //! own. A lapse is how a dead owner is noticed: it fails the job in flight and
 //! hands the queue back to the pool.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -160,6 +160,20 @@ fn empty_host_pool_expired(st: &State, job: &Job, now: Instant, grace: Duration)
         && matches!(job.phase, Phase::Pending { .. })
         && now.saturating_duration_since(job.since) >= grace
         && !host_pool_has_capacity(st, job, now)
+}
+
+/// A limit from the environment; unset or 0 is no limit. Anything else that is
+/// not a number stops the server: a mistyped limit must not read as "none".
+fn limit_from_env(name: &str) -> Option<usize> {
+    let value = std::env::var(name).unwrap_or_default();
+    parse_limit(&value).unwrap_or_else(|| panic!("{name} must be a whole number, not {value:?}"))
+}
+
+fn parse_limit(value: &str) -> Option<Option<usize>> {
+    match value.trim() {
+        "" => Some(None),
+        text => text.parse().ok().map(|n: usize| (n > 0).then_some(n)),
+    }
 }
 
 /// Safety ceiling on unkeyed host (`host://…` or `required-mac`) jobs in
@@ -430,6 +444,8 @@ struct Job {
     /// metadata: never in the ArgTree, the cache key or single-flight identity.
     /// A deduped request that joins this job raises it to the max of the two.
     priority: i32,
+    /// Whose job it is, for the limits per key (`secrets::Context::client`).
+    client: Option<String>,
     /// When it last began to wait (enqueued, or requeued) or to run (claimed).
     since: Instant,
     /// The request it serves came from a prober, so its times are kept apart.
@@ -496,6 +512,11 @@ struct State {
     /// Short 1-for-1 turnaround tokens `(pool, expires_at)` bridging 0.5–2.5s
     /// `preflight_cmd` / Tailscale re-poll gaps on idle expiry or result post.
     repoll_grace: Vec<(String, Instant)>,
+    /// The most jobs of one client that run at once (`CAOS_MAX_RUNNING_PER_KEY`).
+    max_running: Option<usize>,
+    /// The most jobs of one client that may wait before new requests are
+    /// refused (`CAOS_MAX_WAITING_PER_KEY`).
+    max_waiting: Option<usize>,
 }
 
 const REPOLL_GRACE: Duration = Duration::from_secs(10);
@@ -747,6 +768,8 @@ fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| {
         Mutex::new(State {
             evict_after_idle: evict_after_idle(),
+            max_running: limit_from_env("CAOS_MAX_RUNNING_PER_KEY"),
+            max_waiting: limit_from_env("CAOS_MAX_WAITING_PER_KEY"),
             ..State::default()
         })
     })
@@ -918,12 +941,14 @@ fn payload(job: &Job) -> String {
 
 /// What a request says about itself rather than about the work: neither is in
 /// the ArgTree or the cache key.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct RequestMeta {
     /// The request comes from a prober, so its times are kept apart.
     pub(crate) probe: bool,
     /// Scheduling priority, already in range ([`clamp_priority`]).
     pub(crate) priority: i32,
+    /// Who the job counts against (`secrets::Context::client`).
+    pub(crate) client: Option<String>,
 }
 
 /// A deduped request joined the run of `arg_tree`: every live job for it takes
@@ -946,8 +971,20 @@ fn allows_generic(image_ref: &str, arg_entries: &ArgTree) -> bool {
     !(image_ref.starts_with(caos_eval::HOST_SCHEME) || arg_entries.contains_key(REQUIRED_MAC_ARG))
 }
 
-/// 503: the job reached its pending deadline unclaimed.
+/// The job reached its pending deadline unclaimed: 429 when its own client's
+/// limit held it back, 503 when no runner came.
 fn pending_deadline_error(st: &State, job: &Job) -> HttpError {
+    if held(st, job) {
+        return HttpError::new(
+            429,
+            format!(
+                "busy: arg_tree {} waited {:?} because its SecretReaderKey already runs as many \
+                 jobs as it may (CAOS_MAX_RUNNING_PER_KEY)",
+                job.arg_tree,
+                pending_timeout()
+            ),
+        );
+    }
     let host_detail = if job.allow_generic {
         String::new()
     } else {
@@ -1035,6 +1072,7 @@ pub(crate) fn dispatch(
                 },
                 enqueued: Instant::now(),
                 priority: request.priority,
+                client: request.client,
                 since: Instant::now(),
                 probe: request.probe,
                 events: event_tx,
@@ -1113,6 +1151,7 @@ pub(crate) fn dispatch(
                         if host_job_inflight_expired(job, now, host_inflight_timeout()) =>
                     {
                         let job = remove_job(&mut st, id);
+                        offer_held(&mut st, job.client.as_deref());
                         return Err(host_runner_lost_error(&st, &job));
                     }
                     // Deadline moved (claimed or requeued meanwhile): re-wait.
@@ -1288,6 +1327,91 @@ fn requeue(st: &mut State, id: u64, defer_generic: Option<Duration>) {
     st.by_nonce.remove(&old);
     st.by_nonce.insert(nonce, id);
     offer_job(st, id);
+    let client = st.jobs[&id].client.clone();
+    offer_held(st, client.as_deref());
+}
+
+/// Refuse a request for work with 429 while its client has `max_waiting` jobs
+/// waiting. Only for requests from outside: what a run in progress starts goes
+/// through [`dispatch`] unasked, or work already begun could not finish.
+pub(crate) fn admit(client: Option<&str>) -> Result<(), HttpError> {
+    admit_to(&lock(), client)
+}
+
+fn admit_to(st: &State, client: Option<&str>) -> Result<(), HttpError> {
+    let (Some(client), Some(max)) = (client, st.max_waiting) else {
+        return Ok(());
+    };
+    let waiting = st
+        .jobs
+        .values()
+        .filter(|job| job.client.as_deref() == Some(client))
+        .filter(|job| match job.phase {
+            Phase::Pending { .. } | Phase::Queued => true,
+            Phase::Inflight => false,
+        })
+        .count();
+    if waiting < max {
+        return Ok(());
+    }
+    Err(HttpError::new(
+        429,
+        format!(
+            "busy: {waiting} jobs of this SecretReaderKey are already waiting (the limit is \
+             {max}). Nothing was started. Try again later, with less work at once."
+        ),
+    ))
+}
+
+/// The clients that run as many jobs as `max_running` lets them, for a scan
+/// over many jobs; [`held`] asks about one.
+fn full_clients(st: &State) -> HashSet<&str> {
+    let Some(max) = st.max_running else {
+        return HashSet::new();
+    };
+    let mut running: HashMap<&str, usize> = HashMap::new();
+    for job in st.jobs.values() {
+        if let (Some(client), Phase::Inflight) = (&job.client, &job.phase) {
+            *running.entry(client).or_default() += 1;
+        }
+    }
+    running.retain(|_, count| *count >= max);
+    running.into_keys().collect()
+}
+
+/// Whether `job` must wait although a runner may be free: its client already
+/// runs `max_running` jobs. Not asked for a job whose key has an owner, which
+/// holds its slot either way.
+fn held(st: &State, job: &Job) -> bool {
+    held_by(&full_clients(st), job)
+}
+
+fn held_by(full: &HashSet<&str>, job: &Job) -> bool {
+    job.client.as_deref().is_some_and(|c| full.contains(c))
+}
+
+/// A job of `client` stopped running: give its place to the next one that was
+/// held back. In dispatch order the first job that a parked poll can take gets
+/// it; if none can, the first job makes room as [`offer_job`] does.
+fn offer_held(st: &mut State, client: Option<&str>) {
+    let (Some(client), Some(_)) = (client, st.max_running) else {
+        return;
+    };
+    let now = Instant::now();
+    let mut waiting: Vec<_> = st
+        .jobs
+        .iter()
+        .filter(|(_, job)| job.client.as_deref() == Some(client))
+        .filter(|(_, job)| matches!(job.phase, Phase::Pending { .. }))
+        .map(|(&id, job)| (dispatch_order(job, now), id))
+        .collect();
+    waiting.sort();
+    if waiting.iter().any(|&(_, id)| claim_parked(st, id)) {
+        return;
+    }
+    if let Some(&(_, id)) = waiting.first() {
+        offer_job(st, id);
+    }
 }
 
 /// Try to hand pending job `id` to a parked poll: the most specific match wins,
@@ -1309,32 +1433,14 @@ fn offer_job(st: &mut State, id: u64) {
         enqueue_for_owner(st, id, &tenure);
         return;
     }
-    let now = Instant::now();
-    let (arg_entries, block_generic) = {
-        let job = &st.jobs[&id];
-        let defer = match job.phase {
-            Phase::Pending {
-                defer_generic_until: Some(until),
-                ..
-            } => until > now,
-            _ => false,
-        };
-        (job.arg_entries.clone(), !job.allow_generic || defer)
-    };
-    let live = |p: &ParkedPoll| now < p.matchable_until;
-    let best = st
-        .parked
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| live(p) && matches(&p.required, &arg_entries))
-        .filter(|(_, p)| !(block_generic && p.required.is_empty()))
-        .max_by_key(|(_, p)| (p.required.len(), p.id))
-        .map(|(i, _)| i);
-    if let Some(i) = best {
-        let poll = st.parked.remove(i);
-        claim(st, id, &poll.reply);
+    // Neither handed out nor worth an eviction until one of its client's jobs
+    // is done ([`offer_held`]).
+    if claim_parked(st, id) || held(st, &st.jobs[&id]) {
         return;
     }
+    let now = Instant::now();
+    let (arg_entries, block_generic) = generic_block(&st.jobs[&id], now);
+    let live = |p: &ParkedPoll| now < p.matchable_until;
     // No match: kick the deepest poll whose lineage covers the job. One kick
     // per offer — the freed parent's poll either matches or is kicked in turn.
     // An owner idle for less than `evict_after_idle` is skipped: the sweep
@@ -1368,6 +1474,43 @@ fn offer_job(st: &mut State, id: u64) {
         }
         let _ = poll.reply.send(PollReply::Exit);
     }
+}
+
+/// What decides whether a poll may take `job`: its entries, and whether generic
+/// polls are out (never for host work, not yet after a deferring requeue).
+fn generic_block(job: &Job, now: Instant) -> (ArgTree, bool) {
+    let defer = match job.phase {
+        Phase::Pending {
+            defer_generic_until: Some(until),
+            ..
+        } => until > now,
+        _ => false,
+    };
+    (job.arg_entries.clone(), !job.allow_generic || defer)
+}
+
+/// Hand pending job `id` to the parked poll that fits it best, if one fits and
+/// the job is not [`held`]. Returns whether it was handed out.
+fn claim_parked(st: &mut State, id: u64) -> bool {
+    if held(st, &st.jobs[&id]) {
+        return false;
+    }
+    let now = Instant::now();
+    let (arg_entries, block_generic) = generic_block(&st.jobs[&id], now);
+    let best = st
+        .parked
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| now < p.matchable_until && matches(&p.required, &arg_entries))
+        .filter(|(_, p)| !(block_generic && p.required.is_empty()))
+        .max_by_key(|(_, p)| (p.required.len(), p.id))
+        .map(|(i, _)| i);
+    let Some(i) = best else {
+        return false;
+    };
+    let poll = st.parked.remove(i);
+    claim(st, id, &poll.reply);
+    true
 }
 
 /// Hand job `id` to a poll: mark it inflight and answer the poll. If the job is
@@ -1565,6 +1708,7 @@ fn lapse_owner(st: &mut State, tenure: &str) {
     release_owner(st, tenure);
     if st.jobs.contains_key(&current) {
         let job = remove_job(st, current);
+        offer_held(st, job.client.as_deref());
         let _ = job
             .events
             .send(DispatchEvent::Outcome(Outcome::Failed(format!(
@@ -1874,12 +2018,14 @@ fn evictable(st: &State, tenure: &str, now: Instant) -> bool {
 /// for by leaving. A generic runner makes no room for a job that generic
 /// runners may not take (host work, or a requeue's defer-generic window).
 fn first_waiting(st: &State, lineage: &[ArgTree], now: Instant) -> Option<u64> {
+    let full = full_clients(st);
     st.jobs
         .iter()
         .filter(|(_, job)| match job.phase {
             Phase::Pending { deadline, .. } => now < deadline && !job.kicked,
             Phase::Inflight | Phase::Queued => false,
         })
+        .filter(|(_, job)| !held_by(&full, job))
         .filter(|(_, job)| {
             let block_generic = !job.allow_generic
                 || matches!(
@@ -1937,6 +2083,7 @@ fn evict_idle_owners(st: &mut State) {
 /// oldest.
 fn best_pending(st: &State, required: &ArgTree) -> Option<u64> {
     let now = Instant::now();
+    let full = full_clients(st);
     st.jobs
         .iter()
         .filter(|(_, job)| match job.phase {
@@ -1951,7 +2098,7 @@ fn best_pending(st: &State, required: &ArgTree) -> Option<u64> {
             }
             Phase::Inflight | Phase::Queued => false,
         })
-        .filter(|(_, job)| matches(required, &job.arg_entries))
+        .filter(|(_, job)| matches(required, &job.arg_entries) && !held_by(&full, job))
         .min_by_key(|(_, job)| dispatch_order(job, now))
         .map(|(&id, _)| id)
 }
@@ -2007,6 +2154,7 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
         if let Some(tenure) = &job.tenure {
             release_owner(&mut st, tenure);
         }
+        offer_held(&mut st, job.client.as_deref());
         let _ = job.events.send(DispatchEvent::Outcome(Outcome::Failed(
             "native result worker_image does not match bound executable digest".to_string(),
         )));
@@ -2059,6 +2207,7 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
             .map(|secs| Duration::from_secs(secs).min(evict_after_idle_max()));
         settle_owner_idle(&mut st, tenure, v["keep"].as_bool() == Some(true), idle);
     }
+    offer_held(&mut st, job.client.as_deref());
     drop(st);
     // Sent before the outcome, and on the failing path too: perf data from a
     // run that died is the case you most want it for. The outcome ends the
@@ -2359,6 +2508,7 @@ mod tests {
                 },
                 enqueued: Instant::now(),
                 priority,
+                client: None,
                 since: Instant::now(),
                 probe: false,
                 events,
@@ -2744,6 +2894,7 @@ mod tests {
                 },
                 enqueued: Instant::now(),
                 priority: 0,
+                client: None,
                 since: Instant::now(),
                 probe: false,
                 events,
@@ -2859,6 +3010,7 @@ mod tests {
                 phase: Phase::Inflight,
                 enqueued: now,
                 priority: 0,
+                client: None,
                 since: now,
                 probe: false,
                 events: jtx1,
@@ -2883,6 +3035,7 @@ mod tests {
                 },
                 enqueued: now,
                 priority: 0,
+                client: None,
                 since: now,
                 probe: false,
                 events: jtx2,
@@ -2907,6 +3060,7 @@ mod tests {
                 },
                 enqueued: now,
                 priority: 0,
+                client: None,
                 since: now,
                 probe: false,
                 events: jtx3,
@@ -2953,6 +3107,7 @@ mod tests {
             phase: Phase::Inflight,
             enqueued: now,
             priority: 0,
+            client: None,
             since: now,
             probe: false,
             events: htx,
@@ -3004,6 +3159,7 @@ mod tests {
                 },
                 enqueued: now - Duration::from_secs(40),
                 priority: 0,
+                client: None,
                 since: now - Duration::from_secs(35),
                 probe: false,
                 events: tx,
@@ -3041,6 +3197,7 @@ mod tests {
                 phase: Phase::Inflight,
                 enqueued: now - Duration::from_secs(10),
                 priority: 0,
+                client: None,
                 since: now - Duration::from_secs(10),
                 probe: false,
                 events: tx2,
@@ -3072,6 +3229,7 @@ mod tests {
             phase,
             enqueued: now - Duration::from_secs(40),
             priority: 0,
+            client: None,
             since: now - Duration::from_secs(35),
             probe: false,
             events: mpsc::channel().0,
@@ -3686,5 +3844,119 @@ mod tests {
         // Ordinary work on the same slot still is a reason to evict.
         let linux = pend(&mut st, "linux", 0, Duration::from_secs(1));
         assert_eq!(first_waiting(&st, &[ArgTree::new()], now), Some(linux));
+    }
+
+    // ---- limits per key (design/runner-protocol.md) ----
+
+    /// A job of `client`, offered to whoever is parked.
+    fn submit_for(st: &mut State, client: &str, tag: &str) -> (u64, mpsc::Receiver<DispatchEvent>) {
+        // Inserted without an offer first: `submit` offers before a client
+        // could be set.
+        let parked = std::mem::take(&mut st.parked);
+        let (id, rx) = submit(st, args(&[("base", "image"), ("tag", tag)]), tag);
+        st.parked = parked;
+        st.jobs.get_mut(&id).expect("job present").client = Some(client.to_string());
+        offer_job(st, id);
+        (id, rx)
+    }
+
+    fn inflight(st: &State, id: u64) -> bool {
+        matches!(st.jobs[&id].phase, Phase::Inflight)
+    }
+
+    #[test]
+    fn a_limit_is_a_whole_number_and_zero_or_nothing_is_none() {
+        assert_eq!(parse_limit(""), Some(None));
+        assert_eq!(parse_limit("0"), Some(None));
+        assert_eq!(parse_limit(" 12 "), Some(Some(12)));
+        assert_eq!(parse_limit("-1"), None);
+        assert_eq!(parse_limit("ten"), None);
+    }
+
+    #[test]
+    fn a_client_at_its_running_limit_leaves_the_runner_to_others() {
+        let mut st = State {
+            max_running: Some(1),
+            ..State::default()
+        };
+        let _polls = [park_generic(&mut st), park_generic(&mut st)];
+        let (first, _a) = submit_for(&mut st, "busy", "one");
+        let (second, _b) = submit_for(&mut st, "busy", "two");
+        assert!(inflight(&st, first));
+        assert!(!inflight(&st, second), "held although a runner is parked");
+        let late = pending_deadline_error(&st, &st.jobs[&second]);
+        assert_eq!(
+            late.status(),
+            429,
+            "the caller is busy, no runner is missing"
+        );
+        assert_eq!(best_pending(&st, &ArgTree::new()), None);
+
+        let (other, _c) = submit_for(&mut st, "quiet", "three");
+        assert!(inflight(&st, other));
+    }
+
+    #[test]
+    fn a_held_job_gets_the_place_of_one_that_ends() {
+        let mut st = State {
+            max_running: Some(1),
+            ..State::default()
+        };
+        let _polls = [park_generic(&mut st), park_generic(&mut st)];
+        let (first, _a) = submit_for(&mut st, "busy", "one");
+        let (second, _b) = submit_for(&mut st, "busy", "two");
+        let (third, _c) = submit_for(&mut st, "busy", "three");
+
+        let done = remove_job(&mut st, first);
+        offer_held(&mut st, done.client.as_deref());
+        assert!(inflight(&st, second), "the oldest held job runs next");
+        assert!(!inflight(&st, third));
+    }
+
+    #[test]
+    fn without_limits_nothing_is_held_or_refused() {
+        let mut st = State::default();
+        let _polls = [park_generic(&mut st), park_generic(&mut st)];
+        let (first, _a) = submit_for(&mut st, "busy", "one");
+        let (second, _b) = submit_for(&mut st, "busy", "two");
+        assert!(inflight(&st, first) && inflight(&st, second));
+        let (_third, _c) = submit_for(&mut st, "busy", "three");
+        assert!(admit_to(&st, Some("busy")).is_ok());
+    }
+
+    #[test]
+    fn a_client_with_too_much_waiting_is_told_to_come_back() {
+        let mut st = State {
+            max_waiting: Some(2),
+            ..State::default()
+        };
+        let (_first, _a) = submit_for(&mut st, "busy", "one");
+        assert!(admit_to(&st, Some("busy")).is_ok());
+        let (second, _b) = submit_for(&mut st, "busy", "two");
+        let refused = admit_to(&st, Some("busy")).expect_err("two are waiting");
+        assert_eq!(refused.status(), 429);
+        assert!(refused.message().contains("Try again later"));
+        // Others are not affected, and neither is a request that named no key.
+        assert!(admit_to(&st, Some("quiet")).is_ok());
+        assert!(admit_to(&st, None).is_ok());
+        // A job that runs no longer waits.
+        let _poll = park_generic(&mut st);
+        offer_job(&mut st, second);
+        assert!(admit_to(&st, Some("busy")).is_ok());
+    }
+
+    #[test]
+    fn no_owner_is_evicted_for_a_held_job() {
+        let mut st = State {
+            max_running: Some(1),
+            ..State::default()
+        };
+        let _poll = park_generic(&mut st);
+        let (_first, _a) = submit_for(&mut st, "busy", "one");
+        let (_second, _b) = submit_for(&mut st, "busy", "two");
+        let now = Instant::now();
+        assert_eq!(first_waiting(&st, &[ArgTree::new()], now), None);
+        let (other, _c) = submit_for(&mut st, "quiet", "three");
+        assert_eq!(first_waiting(&st, &[ArgTree::new()], now), Some(other));
     }
 }

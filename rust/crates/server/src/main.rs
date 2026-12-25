@@ -821,8 +821,8 @@ fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
 fn serve_run(config: &Arc<Config>, request: Request) -> std::io::Result<()> {
     let url = request.url().to_string();
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let answer =
-        secret_context(config, &request).and_then(|secrets| compute::run(config, query, &secrets));
+    let answer = admitted_context(config, &request)
+        .and_then(|secrets| compute::run(config, query, &secrets));
     match answer {
         Ok(run) => request.respond(run_http_response(run)),
         Err(err) => request.respond(
@@ -881,6 +881,14 @@ fn serve_mcp(config: &Arc<Config>, mut request: Request) -> std::io::Result<()> 
         ),
         None => request.respond(Response::empty(StatusCode(202))),
     }
+}
+
+/// [`secret_context`] for a request that asks for work: refused while its key
+/// has too much work waiting (`runner::admit`).
+fn admitted_context(config: &Config, request: &Request) -> Result<secrets::Context, HttpError> {
+    let context = secret_context(config, request)?;
+    runner::admit(context.client())?;
+    Ok(context)
 }
 
 /// The secrets a request's SecretReaderKeys hold, for its session.
@@ -984,7 +992,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
             grant_history::tool_tree_endpoint(config, &query, &secrets, token.as_deref())
         }
         Method::Get if path == "/eval" => {
-            let secrets = secret_context(config, request)?;
+            let secrets = admitted_context(config, request)?;
             let token = git_token(request)?;
             compute::eval_endpoint(config, &query, &secrets, token.as_deref())
         }
@@ -993,7 +1001,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         // big for one, in a POST body of the same `name:type=value&…` form.
         Method::Get | Method::Post if path.starts_with("/eval/") => {
             let params = expression_params(request, &query)?;
-            let secrets = secret_context(config, request)?;
+            let secrets = admitted_context(config, request)?;
             compute::eval_expression_endpoint(
                 config,
                 path.trim_start_matches("/eval/"),
@@ -1005,7 +1013,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         // (`POST /submit`'s body). `/wait/<ticket>` is what `/eval` does after
         // a start: it blocks for the ticket's answer.
         Method::Post if path == "/start" => {
-            let secrets = secret_context(config, request)?;
+            let secrets = admitted_context(config, request)?;
             let token = git_token(request)?;
             let mut body = Vec::new();
             request.as_reader().read_to_end(&mut body)?;
@@ -1016,7 +1024,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         }
         Method::Post if path.starts_with("/start/") => {
             let params = expression_params(request, &query)?;
-            let secrets = secret_context(config, request)?;
+            let secrets = admitted_context(config, request)?;
             compute::start_expression(
                 config,
                 path.trim_start_matches("/start/"),
@@ -1028,7 +1036,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
             compute::expression_result(config, path.trim_start_matches("/result/"))
         }
         Method::Post if path == "/submit" => {
-            let secrets = secret_context(config, request)?;
+            let secrets = admitted_context(config, request)?;
             let token = git_token(request)?;
             let mut body = Vec::new();
             request.as_reader().read_to_end(&mut body)?;

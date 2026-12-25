@@ -48,6 +48,9 @@ pub(crate) struct Context {
     /// the same reason as `probe`: this context follows a request into every
     /// sub-run. It decides no grant and is in no cache key.
     priority: i32,
+    /// Who the request's jobs count against (design/runner-protocol.md,
+    /// "Limits per key"); see [`client_of`]. `None` when it named no key.
+    client: Option<String>,
 }
 
 /// How far back a SecretReaderKey still counts as active.
@@ -87,6 +90,16 @@ pub(crate) fn metrics(config: &Config) -> String {
     }
 }
 
+/// One name for the caller behind a request's keys: the digests of those that
+/// hold secrets or, when none does, of all it named. So a caller cannot get a
+/// fresh limit by adding a made-up key to the one its work needs.
+fn client_of(holding: &[String], named: &[String]) -> String {
+    let mut digests = if holding.is_empty() { named } else { holding }.to_vec();
+    digests.sort();
+    digests.dedup();
+    digests.join(",")
+}
+
 impl Context {
     /// Resolve a request's SecretReaderKeys (space-separated) and session.
     pub(crate) fn admit(
@@ -111,6 +124,7 @@ impl Context {
             .iter()
             .map(|held| crate::blacklist::key_digest(&held.key))
             .collect();
+        let client = Some(client_of(&used, &reader_digests));
         if !used.is_empty() {
             let now = unix_now();
             if let Err(error) = sorted_set_touch(
@@ -147,6 +161,7 @@ impl Context {
             head,
             probe: false,
             priority: 0,
+            client,
         })
     }
 
@@ -172,6 +187,10 @@ impl Context {
 
     pub(crate) fn probe(&self) -> bool {
         self.probe
+    }
+
+    pub(crate) fn client(&self) -> Option<&str> {
+        self.client.as_deref()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -401,4 +420,21 @@ fn blob_oid(bytes: &[u8]) -> String {
     gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes)
         .expect("hashing bytes")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::client_of;
+
+    #[test]
+    fn a_caller_is_its_secret_holding_keys_or_else_all_it_named() {
+        let named = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let held = named(&["b", "a"]);
+        let caller = client_of(&held, &named(&["b", "a"]));
+        assert_eq!(caller, client_of(&named(&["a", "b"]), &named(&["a", "b"])));
+        // A made-up key beside them does not make another caller.
+        assert_eq!(caller, client_of(&held, &named(&["b", "made-up", "a"])));
+        // Keys without secrets still name a caller.
+        assert_eq!(client_of(&[], &named(&["empty"])), "empty");
+    }
 }
