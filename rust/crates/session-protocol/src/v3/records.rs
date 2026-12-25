@@ -409,7 +409,7 @@ impl TranscriptEntry {
                 name,
                 arguments,
             } => Some((id.as_str(), name.as_str(), arguments.as_str())),
-            _ => None,
+            Block::Text { .. } | Block::Payload { .. } => None,
         })
     }
 }
@@ -606,14 +606,14 @@ impl CallRecord {
                 Some(_),
             )
             | (Some(ToolResult::Complete { .. }), None)
+            | (Some(ToolResult::Failed { .. } | ToolResult::Cancelled { .. }), None)
             | (None, None) => {}
             (Some(ToolResult::Complete { proposal: None, .. }), Some(_)) => {
                 return Err("tool source_tree_resolution requires proposal".to_string())
             }
-            (_, Some(_)) => {
+            (None | Some(ToolResult::Failed { .. } | ToolResult::Cancelled { .. }), Some(_)) => {
                 return Err("tool source_tree_resolution requires complete result".to_string())
             }
-            _ => {}
         }
         if let Some(result) = &self.result {
             result.validate()?;
@@ -854,8 +854,13 @@ impl PublicationRecord {
             PublicationStatus::Pending => {
                 return Err("pending publication forbids terminal fields".to_string())
             }
-            _ if self.evidence.is_some() => {}
-            _ => {
+            PublicationStatus::Complete
+            | PublicationStatus::Conflict
+            | PublicationStatus::Uncertain
+                if self.evidence.is_some() => {}
+            PublicationStatus::Complete
+            | PublicationStatus::Conflict
+            | PublicationStatus::Uncertain => {
                 return Err("publication evidence is required iff status is not pending".to_string())
             }
         }
@@ -924,7 +929,9 @@ impl SourceTreeResolution {
             | SourceTreeResolution::Conflict {
                 merge: Some(merge), ..
             } => merge.validate(),
-            _ => Ok(()),
+            SourceTreeResolution::AlreadyApplied { .. }
+            | SourceTreeResolution::Direct { .. }
+            | SourceTreeResolution::Conflict { merge: None, .. } => Ok(()),
         }
     }
 }
@@ -1089,7 +1096,7 @@ mod tests {
                     .collect(),
             ),
             Value::Array(items) => Value::Array(items.into_iter().map(legacy_keys).collect()),
-            other => other,
+            other @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => other,
         }
     }
 

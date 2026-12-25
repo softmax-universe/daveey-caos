@@ -2366,7 +2366,11 @@ mod tests {
                 assert!(merge.implementation.starts_with("git-merge-tree/"));
                 output
             }
-            resolution => panic!("expected merged resolution, got {resolution:?}"),
+            resolution @ (SourceTreeResolution::AlreadyApplied { .. }
+            | SourceTreeResolution::Direct { .. }
+            | SourceTreeResolution::Conflict { .. }) => {
+                panic!("expected merged resolution, got {resolution:?}")
+            }
         };
         let merged_commit = store.read_commit(&merged_output).unwrap();
         assert_eq!(merged_commit.parents, vec![ours.clone(), theirs.clone()]);
@@ -2441,7 +2445,11 @@ mod tests {
         .unwrap()
         {
             SourceTreeResolution::Merged { output, .. } => output,
-            other => panic!("equal trees must retain both histories: {other:?}"),
+            other @ (SourceTreeResolution::AlreadyApplied { .. }
+            | SourceTreeResolution::Direct { .. }
+            | SourceTreeResolution::Conflict { .. }) => {
+                panic!("equal trees must retain both histories: {other:?}")
+            }
         };
         assert_eq!(store.tree_of(&output).unwrap(), equal_tree);
         assert!(store.is_ancestor(&equal_current, &output).unwrap());
@@ -2463,7 +2471,11 @@ mod tests {
         let output =
             match reconcile(&mut store, &ours, &proposal, Some(&ours), &signature()).unwrap() {
                 SourceTreeResolution::Direct { output, .. } => output,
-                other => panic!("merge ancestry must advance the source tree: {other:?}"),
+                other @ (SourceTreeResolution::AlreadyApplied { .. }
+                | SourceTreeResolution::Merged { .. }
+                | SourceTreeResolution::Conflict { .. }) => {
+                    panic!("merge ancestry must advance the source tree: {other:?}")
+                }
             };
         assert_eq!(output, proposal);
         assert_eq!(store.tree_of(&output).unwrap(), ours_tree);
