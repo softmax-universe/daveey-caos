@@ -1,9 +1,9 @@
-//! The `grep` tool: validate the call, run the rgrep fold over the scope, render
+//! The `grep` tool: validate the call, run rgrep over the scope, render
 //! its sparse result as `path:linenum:line`.
 //!
 //! Two stages, named by `--stage` (SPEC, "Worker scripts"), because a worker may
 //! not block on a run: the first records a continuation and exits, and the server
-//! calls the second with the fold's result.
+//! calls the second with rgrep's result.
 //!
 //! * absent: check the pattern compiles and the scope exists, then `run-then` the
 //!   rgrep image (this tool's `--rgrep` arg) over the scope, with the pattern
@@ -95,10 +95,9 @@ fn start() -> Result<(), String> {
         return failed(&format!("the root: {reason}"));
     }
 
-    // The fold is the rgrep image with the pattern bound. Its cache key is
-    // (subtree, pattern), which is what makes a scoped search cheap.
+    // rgrep's image with the pattern bound: one job over the whole scope.
     let rgrep = cas_hash(&arg("rgrep"))?;
-    let fold = caos_curry(Arg::Hash(&rgrep), &[("pattern", Arg::Lit(&pattern))])?;
+    let search = caos_curry(Arg::Hash(&rgrep), &[("pattern", Arg::Lit(&pattern))])?;
 
     // `own_image` is the UNWRAPPED base: curry layers expand into args before a
     // request is stored, so the `then` rebinds `worker1` (the binary this image
@@ -113,7 +112,7 @@ fn start() -> Result<(), String> {
         then_args.push(("worker1", Arg::Path(&bin)));
     }
     let then = caos_curry(Arg::Path(&me), &then_args)?;
-    run_then(scope, Arg::Hash(&fold), Some(Arg::Hash(&then)))
+    run_then(scope, Arg::Hash(&search), Some(Arg::Hash(&then)))
 }
 
 fn render() -> Result<(), String> {
