@@ -3751,7 +3751,13 @@ fn result_block(id: &str, text: &str, is_error: bool) -> Value {
 /// Tell the model which ArgTree the tool ran as: it is the key of
 /// `GET /status/<hash>?all=1`, so it is how an agent looks at the tool's timing.
 fn append_trace_key(block: &mut Value, record: &CallRecord) {
-    let (Some(task), Some(content)) = (&record.task, block["content"].as_array_mut()) else {
+    // `get_mut`, not `block["content"]`: indexing a block with no `content`
+    // (`agent-wait`'s answer) inserts a null one, which a reader is then shown
+    // in place of the answer.
+    let (Some(task), Some(content)) = (
+        &record.task,
+        block.get_mut("content").and_then(Value::as_array_mut),
+    ) else {
         return;
     };
     content.push(json!({"type":"text","text":format!("trace: {task}")}));
