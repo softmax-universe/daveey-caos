@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -76,7 +77,12 @@ func bounded(dir string, limit time.Duration, name string, args ...string) ([]by
 		"-k", strconv.Itoa(int(killAfter.Seconds())), strconv.Itoa(int(limit.Seconds())), name}, args...)...)
 	cmd.Dir = dir
 	cmd.WaitDelay = pipeWait
-	return cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	// Succeeded, but something it started still held the pipe: not a failure.
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+	return out, err
 }
 
 // lsRemote exercises the whole client path to the server: git-remote-caos,
