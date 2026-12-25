@@ -40,6 +40,9 @@
 //! was dropped, deliberately, because it made the protocol ours alone and a
 //! ticket is already something to keep private. Treat one as you would a
 //! password to the server: it runs containers and holds every secret.
+//!
+//! A listener can be told to let in only the clients it knows ([`known`]). A
+//! client then keeps its key in a file ([`Client::connect_as`]). Off by default.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -48,8 +51,10 @@ use std::time::Duration;
 pub mod bridge;
 pub mod filter;
 pub mod http;
+pub mod known;
 
 pub use bridge::LoopbackBridge;
+pub use known::Admission;
 
 use iroh::endpoint::{presets, Connection, Incoming};
 /// The stream halves callers splice; re-exported so they need no iroh dependency
@@ -130,6 +135,11 @@ pub const DEFAULT_PORT: u16 = 11204;
 /// and git work perfectly. This changes the RELAY HOP ONLY: payloads stay
 /// end-to-end encrypted between endpoint keys.
 ///
+/// **AND ONLY FOR AN `https://` RELAY.** Reading the OS store fails on a machine
+/// that has none (a small container), and then the endpoint does not bind at all:
+/// "Invalid CA root configuration". A plain `http://` relay, or none, shows no
+/// certificate, so there the compiled-in roots stand in. They are as strict.
+///
 /// **NO PROXY, EITHER END.** iroh routes EVERY relay dial through a configured
 /// proxy — `dial_url` has no scheme test and no `no_proxy`, and it takes
 /// HTTP_PROXY, http_proxy, HTTPS_PROXY, https_proxy in turn — so a plain
@@ -138,8 +148,15 @@ pub const DEFAULT_PORT: u16 = 11204;
 /// `http://` URL, so a relay curl reaches directly is one iroh cannot reach at
 /// all. Nothing here needs a proxy: a relay named for this network is either
 /// directly reachable or unusable.
-fn base_endpoint_builder() -> iroh::endpoint::Builder {
-    Endpoint::builder(presets::Minimal).ca_tls_config(iroh_relay::tls::CaTlsConfig::system())
+fn base_endpoint_builder<'a>(
+    relays: impl IntoIterator<Item = &'a iroh::RelayUrl>,
+) -> iroh::endpoint::Builder {
+    let plain = relays.into_iter().all(|relay| relay.scheme() == "http");
+    Endpoint::builder(presets::Minimal).ca_tls_config(if plain {
+        iroh_relay::tls::CaTlsConfig::embedded()
+    } else {
+        iroh_relay::tls::CaTlsConfig::system()
+    })
 }
 
 /// The relay map for one URL, or why that URL cannot be one.
@@ -165,7 +182,7 @@ pub fn relay_map(relay: &iroh::RelayUrl) -> Result<iroh_relay::RelayMap, String>
 /// `connecting to <id>: timed out`. Which relay to use is a question only the
 /// operator can answer.
 pub fn endpoint_builder(relay: &iroh::RelayUrl) -> Result<iroh::endpoint::Builder, String> {
-    Ok(base_endpoint_builder().relay_mode(iroh::RelayMode::Custom(relay_map(relay)?)))
+    Ok(base_endpoint_builder([relay]).relay_mode(iroh::RelayMode::Custom(relay_map(relay)?)))
 }
 
 /// The CLIENT's builder: the relay comes from the TICKET, which is the only thing
@@ -184,7 +201,7 @@ pub fn client_endpoint_builder(ticket: &Ticket) -> iroh::endpoint::Builder {
         .relay_urls()
         .map(|url| url.to_string())
         .collect();
-    let builder = base_endpoint_builder();
+    let builder = base_endpoint_builder(ticket.addr.relay_urls());
     if relays.is_empty() {
         eprintln!("caos-iroh: this ticket carries no relay; only its direct addresses can work");
         return builder.relay_mode(iroh::RelayMode::Disabled);
@@ -253,11 +270,25 @@ pub struct Client {
 }
 
 impl Client {
-    /// Dial the ticket's endpoint. The client's own key is EPHEMERAL: the
-    /// listener does not authenticate the caller's identity, so there is
+    /// Dial the ticket's endpoint. The client's own key is EPHEMERAL: an
+    /// ordinary listener does not ask who the caller is, so there is
     /// no client key to store, lose, or have to enroll with a server.
     pub async fn connect(ticket: &Ticket) -> Result<Self, String> {
-        let endpoint = client_endpoint_builder(ticket)
+        Self::connect_as(ticket, None).await
+    }
+
+    /// Dial as the holder of `key`, for a listener that lets in only the clients
+    /// it knows ([`known`]); `None` is a new key for this connection.
+    ///
+    /// ONE LIVE ENDPOINT PER KEY. A relay sends the traffic for an id to whoever
+    /// connected with it last, so two processes sharing a key file cut each other
+    /// off.
+    pub async fn connect_as(ticket: &Ticket, key: Option<&SecretKey>) -> Result<Self, String> {
+        let mut builder = client_endpoint_builder(ticket);
+        if let Some(key) = key {
+            builder = builder.secret_key(key.clone());
+        }
+        let endpoint = builder
             .bind()
             .await
             .map_err(|e| format!("binding an iroh endpoint: {e}"))?;
@@ -346,11 +377,35 @@ impl Client {
             .connection
             .open_bi()
             .await
-            .map_err(|e| format!("opening a stream: {e}"))?;
+            .map_err(|e| self.explain(format!("opening a stream: {e}")))?;
         send.write_all(HELLO)
             .await
-            .map_err(|e| format!("writing the handshake: {e}"))?;
+            .map_err(|e| self.explain(format!("writing the handshake: {e}")))?;
         Ok((send, recv))
+    }
+
+    /// Whether this connection has ended, for whatever reason.
+    pub fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some()
+    }
+
+    /// Whether the server closed this connection because it does not know this
+    /// client ([`known::REFUSED`]).
+    ///
+    /// The handshake itself SUCCEEDS for such a client: the server learns the id
+    /// from it. So this becomes true a moment after `connect` returned.
+    pub fn is_refused(&self) -> bool {
+        self.connection
+            .close_reason()
+            .is_some_and(|reason| known::is_refusal(&reason))
+    }
+
+    /// An error on this connection, or the refusal that is behind it.
+    fn explain(&self, error: String) -> String {
+        if self.is_refused() {
+            return known::refusal_message();
+        }
+        error
     }
 
     /// Tell the peer we are done, so it frees the connection now instead of
@@ -416,7 +471,7 @@ pub async fn splice(
     let up = async move {
         let moved = tokio::io::copy(&mut local_read, &mut send)
             .await
-            .map_err(|e| format!("copying to the stream: {e}"))?;
+            .map_err(|e| format!("copying to the stream: {}", known::describe_io(e)))?;
         if trace {
             eprintln!("caos-iroh: up done after {moved} bytes");
         }
@@ -427,7 +482,7 @@ pub async fn splice(
     let down = async move {
         let moved = tokio::io::copy(&mut recv, &mut local_write)
             .await
-            .map_err(|e| format!("copying from the stream: {e}"))?;
+            .map_err(|e| format!("copying from the stream: {}", known::describe_io(e)))?;
         if trace {
             eprintln!("caos-iroh: down done after {moved} bytes");
         }
@@ -557,6 +612,8 @@ pub struct Server {
     /// Answer only the requests a runner needs, one per stream (see
     /// [`filter`]). Off, a stream is a raw splice to `to`.
     pub runner_only: bool,
+    /// Which clients to let in. Everyone, unless set (see [`known`]).
+    pub admission: Admission,
 }
 
 impl Server {
@@ -565,6 +622,7 @@ impl Server {
         Self {
             to: to.into(),
             runner_only: false,
+            admission: Admission::Everyone,
         }
     }
 
@@ -573,7 +631,14 @@ impl Server {
         Self {
             to: to.into(),
             runner_only: true,
+            admission: Admission::Everyone,
         }
+    }
+
+    /// The same forwarder, letting in only whom `admission` does.
+    pub fn admitting(mut self, admission: Admission) -> Self {
+        self.admission = admission;
+        self
     }
 
     /// Answer one connection's streams until the peer closes it.
@@ -589,10 +654,21 @@ impl Server {
             .map_err(|e| format!("accepting: {e}"))?
             .await
             .map_err(|e| format!("completing the handshake: {e}"))?;
-        let remote = connection.remote_id().fmt_short();
+        let id = connection.remote_id();
+        if !self.admission.admits(&id) {
+            connection.close(known::REFUSED.into(), REFUSED_REASON);
+            return Ok(());
+        }
+        let remote = match self.admission.name(&id) {
+            Some(name) => format!("{name} ({})", id.fmt_short()),
+            None => id.fmt_short().to_string(),
+        };
         eprintln!("caos-iroh: connected {remote}");
+        // A handle per stream being answered: how many there are is this count
+        // minus one.
+        let answering = Arc::new(());
         loop {
-            let (send, recv) = match connection.accept_bi().await {
+            let (mut send, mut recv) = match connection.accept_bi().await {
                 Ok(pair) => pair,
                 // Includes the ordinary end: the peer closed the connection.
                 Err(error) => {
@@ -600,8 +676,23 @@ impl Server {
                     return Ok(());
                 }
             };
+            // AGAIN FOR EACH STREAM: a connection lives as long as its client, so
+            // checked only above, a client taken off the list would stay in.
+            if !self.admission.admits(&id) {
+                if Arc::strong_count(&answering) == 1 {
+                    connection.close(known::REFUSED.into(), REFUSED_REASON);
+                    return Ok(());
+                }
+                // What it already runs may finish, so only this stream ends. The
+                // errors say the peer ended it first, which is as good.
+                let _ = send.reset(known::REFUSED.into());
+                let _ = recv.stop(known::REFUSED.into());
+                continue;
+            }
             let server = self.clone();
+            let answering = answering.clone();
             tokio::spawn(async move {
+                let _answering = answering;
                 if let Err(error) = server.answer(send, recv).await {
                     eprintln!("caos-iroh: stream: {error}");
                 }
@@ -766,6 +857,9 @@ impl Server {
         tokio::try_join!(up, down).map(|_| ())
     }
 }
+
+/// The text beside [`known::REFUSED`], for a client that shows it.
+const REFUSED_REASON: &[u8] = b"this client is not on the server's list";
 
 /// Answer a stream with a refusal and finish it.
 async fn refuse(send: &mut SendStream, refusal: &filter::Refusal) -> Result<(), String> {

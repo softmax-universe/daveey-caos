@@ -14,6 +14,10 @@
 //!   --url-file` writes the file, runnerd waits for it. The file wins over
 //!   `CAOS_SERVER_URL`, because it is the more specific of the two.
 //!
+//! `CAOS_SERVER_KEY_FILE=<path>` goes with a ticket: the bridge keeps its iroh key
+//! there (created 0600 on first use) and so has the same id each time, for a
+//! server that lets in only the clients it knows (`caos_iroh::known`).
+//!
 //! The file may itself hold a `caos://` ticket, which is the normal case for a
 //! runner host: the ticket is written once at install time and never changes
 //! shape, so there is nothing to keep in sync with a port.
@@ -94,6 +98,7 @@ pub(crate) fn resolve(
     env_url: Option<&str>,
     default: &str,
     token: Option<&str>,
+    key_file: Option<&str>,
 ) -> Result<Resolved, String> {
     let raw = raw_url(url_file, env_url, default, FILE_WAIT)?;
     if !caos_iroh::is_caos_url(&raw) {
@@ -103,15 +108,21 @@ pub(crate) fn resolve(
         });
     }
     let ticket = caos_iroh::Ticket::parse(&raw)?;
+    let key = key_file
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| caos_iroh::load_or_create_secret(Path::new(path)))
+        .transpose()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|e| format!("starting a runtime for the caos:// bridge: {e}"))?;
-    let bridge = runtime.block_on(caos_iroh::LoopbackBridge::bind(
+    let bridge = runtime.block_on(caos_iroh::LoopbackBridge::bind_addr(
         ticket,
-        0,
+        (std::net::Ipv4Addr::LOCALHOST, 0).into(),
         token.map(str::to_string),
+        key,
     ))?;
     let url = bridge.url();
     eprintln!("caos-runnerd: serving a caos:// ticket as {url}");
@@ -200,17 +211,33 @@ mod tests {
 
     #[test]
     fn a_plain_url_needs_no_bridge() {
-        let resolved = resolve(None, Some("http://127.0.0.1:19090"), "http://d", None).unwrap();
+        let resolved =
+            resolve(None, Some("http://127.0.0.1:19090"), "http://d", None, None).unwrap();
         assert_eq!(resolved.url, "http://127.0.0.1:19090");
         assert!(resolved._bridge.is_none());
     }
 
     #[test]
     fn a_bad_ticket_is_refused_up_front() {
-        let err = resolve(None, Some("caos://not-a-ticket"), "http://d", None)
+        let err = resolve(None, Some("caos://not-a-ticket"), "http://d", None, None)
             .err()
             .expect("refused");
         assert!(err.contains("invalid endpoint ticket"), "{err}");
+    }
+
+    #[test]
+    fn a_key_file_is_created_once_and_kept() {
+        let dir = scratch("key");
+        let file = dir.join("state").join("key");
+        let url = caos_iroh::Ticket::for_secret_bytes(&[9u8; 32]).to_url();
+        let start = || resolve(None, Some(&url), "http://d", None, file.to_str()).unwrap();
+        drop(start());
+        let first = std::fs::read_to_string(&file).unwrap();
+        drop(start());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+        std::fs::write(&file, "not a key").unwrap();
+        assert!(resolve(None, Some(&url), "http://d", None, file.to_str()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -218,7 +245,7 @@ mod tests {
         // A ticket for a key nobody holds: binding the bridge dials nothing (the
         // connection is made by the first request).
         let url = caos_iroh::Ticket::for_secret_bytes(&[9u8; 32]).to_url();
-        let resolved = resolve(None, Some(&url), "http://d", Some("tok")).unwrap();
+        let resolved = resolve(None, Some(&url), "http://d", Some("tok"), None).unwrap();
         assert!(
             resolved.url.starts_with("http://127.0.0.1:"),
             "{}",

@@ -140,6 +140,18 @@
 #                             Advertised at CAOS_STACK_IROH_ADVERTISE's hosts on
 #                             these ports. Needs CAOS_STACK_IROH=yes (the relay)
 #                             and the registry and redis in this group.
+#   CAOS_STACK_KNOWN_CLIENTS  a fourth runner endpoint, for lasting machines that
+#                             keep one id (design/iroh-transport.md, "Known
+#                             clients"): the same as `server`, but it checks who
+#                             dials against $CAOS_STACK_STATE/known-clients.
+#                               machines  UDP 11208 -> the server (:80),
+#                                         --runner-only
+#                             "off" (default): no such endpoint. "enforce": only
+#                             the clients on the list get in, and NOBODY while the
+#                             file is missing or broken. "report": everyone gets
+#                             in, and the ones not listed are logged. The other
+#                             endpoints never check. Needs
+#                             CAOS_STACK_RUNNER_TICKETS=yes.
 #
 # Passed through to runnerd untouched, because they are the caller's business:
 # DOCKER_HOST (which engine), CAOS_DOCKER_NETWORK (which netns workers join),
@@ -489,8 +501,9 @@ if [ "${CAOS_STACK_RUNNER_TICKETS:-no}" = yes ]; then
   if [ "$CAOS_STACK_REGISTRY" != yes ] || [ "$CAOS_STACK_REDIS" != yes ]; then
     fail "CAOS_STACK_RUNNER_TICKETS=yes needs this group's own registry and redis to hand out"
   fi
-  start_runner_endpoint() { # <service> <udp port> <to>
+  start_runner_endpoint() { # <service> <udp port> <to> [serve flag ...]
     local service=$1 port=$2 to=$3 addr
+    shift 3
     local state="$CAOS_STACK_STATE/iroh-runner/$service"
     mkdir -p "$state"
     # The client listener's hosts, on this listener's port: same machine, same
@@ -499,25 +512,38 @@ if [ "${CAOS_STACK_RUNNER_TICKETS:-no}" = yes ]; then
     for addr in ${CAOS_STACK_IROH_ADVERTISE:-}; do
       advertise+=(--advertise "${addr%:*}:$port")
     done
-    # Only the SERVER endpoint is filtered: it is the one that answers HTTP the
-    # server could mistake for a client's (`/mcp`, `/secrets/push`). The registry
-    # and redis endpoints reach a different protocol on a different port, which
-    # the runner-only HTTP filter would refuse outright.
-    local filter=()
-    if [ "$service" = server ]; then
-      filter=(--runner-only)
-    fi
     start "caos-iroh-runner-$service" "$CAOS_STACK_BIN/caos-iroh" serve \
       --state "$state" \
       --port "$port" \
       --to "$to" \
       --relay "$CAOS_IROH_RELAY" \
-      ${filter[@]+"${filter[@]}"} \
+      "$@" \
       ${advertise[@]+"${advertise[@]}"}
   }
-  start_runner_endpoint server 11205 127.0.0.1:80
+  # Only the endpoints that reach the SERVER are filtered: they answer HTTP the
+  # server could mistake for a client's (`/mcp`, `/secrets/push`). The registry
+  # and redis endpoints reach a different protocol on a different port, which
+  # the runner-only HTTP filter would refuse outright.
+  start_runner_endpoint server 11205 127.0.0.1:80 --runner-only
   start_runner_endpoint registry 11206 127.0.0.1:5000
   start_runner_endpoint redis 11207 "127.0.0.1:$CAOS_STACK_REDIS_PORT"
+fi
+
+# Its OWN endpoint and ticket rather than a check on `server`: a runner in an
+# auto-scaling group is a new machine each time and can be on no list, so the two
+# kinds of machine cannot share a checked ticket.
+case "${CAOS_STACK_KNOWN_CLIENTS:-off}" in
+off) known_flag= ;;
+report) known_flag=--known-clients-report ;;
+enforce) known_flag=--known-clients ;;
+*) fail "CAOS_STACK_KNOWN_CLIENTS is off, report or enforce, not '$CAOS_STACK_KNOWN_CLIENTS'" ;;
+esac
+if [ -n "$known_flag" ]; then
+  if [ "${CAOS_STACK_RUNNER_TICKETS:-no}" != yes ]; then
+    fail "CAOS_STACK_KNOWN_CLIENTS=$CAOS_STACK_KNOWN_CLIENTS needs CAOS_STACK_RUNNER_TICKETS=yes"
+  fi
+  start_runner_endpoint machines 11208 127.0.0.1:80 --runner-only \
+    "$known_flag" "$CAOS_STACK_STATE/known-clients"
 fi
 
 # --- the publish: stream the nix primitive's image -------------------------------

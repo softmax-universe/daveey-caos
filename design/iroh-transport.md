@@ -291,6 +291,52 @@ environment, and it is right only on a host whose local processes are already
 trusted with the runner. Pair it with a `--runner-only` ticket, so the token buys
 the runner endpoints and nothing more.
 
+### Known clients
+
+Whoever has a ticket gets in, so shutting one machine out means a new ticket for
+all of them. For the few lasting machines that dial a stack (Cogora, a coglet
+runtime, a Mac) there can be a ticket of their own whose listener also checks WHO
+dials: `CAOS_KNOWN_CLIENTS=report|enforce` for `caosd up --runner-tickets` adds the
+endpoint `machines` (UDP 11208, `caosd runner-ticket machines`). It reaches what the
+`server` runner ticket reaches. Off by default, and the other tickets are never
+checked.
+
+- **The client keeps its key in a file** and so has the same endpoint id each
+  time: `caos-iroh listen --key-file`, `CAOS_SERVER_KEY_FILE` for `runnerd
+  --backend=macos`. `caos-iroh id --key-file <path>` prints the id. One running
+  process per key file: a relay sends the traffic for an id to whoever connected
+  with it last.
+- **The server has a list**, `known-clients` in the stack's state dir (beside
+  `blacklist`): one `<endpoint id> <name>` a line, `#` for comments. It is read
+  again when it changes and checked at every connection and every stream, so an
+  edit counts from the next request. Write it elsewhere and `mv` it into place.
+- **`enforce` with a missing or broken list lets nobody in.** The log says why.
+  The listener stays up: exiting would take the stack down over a typo.
+- **`report` lets everybody in** and logs each id that `enforce` would refuse. Run
+  it for some days first.
+- **A refusal is the QUIC application error code 403**
+  (`caos_iroh::known::REFUSED`), so a client can tell it from a server that is
+  gone. A client that is not on the list has its CONNECTION closed with it, just
+  after a handshake that succeeds. One that is taken off while a request of its
+  runs gets it on each new STREAM (reset and stopped), what runs finishes, and
+  the connection is closed once nothing does. A bridge that was refused dials
+  again after 10 s at the earliest.
+
+It proves which machine dials and nothing more: a known client still reaches
+every ref whose name it knows, and whose work a request is, the reader key says.
+
+Two kinds of client cannot be on a list, and keep the unchecked tickets.
+`caos-cli`, git and `iroh-vhost` have a new id each time. And a runner in an
+auto-scaling group is a new machine each time, which is why this is a separate
+ticket and not a check on `server`. THE CHECK DOES NOT PROTECT THOSE TICKETS: who
+gets hold of the runner tickets can still, without being on any list, read and
+change refs whose names they know, start jobs, push images to the registry and
+change results in redis. Where no `CAOS_RUNNER_TOKEN` is set they can also poll as
+a runner, and so be handed jobs WITH the secrets granted to them. Keep these
+tickets where only the group's own role can read them, and set the token.
+
+### The filter's list
+
 **What the filter is built from.** The allow list is the server's route table
 (`server/src/main.rs` `handle`/`route`, `server/src/git.rs` `is_git_path`),
 narrowed to what a runner, its workers and git's helper call, plus `GET /usage`,

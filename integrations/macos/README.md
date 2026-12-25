@@ -36,6 +36,11 @@ both if it finds them. `CAOSRunner` reaches the server itself:
   first line of that file, and `CAOSRunner` waits up to 60s for it to appear. It
   wins over `--server-url`.
 
+With a ticket, `CAOS_SERVER_KEY_FILE=<path>` in the installer's environment makes
+the runner keep its iroh key there, for a server that lets in only the machines it
+knows (`design/iroh-transport.md`, "Known clients"). `caos-iroh id --key-file
+<path>` prints the id for the server's list.
+
 `caos-iroh listen <caos://ticket> --url-file <path>` does the same bridging as a
 standalone process, for a program that is not `CAOSRunner`.
 

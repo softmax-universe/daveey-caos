@@ -260,7 +260,7 @@ async fn read_more(recv: &mut RecvStream, into: &mut Vec<u8>) -> Result<bool, St
     // something subtly different.
     let read = AsyncReadExt::read(recv, &mut buf)
         .await
-        .map_err(|e| format!("reading the response: {e}"))?;
+        .map_err(|e| format!("reading the response: {}", crate::known::describe_io(e)))?;
     into.extend_from_slice(&buf[..read]);
     Ok(read > 0)
 }
