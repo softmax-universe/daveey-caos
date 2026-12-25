@@ -135,6 +135,11 @@ pub const DEFAULT_PORT: u16 = 11204;
 /// and git work perfectly. This changes the RELAY HOP ONLY: payloads stay
 /// end-to-end encrypted between endpoint keys.
 ///
+/// **AND ONLY FOR AN `https://` RELAY.** Reading the OS store fails on a machine
+/// that has none (a small container), and then the endpoint does not bind at all:
+/// "Invalid CA root configuration". A plain `http://` relay, or none, shows no
+/// certificate, so there the compiled-in roots stand in. They are as strict.
+///
 /// **NO PROXY, EITHER END.** iroh routes EVERY relay dial through a configured
 /// proxy — `dial_url` has no scheme test and no `no_proxy`, and it takes
 /// HTTP_PROXY, http_proxy, HTTPS_PROXY, https_proxy in turn — so a plain
@@ -143,8 +148,15 @@ pub const DEFAULT_PORT: u16 = 11204;
 /// `http://` URL, so a relay curl reaches directly is one iroh cannot reach at
 /// all. Nothing here needs a proxy: a relay named for this network is either
 /// directly reachable or unusable.
-fn base_endpoint_builder() -> iroh::endpoint::Builder {
-    Endpoint::builder(presets::Minimal).ca_tls_config(iroh_relay::tls::CaTlsConfig::system())
+fn base_endpoint_builder<'a>(
+    relays: impl IntoIterator<Item = &'a iroh::RelayUrl>,
+) -> iroh::endpoint::Builder {
+    let plain = relays.into_iter().all(|relay| relay.scheme() == "http");
+    Endpoint::builder(presets::Minimal).ca_tls_config(if plain {
+        iroh_relay::tls::CaTlsConfig::embedded()
+    } else {
+        iroh_relay::tls::CaTlsConfig::system()
+    })
 }
 
 /// The relay map for one URL, or why that URL cannot be one.
@@ -170,7 +182,7 @@ pub fn relay_map(relay: &iroh::RelayUrl) -> Result<iroh_relay::RelayMap, String>
 /// `connecting to <id>: timed out`. Which relay to use is a question only the
 /// operator can answer.
 pub fn endpoint_builder(relay: &iroh::RelayUrl) -> Result<iroh::endpoint::Builder, String> {
-    Ok(base_endpoint_builder().relay_mode(iroh::RelayMode::Custom(relay_map(relay)?)))
+    Ok(base_endpoint_builder([relay]).relay_mode(iroh::RelayMode::Custom(relay_map(relay)?)))
 }
 
 /// The CLIENT's builder: the relay comes from the TICKET, which is the only thing
@@ -189,7 +201,7 @@ pub fn client_endpoint_builder(ticket: &Ticket) -> iroh::endpoint::Builder {
         .relay_urls()
         .map(|url| url.to_string())
         .collect();
-    let builder = base_endpoint_builder();
+    let builder = base_endpoint_builder(ticket.addr.relay_urls());
     if relays.is_empty() {
         eprintln!("caos-iroh: this ticket carries no relay; only its direct addresses can work");
         return builder.relay_mode(iroh::RelayMode::Disabled);
