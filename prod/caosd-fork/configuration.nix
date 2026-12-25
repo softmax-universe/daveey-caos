@@ -64,6 +64,7 @@ in
     # How many jobs wait, which is what adds runner machines.
     ../runner-fork/queue-metric.nix
     ./disk-metric.nix
+    ./offsite.nix
   ];
 
   caos.datadog.enable = false;

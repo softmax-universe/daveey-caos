@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# Copies what is new in the server's git store to S3, a moment after it was written, and
+# puts a store together again from those copies.
+#
+#   caos-offsite loop                      copy forever, one look every OFFSITE_SECONDS
+#   caos-offsite once                      one look
+#   caos-offsite restore <git dir> [until] into a new or an older store, as of the last
+#                                          copy, or the last one not after `until`
+#                                          (20261225T163000)
+#
+# The store only gains files: objects are never changed, and nothing repacks or deletes
+# them while the server runs. So a copy is a tar of the object files that are new since the
+# last one, plus the whole list of refs, which is small. The refs are read BEFORE the
+# objects are listed: whatever a ref names was stored before it, so it is in this copy or
+# an earlier one. Every OFFSITE_FULL_HOURS a copy has all objects and starts a new chain.
+#
+# It only reads the store and never holds a lock in it. If a copy fails, the next one
+# takes in what that one had. The names of private refs are in the copies, so their bucket
+# has to be as closed as the disk. They do not have the server's keys, its secrets, or the
+# registry: a restore starts from the last snapshot of the disk, where there is one.
+set -euo pipefail
+
+target="${OFFSITE_TARGET:?s3://<bucket>/<prefix>, or a directory}" # without a slash at the end
+state=${OFFSITE_STATE:-/var/lib/caos-offsite}
+seconds=${OFFSITE_SECONDS:-30}
+full_hours=${OFFSITE_FULL_HOURS:-12}
+
+put() { # <file> <name>
+  case "$target" in
+    s3://*) aws s3 cp --only-show-errors "$1" "$target/$2" ;;
+    *) cp "$1" "$target/.$2" && mv "$target/.$2" "$target/$2" ;;
+  esac
+}
+get_all() { # <folder> <names, one a line>: many small files, so not one by one
+  local day days=()
+  case "$target" in
+    s3://*)
+      while read -r day; do days+=(--include "$day*"); done < <(cut -c1-8 <<< "$2" | sort -u)
+      aws s3 cp --recursive --only-show-errors "$target/" "$1" --exclude '*' "${days[@]}"
+      ;;
+    *) while read -r day; do cp "$target/$day" "$1/"; done <<< "$2" ;;
+  esac
+}
+names() { # every copy, oldest first
+  case "$target" in
+    s3://*) aws s3 ls "$target/" | awk '{ print $4 }' ;;
+    *) ls "$target" ;;
+  esac | grep -E '^[0-9]{8}T[0-9]{6}-(full|part)\.tar\.zst$' | LC_ALL=C sort
+}
+
+once() {
+  local git=${OFFSITE_GIT:?the git directory} work=$state/work now name kind=part since=0 last=none
+  now=$(date +%s)
+  name=$(date -u -d "@$now" +%Y%m%dT%H%M%S)
+  mkdir -p "$state"
+  rm -rf "$work"
+  mkdir "$work"
+  if [ -e "$state/last" ]; then
+    read -r last since < "$state/last"
+  fi
+  # A second full copy starts a chain that does not need the first.
+  if [ "$last" = none ] || [ $((now - $(cat "$state/full"))) -ge $((full_hours * 3600)) ]; then
+    kind=full
+    since=0
+  fi
+  if [ "$last" = "$name" ]; then return 0; fi
+
+  git --git-dir="$git" for-each-ref --format='%(objectname) %(refname)' > "$work/refs"
+  cp "$git/HEAD" "$work/HEAD"
+  # Names that begin with tmp_ are still being written. The clock of file times may run a
+  # little behind, so this looks back further than the last copy, and leaves out what that
+  # one saw.
+  find "$git/objects" -ignore_readdir_race -name 'tmp_*' -prune -o -type f -newerct "@$((since > 60 ? since - 60 : 0))" \
+    -printf 'objects/%P\0' | LC_ALL=C sort -z > "$work/seen"
+  if [ "$kind" = full ]; then
+    cp "$work/seen" "$work/files"
+  else
+    LC_ALL=C comm -z -23 "$work/seen" "$state/seen" > "$work/files"
+  fi
+  if [ "$kind" = part ] && [ ! -s "$work/files" ] && cmp -s "$work/refs" "$state/refs"; then
+    say_age 0
+    return 0
+  fi
+  echo "$last" > "$work/after"
+  tar -C "$work" -cf "$work/copy" refs HEAD after
+  tar -C "$git" --null -T "$work/files" -rf "$work/copy"
+  zstd -q -3 --rm "$work/copy" -o "$work/copy.zst"
+  put "$work/copy.zst" "$name-$kind.tar.zst"
+  mv "$work/refs" "$state/refs"
+  mv "$work/seen" "$state/seen"
+  if [ "$kind" = full ]; then echo "$now" > "$state/full"; fi
+  echo "$name $now" > "$state/last.new"
+  mv "$state/last.new" "$state/last"
+  echo "caos-offsite: $name-$kind, $(tr -cd '\0' < "$work/files" | wc -c) objects, $(stat -c %s "$work/copy.zst") bytes"
+  say_age 0
+}
+
+# How old the last good look is, for the alarm.
+say_age() { # <seconds>
+  echo "$(($(date +%s) - $1))" > "$state/good"
+  if [ -n "${OFFSITE_METRIC:-}" ] && [ $(($(date +%s) - $(cat "$state/told" 2>/dev/null || echo 0))) -ge 60 ]; then
+    aws cloudwatch put-metric-data --namespace "$OFFSITE_METRIC" --metric-name OffsiteCopyGood \
+      --value 1 --unit Count && date +%s > "$state/told"
+  fi || true
+}
+
+loop() {
+  while :; do
+    # As a program of its own: in an `if`, `set -e` would not stop it at a failure.
+    "$BASH" "$0" once || echo "caos-offsite: this copy failed, the next one makes up for it" >&2
+    sleep "$seconds"
+  done
+}
+
+restore() {
+  local git=$1 until=${2:-99999999T999999} work all chain name after before=none first=yes
+  all=$(names | awk -v until="$until" 'substr($0, 1, 15) <= until')
+  chain=$(awk '/-full/ { n = 0 } { line[n++] = $0 } END { for (i = 0; i < n; i++) print line[i] }' <<< "$all")
+  case "$chain" in
+    *-full.tar.zst*) ;;
+    *) echo "caos-offsite: no full copy there" >&2; return 1 ;;
+  esac
+  if [ ! -e "$git" ]; then git init -q --bare "$git"; fi
+  work=$(mktemp -d "$git/../offsite.XXXXXX")
+  mkdir "$work/copies"
+  get_all "$work/copies" "$chain"
+  while read -r name; do
+    mkdir "$work/new"
+    zstd -qdc "$work/copies/$name" | tar -C "$work/new" -xf - --no-same-owner
+    # A copy that is missing in between would leave holes that show up much later.
+    # One that reaches further back than it had to is fine.
+    after=$(cat "$work/new/after")
+    if [ "$first" = no ] && [[ "$after" > "$before" ]]; then
+      echo "caos-offsite: $name comes after $after, but $before was found" >&2
+      return 1
+    fi
+    first=no
+    before=${name:0:15}
+    # Over what is there: a file that a crash left empty is replaced.
+    if [ -d "$work/new/objects" ]; then cp -rf --preserve=mode "$work/new/objects/." "$git/objects/"; fi
+    mv "$work/new/refs" "$work/refs"
+    mv "$work/new/HEAD" "$work/HEAD"
+    rm -rf "$work/new"
+  done <<< "$chain"
+  # The refs become exactly the list. Kept: what was there, beside the store.
+  if [ -n "$(find "$git/refs" -type f -print -quit)" ] || [ -e "$git/packed-refs" ]; then
+    mkdir "$git/../refs-before-$before"
+    cp -a "$git/refs" "$git/../refs-before-$before/"
+    if [ -e "$git/packed-refs" ]; then mv "$git/packed-refs" "$git/../refs-before-$before/"; fi
+  fi
+  find "$git/refs" -type f -delete
+  LC_ALL=C sort -k2 "$work/refs" > "$git/packed-refs"
+  cp "$work/HEAD" "$git/HEAD"
+  rm -rf "$work"
+  echo "caos-offsite: $git is as of $before, $(wc -l < "$git/packed-refs") refs. Looking for holes."
+  git --git-dir="$git" fsck --full --no-dangling
+  echo "caos-offsite: complete"
+}
+
+case "${1:-}" in
+  loop | once) "$1" ;;
+  restore) restore "${2:?the git directory}" "${3:-}" ;;
+  *) sed -n '2,/^set /p' "$0" | sed '$d' >&2; exit 2 ;;
+esac

@@ -11,8 +11,9 @@ from asking for the volume to the first good answer, `git fsck` clean, every
 object of the current tree of 11 coglets intact. That covers steps 1 to 5 and a
 server started on the copy. Steps 6 to 9 have not been done on this server yet.
 
-What it does not bring back: anything written after the snapshot. An hourly
-snapshot took 30 minutes to 2 hours to complete, so that can be about 2 hours.
+What it does not bring back: anything written after the snapshot, up to about an hour
+and a quarter. For the git store, where everything but the registry is, step 5 closes
+that gap to less than a minute, with the copies `offsite.sh` keeps in S3.
 
 1. Take the newest snapshot of the data disk whose state is `completed`.
 2. Make a volume of it in the zone of the machine, and wait until it is
@@ -30,8 +31,17 @@ snapshot took 30 minutes to 2 hours to complete, so that can be about 2 hours.
    `caos/stack/iroh-runner` in the copy aside. They hold the keys of the tickets as
    of the snapshot, revoked ones too. The start makes new keys. Two listeners with
    one key must never be online together.
-5. `git fsck --full --no-dangling` on the store in the copy. Compare the number of
-   refs with what you expect.
+5. Bring the store in the copy up to the last copy in S3, with the target from
+   `caos/offsite.env`. It ends with `git fsck`, and moves the refs of the snapshot to
+   `caos/stack/refs-before-<time>`. For an earlier moment, say after a mistake, add that
+   time (`20261225T163000`, UTC).
+
+   ```
+   OFFSITE_TARGET=s3://<bucket>/store offsite.sh restore <the copy>/caos/stack/git
+   ```
+
+   Compare the number of refs with what you expect. After a restore the copying starts a
+   new chain: remove `/var/lib/caos-offsite` if this machine copied before.
 6. Stop `caosd`. Unmount and detach the old disk, and keep it. Mount the copy at
    `/data` and start `caosd`.
 7. Put the new tickets into their secrets, never through a log or a terminal:
