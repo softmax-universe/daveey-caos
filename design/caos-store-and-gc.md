@@ -48,10 +48,10 @@ in-process reader and the parent of the git subprocesses that write to it.
   (`/info/refs`, `/git-upload-pack`, `/git-receive-pack`), whose
   subprocesses write to the same directory.
 - Side repositories inside `git_dir` point at the server's objects through
-  `objects/info/alternates`: `caos-commit-checks/` (validates pushed commits
-  with `pack-objects --stdout | index-pack --strict`), `caos-imports/`
-  (staging for `POST /git/import`, plus completion markers), and the
-  locator's disposable `--depth=1` repo. `secrets.git` is deliberately not
+  `objects/info/alternates`: `caos-imports/` (staging for `POST /git/import`,
+  plus completion markers) and the locator's disposable `--depth=1` repo. A
+  posted commit needs none: `commit_check.rs` checks it in the server's process,
+  as strictly as `index-pack --strict`. `secrets.git` is deliberately not
   linked: no alternates, no fetch endpoint, `gc.auto 0`,
   `core.logAllRefUpdates false`, `git prune --expire=now` after every push,
   because a replaced secret must be gone.
