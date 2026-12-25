@@ -487,9 +487,10 @@ jobs:
   # from fork PRs and this workflow does not run on pull_request, so only
   # pushes to this repository reach the server.
   test:
-    # Not `test`: that name is the pull-request check of test.yml, and a skipped
-    # job of the same name would count as that check passing.
-    name: caos-test
+    # `test` upstream, where that name is a required check. Elsewhere this job
+    # is skipped and `test` is the check of test.yml, so it must not share the
+    # name: a skipped job would count as that check passing.
+    name: ${{ github.repository == 'softmax-universe/caos' && 'test' || 'caos-test' }}
     if: github.repository == 'softmax-universe/caos'
     runs-on: ubuntu-latest
     # Runs queued behind other suites on the nix runner took up to 74 minutes
