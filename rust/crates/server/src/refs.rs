@@ -31,10 +31,12 @@
 //! round this module (a `git push` to the same repository) is noticed by the
 //! once-a-second recheck.
 
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::ref_files::Outcome;
 use crate::{Config, HttpError};
 
 /// The one place refs do not reach: the secret store.
@@ -46,7 +48,7 @@ pub(crate) const PROTECTED: &str = "refs/keys";
 pub(crate) const ABSENT: &str = "absent";
 
 /// Git's spelling of "no old value" on an `update-ref` command line.
-const ZEROS: &str = "0000000000000000000000000000000000000000";
+pub(crate) const ZEROS: &str = "0000000000000000000000000000000000000000";
 
 /// The longest a `ref-then` may wait. A day: long enough for any human-paced
 /// handshake, short enough that a forgotten waiter does not hold a server
@@ -123,12 +125,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), HttpError> {
             format!("ref {name:?} must be under refs/"),
         ));
     }
-    let ok = Command::new("git")
-        .args(["check-ref-format", name])
-        .status()
-        .map_err(|e| HttpError::new(500, format!("running git check-ref-format: {e}")))?
-        .success();
-    if !ok {
+    if !crate::ref_files::is_valid_name(name) {
         return Err(HttpError::new(
             400,
             format!("{name:?} is not a valid ref name (git check-ref-format refuses it)"),
@@ -137,42 +134,12 @@ pub(crate) fn validate_name(name: &str) -> Result<(), HttpError> {
     Ok(())
 }
 
-/// The ref's current value.
-///
-/// `for-each-ref` rather than `show-ref --verify` or `rev-parse`: it answers a
-/// missing ref with no output and success, so ABSENT and BROKEN cannot be
-/// confused (AGENTS.md), and it never guesses at a short name. Its pattern
-/// also matches refs BELOW the name, which is why the output is filtered for
-/// the exact one.
+/// The ref's current value, read from git's files (`mod ref_files`). A ref
+/// whose file is damaged is an error, never ABSENT (AGENTS.md).
 pub(crate) fn read(git_dir: &str, name: &str) -> Result<Value, HttpError> {
-    let output = Command::new("git")
-        .args([
-            "-C",
-            git_dir,
-            "for-each-ref",
-            "--format=%(objectname) %(refname)",
-            name,
-        ])
-        .output()
-        .map_err(|e| HttpError::new(500, format!("running git for-each-ref: {e}")))?;
-    if !output.status.success() {
-        return Err(HttpError::new(
-            500,
-            format!(
-                "reading {name}: git for-each-ref exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        ));
-    }
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some((oid, refname)) = line.split_once(' ') {
-            if refname == name {
-                return Value::parse(oid).map_err(|e| HttpError::new(500, format!("{name}: {e}")));
-            }
-        }
-    }
-    Ok(Value::Absent)
+    crate::ref_files::read(Path::new(git_dir), name)
+        .map(|oid| oid.map_or(Value::Absent, Value::Oid))
+        .map_err(|e| HttpError::new(500, format!("reading {name}: {e}")))
 }
 
 /// One ref's move: to `new` (a delete for [`Value::Absent`]) if it holds what
@@ -195,6 +162,7 @@ pub(crate) fn set(
 ) -> Result<(), HttpError> {
     set_many(
         git_dir,
+        &gix::open(git_dir).unwrap(),
         &[Update {
             name: name.to_string(),
             new: new.clone(),
@@ -206,7 +174,23 @@ pub(crate) fn set(
 /// Move several refs as ONE transaction: every expectation holds and every ref
 /// moves, or none does and nothing moved. A stale expectation is a 409 that
 /// names the ref and the value it actually has. The one-ref case is `set`.
-pub(crate) fn set_many(git_dir: &str, updates: &[Update]) -> Result<(), HttpError> {
+/// `objects` is the store in `git_dir`, to look the new values up in.
+pub(crate) fn set_many(
+    git_dir: &str,
+    objects: &gix::Repository,
+    updates: &[Update],
+) -> Result<(), HttpError> {
+    set_many_after(git_dir, objects, updates, &|| Ok(()))
+}
+
+/// [`set_many`], with the new values' objects stored but perhaps not flushed
+/// yet: `flush` does that, and is called before any ref moves.
+pub(crate) fn set_many_after(
+    git_dir: &str,
+    objects: &gix::Repository,
+    updates: &[Update],
+    flush: &dyn Fn() -> std::io::Result<()>,
+) -> Result<(), HttpError> {
     if updates.is_empty() {
         return Err(HttpError::new(400, "a ref update needs at least one ref"));
     }
@@ -219,17 +203,26 @@ pub(crate) fn set_many(git_dir: &str, updates: &[Update]) -> Result<(), HttpErro
             ));
         }
         if let Value::Oid(oid) = &update.new {
-            let kind = object_kind(git_dir, oid)?;
-            if kind != "commit" {
-                return Err(HttpError::new(
-                    400,
-                    format!(
-                        "{oid} is a {kind}: a ref names a commit \
-                         (`caos put-commit` mints one)"
-                    ),
-                ));
-            }
+            require_commit(objects, oid, None)?;
         }
+    }
+
+    match crate::ref_files::move_refs(Path::new(git_dir), updates, flush)
+        .map_err(|e| HttpError::new(500, format!("moving refs: {e}")))?
+    {
+        Outcome::Moved => {
+            notify();
+            return Ok(());
+        }
+        Outcome::Stale { index, current } => {
+            let Update { name, expected, .. } = &updates[index];
+            let expected = match expected {
+                Expected::Is(value) => value.text(),
+                Expected::Any => "any value",
+            };
+            return Err(conflict(name, &current, expected));
+        }
+        Outcome::UseGit => flush()?,
     }
 
     // Deleting a ref that is already gone needs no git at all, and `update-ref
@@ -345,6 +338,7 @@ fn hide_other_refs(message: &str, updates: &[Update]) -> String {
 fn run_update_ref(git_dir: &str, commands: &str) -> Result<std::process::Output, HttpError> {
     use std::io::Write;
     let mut child = Command::new("git")
+        .envs(crate::git_env())
         .args(["-C", git_dir, "update-ref", "--stdin"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -369,18 +363,45 @@ fn conflict(name: &str, current: &Value, expected: &str) -> HttpError {
     )
 }
 
-fn object_kind(git_dir: &str, oid: &str) -> Result<String, HttpError> {
-    let output = Command::new("git")
-        .args(["-C", git_dir, "cat-file", "-t", oid])
-        .output()
-        .map_err(|e| HttpError::new(500, format!("running git cat-file: {e}")))?;
-    if !output.status.success() {
+fn object_kind(objects: &gix::Repository, oid: &str) -> Result<gix::object::Kind, HttpError> {
+    gix::ObjectId::from_hex(oid.as_bytes())
+        .ok()
+        .and_then(|id| objects.find_header(id).ok())
+        .map(|header| header.kind())
+        .ok_or_else(|| {
+            HttpError::new(
+                400,
+                format!("{oid} is not in the store: put it before pointing a ref at it"),
+            )
+        })
+}
+
+/// Refuse `oid` as a ref's value unless it is a commit: of the kind `sent`, or
+/// else as stored.
+pub(crate) fn require_commit(
+    objects: &gix::Repository,
+    oid: &str,
+    sent: Option<gix::object::Kind>,
+) -> Result<(), HttpError> {
+    let kind = match sent {
+        Some(kind) => kind,
+        None => object_kind(objects, oid)?,
+    };
+    if kind != gix::object::Kind::Commit {
         return Err(HttpError::new(
             400,
-            format!("{oid} is not in the store: put it before pointing a ref at it"),
+            format!(
+                "{oid} is a {kind}: a ref names a commit \
+                 (`caos put-commit` mints one)"
+            ),
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(())
+}
+
+/// Whether an object of any kind is stored as `oid`.
+pub(crate) fn is_stored(objects: &gix::Repository, oid: &str) -> bool {
+    object_kind(objects, oid).is_ok()
 }
 
 /// Wake every waiter: something may have changed.
@@ -444,23 +465,30 @@ pub(crate) fn set_endpoint(config: &Config, body: &str) -> Result<Vec<u8>, HttpE
     let json: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| HttpError::new(400, format!("POST /ref wants a JSON object: {e}")))?;
     if let Some(list) = json.get("updates") {
-        let list = list
-            .as_array()
-            .ok_or_else(|| HttpError::new(400, "\"updates\" must be an array"))?;
-        let updates = list
-            .iter()
-            .map(parse_update)
-            .collect::<Result<Vec<_>, _>>()?;
-        set_many(&config.git_dir, &updates)?;
-        let mut answer = String::new();
-        for update in &updates {
-            answer.push_str(&format!("{} {}\n", update.name, update.new.text()));
-        }
-        return Ok(answer.into_bytes());
+        let updates = parse_updates(list)?;
+        set_many(&config.git_dir, &config.repo.to_thread_local(), &updates)?;
+        return Ok(moved(&updates).into_bytes());
     }
     let updates = [parse_update(&json)?];
-    set_many(&config.git_dir, &updates)?;
+    set_many(&config.git_dir, &config.repo.to_thread_local(), &updates)?;
     Ok(format!("{}\n", updates[0].new.text()).into_bytes())
+}
+
+/// What a request with `updates` is answered: a line `<ref> <value>` for each.
+pub(crate) fn moved(updates: &[Update]) -> String {
+    updates
+        .iter()
+        .map(|update| format!("{} {}\n", update.name, update.new.text()))
+        .collect()
+}
+
+/// The `updates` of a request.
+pub(crate) fn parse_updates(list: &serde_json::Value) -> Result<Vec<Update>, HttpError> {
+    list.as_array()
+        .ok_or_else(|| HttpError::new(400, "\"updates\" must be an array"))?
+        .iter()
+        .map(parse_update)
+        .collect()
 }
 
 /// One `{"name", "value", "expected"?}`.
@@ -517,6 +545,10 @@ mod tests {
 
         fn path(&self) -> &str {
             self.dir.to_str().unwrap()
+        }
+
+        fn objects(&self) -> gix::Repository {
+            gix::open(&self.dir).unwrap()
         }
 
         fn git(&self, args: &[&str], stdin: &str) -> String {
@@ -686,6 +718,7 @@ mod tests {
         // Both created in one go.
         set_many(
             repo.path(),
+            &repo.objects(),
             &[update(x, &a, absent.clone()), update(y, &b, absent.clone())],
         )
         .unwrap();
@@ -696,6 +729,7 @@ mod tests {
         // does not move although its own expectation held.
         let lost = set_many(
             repo.path(),
+            &repo.objects(),
             &[
                 update(x, &b, Expected::Is(a.clone())),
                 update(y, &a, Expected::Is(a.clone())),
@@ -710,6 +744,7 @@ mod tests {
         // A create-only that finds the ref there also refuses the whole.
         let exists = set_many(
             repo.path(),
+            &repo.objects(),
             &[
                 update("refs/caos/req/z", &a, absent.clone()),
                 update(x, &b, absent),
@@ -722,6 +757,7 @@ mod tests {
         // A move and a delete together.
         set_many(
             repo.path(),
+            &repo.objects(),
             &[
                 update(x, &b, Expected::Is(a.clone())),
                 update(y, &Value::Absent, Expected::Is(b.clone())),
@@ -735,13 +771,19 @@ mod tests {
         assert_eq!(
             set_many(
                 repo.path(),
+                &repo.objects(),
                 &[update(x, &a, Expected::Any), update(x, &b, Expected::Any)]
             )
             .unwrap_err()
             .status,
             400
         );
-        assert_eq!(set_many(repo.path(), &[]).unwrap_err().status, 400);
+        assert_eq!(
+            set_many(repo.path(), &repo.objects(), &[])
+                .unwrap_err()
+                .status,
+            400
+        );
     }
 
     #[test]

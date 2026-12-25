@@ -5,6 +5,8 @@
 //! * `GET  /object/<hash>` — return the serialized object (`<type> <size>\0…`).
 //! * `HEAD /object/<hash>` — 200/404, no body: is it stored? (`put` prunes on it.)
 //! * `POST /object/` — store the serialized object in the body, return its hash.
+//! * `POST /objects`, `POST /read` — several objects and refs in one request
+//!   ([`mod batch`]).
 //!
 //! Compute:
 //!
@@ -59,7 +61,9 @@
 //! and the request router.
 
 mod approved;
+mod batch;
 mod blacklist;
+mod commit_check;
 mod compute;
 mod eval_cache;
 mod git;
@@ -70,6 +74,7 @@ mod locator;
 mod loose;
 mod mcp;
 mod push;
+mod ref_files;
 mod refs;
 mod remote_git;
 mod runner;
@@ -196,8 +201,10 @@ fn set_stack_limit(bytes: u64) -> std::io::Result<u64> {
 /// disposition for these signals to PID 1, so without an explicit handler
 /// `docker stop` (and `caosd down`'s Ctrl-C) would hang until the 10s `SIGKILL`.
 fn install_termination_handlers() {
-    // Async-signal-safe: we hold no state that needs flushing, so just exit.
+    // Async-signal-safe. The only state to put in order is the locks of refs
+    // that are being moved.
     extern "C" fn terminate(_signum: std::ffi::c_int) {
+        ref_files::finish_before_exit();
         unsafe { exit_now(0) }
     }
     extern "C" {
@@ -1072,6 +1079,8 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
             request.as_reader().read_to_end(&mut body)?;
             storage::post_object(config, &body)
         }
+        Method::Post if path == "/objects" => batch::store_endpoint(config, request),
+        Method::Post if path == "/read" => batch::read_endpoint(config, request),
         Method::Post if path == "/ref" => {
             let mut body = String::new();
             request.as_reader().read_to_string(&mut body)?;

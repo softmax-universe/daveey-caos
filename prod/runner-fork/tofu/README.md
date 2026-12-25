@@ -5,22 +5,32 @@ Two auto-scaling groups in daveey-caos's AWS account, beside its server:
 | group | machines | what each runs |
 |---|---|---|
 | `daveey-caos-runner` | 0 to 3 m7i.4xlarge, 200 GB | `runner-fork`: container jobs, 8 at a time |
-| `daveey-caos-coglet-runner` | 0 or 1 m7i.large, 30 GB | `coglet-runner-fork`: Wasm coglets |
+| `daveey-caos-coglet-runner` | 1 to 4 m7i.large, or none, 30 GB | `coglet-runner-fork`: Wasm coglets |
 
 As in production, a machine boots a bare NixOS image and switches itself to the
 revision in an SSM parameter, takes its tickets from Secrets Manager and its system
 from a private Nix cache, has no open port, and is reached over SSM.
 
-Different from production: the container group follows the work.
+Different from production: the groups follow the work. The container group:
 
 * **More.** Each minute the server reports how many container jobs have no slot
   (`../queue-metric.nix`). After two such minutes an alarm adds a machine, or two for
   nine jobs and more. The server's own slots take the first jobs.
-* **Fewer.** A machine without a job for 30 minutes stops taking jobs, waits for one
-  that arrived at that moment, and removes itself (`../configuration.nix`). AWS never
-  chooses one, because **a runner that is removed with a job makes the server wait for
-  that job forever**. The same holds when you remove one by hand: drain it first with
-  `docker kill --signal USR1 caos-runner` and wait until that container is gone.
+* **Fewer.** Jobs are spread over all machines, so none is idle for long. Each machine
+  asks the server every minute whether the others could do all the work with a quarter
+  of their slots to spare. After 15 such minutes one of them, the least busy first,
+  takes no more jobs, finishes those it has and removes itself; if jobs wait before
+  that, it stays (`../configuration.nix`). AWS never chooses one, because **a runner
+  that is removed with a job makes the server wait for that job forever**.
+
+To remove one by hand, let it finish first: on the machine, `touch
+/run/caos-shrink/leaving` and `docker kill --signal USR1 caos-runner`. It removes
+itself once its jobs are done, or stays if jobs wait.
+
+The coglet group keeps the average CPU near 50%. Its machines share 8 fixed runtimes out
+among them, so the coglets stay with their runtime while machines come and go
+(`../../coglet-runner/configuration.nix`). It may have as many machines as
+`coglet_runner_max` says; 0, the default, means none.
 
 ## First time
 
@@ -35,11 +45,10 @@ Different from production: the container group follows the work.
 
 2. `tofu init -backend-config=bucket=daveey-caos-tofu-767406518141 -backend-config=region=us-west-2`,
    then `tofu apply -var runner_max=0`. This makes everything except machines.
-3. The Nix cache is optional. Without it each new machine builds its system itself,
-   many minutes long. To use it, an administrator makes a key pair
-   (`nix key generate-secret --key-name daveey-caos-1`), stores the secret half in
-   `daveey-caos/nix-cache-signing-key`, and commits the public half as
-   `prod/runner-fork/nix-cache.pub`.
+3. The Nix cache, without which each new machine compiles its system itself for about
+   ten minutes. Fill it once (step 1 of "A new revision"); that also makes the key pair.
+   Commit the public half, which is in the log, as `prod/runner-fork/nix-cache.pub`, and
+   `tofu apply` again.
 4. On the server, with runner tickets on, write the tickets without printing them:
 
    ```sh
@@ -53,7 +62,8 @@ Different from production: the container group follows the work.
    `daveey-caos/coglet-runner/token` ([prod/README.md](../../README.md), "The fork's
    own server").
 
-   For the coglet runner, `daveey-caos/coglet-runner/{ticket,runtime-id,cogora-token}`.
+   For the coglet runners, `daveey-caos/coglet-runner/{ticket,runtime-ids,cogora-login}`.
+   Each runtime also needs `cogorad add-runtime` in Cogora.
 5. Do "A new revision", then `tofu apply`. Try one machine by hand first:
    `aws autoscaling set-desired-capacity --auto-scaling-group-name daveey-caos-runner --desired-capacity 1`.
 
@@ -61,13 +71,15 @@ Different from production: the container group follows the work.
 
 The server and the container runners must run the same one.
 
-1. If the cache is used, build the runner's system on a Linux machine with an
-   administrator's sign-in and put it there. The server's role cannot, as in production:
+1. Fill the cache. A machine builds the systems of `$REV`, signs and uploads them, and
+   ends itself (`cache.tf`):
 
    ```sh
-   nix build github:softmax-universe/daveey-caos/$REV#nixosConfigurations.runner-fork.config.system.build.toplevel
-   nix copy --to "s3://daveey-caos-767406518141?region=us-west-2&secret-key=<key file>" ./result
+   aws ssm put-parameter --region us-west-2 --overwrite --name /daveey-caos/cache-revision --value $REV
+   aws ec2 run-instances --region us-west-2 --launch-template LaunchTemplateName=daveey-caos-cache
    ```
+
+   The newest log below `s3://daveey-caos-767406518141/cache-log/` says whether it worked.
 
 2. Stop `caosd`, so that no runner can claim a job, and remove each container runner
    with `aws autoscaling terminate-instance-in-auto-scaling-group --instance-id <id>
@@ -75,9 +87,9 @@ The server and the container runners must run the same one.
 3. Write `$REV` to `/daveey-caos/deployed-revision`, switch the server, start `caosd`.
    New machines boot the new revision.
 
-The coglet runner follows cogora instead. Upload the binary as `cogorad/<commit>` to
+The coglet runners follow cogora instead. Upload the binary as `cogorad/<commit>` to
 the bucket, write `<commit> <sha256>` to `/daveey-caos/cogorad-release`, and
-`systemctl restart coglet-runner` on the machine. Its coglets continue from Chaos.
+`systemctl restart coglet-runner-fetch` on each machine. The coglets continue from Chaos.
 
 ## The Macs
 

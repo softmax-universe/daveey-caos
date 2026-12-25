@@ -153,6 +153,96 @@ pub(crate) fn write_durable(objects: &Path, kind: Kind, data: &[u8]) -> io::Resu
     Ok(id)
 }
 
+/// fsync all of `files`. The kernel is told to start writing every one of them
+/// first, so on ext4 one journal commit covers them together. One after the
+/// other they cost a commit each: 64 small files took 8.6 ms that way, and 1 ms
+/// this way.
+pub(crate) fn sync_files(files: &[File]) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if files.len() > 1 {
+        use std::ffi::{c_int, c_uint};
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn sync_file_range(fd: c_int, offset: i64, length: i64, flags: c_uint) -> c_int;
+        }
+        const SYNC_FILE_RANGE_WRITE: c_uint = 2;
+        for file in files {
+            // Only a hint, so a failure does not matter: the fsync below counts.
+            // A length of 0 is the whole file.
+            let _ = unsafe { sync_file_range(file.as_raw_fd(), 0, 0, SYNC_FILE_RANGE_WRITE) };
+        }
+    }
+    files.iter().try_for_each(File::sync_all)
+}
+
+/// How many files [`sync_paths`] holds open at a time.
+const SYNC_AT_ONCE: usize = 256;
+
+/// [`sync_files`] by path. fsync works on a read-only descriptor on Linux.
+fn sync_paths<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> io::Result<()> {
+    let mut paths = paths.into_iter().peekable();
+    while paths.peek().is_some() {
+        let files = paths
+            .by_ref()
+            .take(SYNC_AT_ONCE)
+            .map(File::open)
+            .collect::<io::Result<Vec<_>>>()?;
+        sync_files(&files)?;
+    }
+    Ok(())
+}
+
+/// Objects that [`write_batch`] stored, whose names a crash could still lose.
+/// Nothing durable may point at them, and nobody may be told that they are
+/// stored, before [`Unsynced::sync`].
+#[must_use]
+pub(crate) struct Unsynced(HashSet<PathBuf>);
+
+impl Unsynced {
+    /// Make the names durable. Costs next to nothing the second time, or when
+    /// something else committed the filesystem's journal in between.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        sync_paths(&self.0)
+    }
+}
+
+/// Store several objects with as few flushes as possible: all are written to
+/// temporary files, flushed together, and renamed into place children first.
+/// The caller has checked that everything they reference is stored or among
+/// them, and calls [`Unsynced::sync`].
+pub(crate) fn write_batch(objects: &Path, batch: &[(Kind, &[u8])]) -> io::Result<Unsynced> {
+    struct Temporary(PathBuf);
+    impl Drop for Temporary {
+        fn drop(&mut self) {
+            // Gone already if it was renamed.
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    // The directories of objects that are there already count too: another
+    // request may have renamed one in a moment ago and not flushed it yet.
+    let mut dirs = HashSet::from([objects.to_path_buf()]);
+    let mut children = HashMap::new();
+    let mut written = HashMap::new();
+    for (kind, data) in batch {
+        let (id, bytes) = encode(*kind, data)?;
+        let (dir, path) = object_path(objects, &id);
+        dirs.insert(dir.clone());
+        if written.contains_key(&id) || is_stored(&path) {
+            continue;
+        }
+        fs::create_dir_all(&dir)?;
+        let temporary = Temporary(write_temp(objects, &bytes, false)?);
+        written.insert(id, (temporary, path));
+        children.insert(id, references(*kind, data)?);
+    }
+    sync_paths(written.values().map(|(temporary, _)| &temporary.0))?;
+    for id in publication_order(&children) {
+        let (temporary, path) = &written[&id];
+        fs::rename(&temporary.0, path)?;
+    }
+    Ok(Unsynced(dirs))
+}
+
 /// How old a temporary file must be before [`sweep_temporaries`] treats it as a
 /// crash's leftover. Several servers share one store (every test stack shares
 /// its host's), so a younger file may belong to a live writer between its
@@ -316,14 +406,12 @@ impl Staging {
         let order = publication_order(&self.children);
         // Flush exactly the staged files, not the whole filesystem: `syncfs`
         // waits for every dirty page of every other writer on the volume (and
-        // makes their fsyncs wait behind it). fsync works on a read-only
-        // descriptor on Linux.
-        for id in &order {
-            let (_, staged) = object_path(&self.dir, id);
-            File::open(&staged)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| other(format!("syncing {id}: {error}")))?;
-        }
+        // makes their fsyncs wait behind it).
+        let staged: Vec<PathBuf> = order
+            .iter()
+            .map(|id| object_path(&self.dir, id).1)
+            .collect();
+        sync_paths(&staged).map_err(|error| other(format!("syncing staged objects: {error}")))?;
         let data_synced = started.elapsed();
         let mut made = HashSet::new();
         for id in &order {
@@ -342,11 +430,7 @@ impl Staging {
         let renamed = started.elapsed();
         // Make the names durable: every fan-out directory renamed into, and
         // `objects` itself when a fan-out directory was created.
-        for dir in &made {
-            File::open(dir)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| other(format!("syncing {}: {error}", dir.display())))?;
-        }
+        sync_paths(&made).map_err(|error| other(format!("syncing directories: {error}")))?;
         if std::env::var_os("CAOS_LOOSE_TIMING").is_some() {
             eprintln!(
                 "caos: loose publish: {} objects, {} dirs; fsync files {:?}, renames {:?}, fsync dirs {:?}",

@@ -1,6 +1,6 @@
 # What every runner machine of the fork's own server shares: the AWS region of its
-# secrets, and a private binary cache in its own account. An administrator fills it
-# (tofu/README.md, "A new revision"), so that a new machine downloads its system
+# secrets, and a private binary cache in its own account. A machine that lives
+# only for that fills it (tofu/cache.tf), so that a new machine downloads its system
 # instead of compiling caos for many minutes while jobs wait.
 { lib, ... }:
 {
