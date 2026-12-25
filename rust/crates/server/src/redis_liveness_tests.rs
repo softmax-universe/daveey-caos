@@ -241,10 +241,7 @@ fn redis_liveness_failed_image_memo_is_logged_and_the_image_converts() {
             };
             let image = repo.write_object(&tree).unwrap().to_string();
             let converted = convert_git_image(&config, &image).unwrap();
-            assert!(
-                converted.starts_with("unused/caos@sha256:"),
-                "{converted}"
-            );
+            assert!(converted.starts_with("unused/caos@sha256:"), "{converted}");
         },
     );
     let Some(log) = log else { return };
