@@ -38,6 +38,9 @@ func post(c conf, text string) delivery {
 		return postFailed{err.Error()}
 	}
 	webhook := strings.TrimSpace(string(file))
+	if webhook == "" {
+		return postFailed{"secret slack-webhook is empty"}
+	}
 	body := w.Check(json.Marshal(map[string]string{"text": text}))
 	req, err := http.NewRequest(http.MethodPost, webhook, bytes.NewReader(body))
 	if err != nil {
