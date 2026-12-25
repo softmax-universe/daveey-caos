@@ -10,14 +10,15 @@
 //! ticket, named once at startup, and every connection to it is spliced to that
 //! endpoint byte for byte. It is for clients that cannot put a ticket anywhere —
 //! a docker daemon pulling `localhost:5000/...`, a redis client — and is how a
-//! remote caos runner reaches its server's services (prod/runner).
+//! remote caos runner reaches its server's services (prod/runner). Its tickets
+//! must come from `caos-iroh serve`, which answers many streams on a connection.
 
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use iroh::endpoint::{presets, Connection, SendStream};
+use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, RelayMode};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -62,7 +63,8 @@ as the Origin of one that names the ticket's host), for backends that check it.
 
 pin listens on each ADDR and splices every connection, unread, to the endpoint
 of the ticket in TICKET-FILE. Any TCP protocol works, HTTP or not. The files are
-read once, at startup.";
+read once, at startup. The tickets must come from `caos-iroh serve`: connections
+share an iroh connection, and `dumbpipe listen-tcp` closes it after the first.";
 
 #[tokio::main]
 async fn main() {
@@ -236,34 +238,117 @@ async fn pin_loop(
     text: String,
     ticket: EndpointTicket,
 ) -> Result<(), String> {
-    let (text, ticket) = (Arc::new(text), Arc::new(ticket));
+    let pinned = Arc::new(Pinned { dialer, text, ticket, open: Mutex::default() });
     loop {
         let (tcp, _) = listener.accept().await.map_err(|e| format!("accept: {e}"))?;
-        let (dialer, text, ticket) = (dialer.clone(), text.clone(), ticket.clone());
+        let pinned = pinned.clone();
         tokio::spawn(async move {
-            if let Err(error) = splice_pinned(tcp, &dialer, &text, &ticket).await {
+            if let Err(error) = splice_pinned(tcp, &pinned).await {
                 eprintln!("iroh-vhost: {error}");
             }
         });
     }
 }
 
+/// How many streams one iroh connection carries at a time. A listener lets a peer
+/// have 100 open, and one more would wait until another ends, which may be a job
+/// that waits for the very request held up here.
+const STREAMS: usize = 64;
+
+/// How long a connection may hear nothing before new streams go to another. The
+/// listener answers a heartbeat every 5 s, so after a restart it is the old
+/// connection that stays silent, for 30 s until it times out.
+const SILENCE: Duration = Duration::from_secs(8);
+
+/// How long the gateway dials.
+const GATEWAY_DIAL: Duration = Duration::from_secs(30);
+
+/// How long to dial for a pinned port. Requests wait for each other here, and a
+/// new dial reaches a listener that just came back sooner than an old one, which
+/// repeats itself ever more slowly.
+const PIN_DIAL: Duration = Duration::from_secs(10);
+
+/// The endpoint of one ticket and the connections to it.
+///
+/// A JOB OPENS A TCP CONNECTION FOR EVERY FILE IT READS, thousands in a few
+/// seconds. With an iroh connection for each, nearly all of their time went into
+/// handshakes. A stream on an open connection costs none.
+struct Pinned {
+    dialer: Arc<Dialer>,
+    text: String,
+    ticket: EndpointTicket,
+    open: Mutex<Vec<Shared>>,
+}
+
+/// A connection that carries many streams.
+struct Shared {
+    connection: Connection,
+    /// Cloned for each stream in use: how many are is the count minus one.
+    in_use: Arc<()>,
+    /// Ends when the connection has gone silent or was closed.
+    watch: tokio::task::JoinHandle<()>,
+}
+
+impl Shared {
+    fn new(connection: Connection) -> Self {
+        let watch = tokio::spawn(silence(connection.clone()));
+        Self { connection, in_use: Arc::new(()), watch }
+    }
+}
+
+/// Returns once `connection` has received nothing for [`SILENCE`], or is closed.
+async fn silence(connection: Connection) {
+    let received = || connection.stats().udp_rx.datagrams;
+    let (mut last, mut since) = (received(), Instant::now());
+    while connection.close_reason().is_none() && since.elapsed() < SILENCE {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let now = received();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+    }
+}
+
+impl Pinned {
+    /// A new stream. It counts as in use until the handle is dropped.
+    async fn stream(&self) -> Result<(SendStream, RecvStream, Arc<()>), String> {
+        loop {
+            let (connection, in_use, fresh) = {
+                // Held while dialling, so that requests which come together share
+                // the connection.
+                let mut open = self.open.lock().await;
+                // Streams on a silent one go on: it may yet come back.
+                open.retain(|shared| {
+                    shared.connection.close_reason().is_none() && !shared.watch.is_finished()
+                });
+                match open.iter().find(|shared| Arc::strong_count(&shared.in_use) <= STREAMS) {
+                    Some(shared) => (shared.connection.clone(), shared.in_use.clone(), false),
+                    None => {
+                        let connection = self.dialer.connection(&self.text, &self.ticket, PIN_DIAL).await?;
+                        let shared = Shared::new(connection.clone());
+                        let in_use = shared.in_use.clone();
+                        open.push(shared);
+                        (connection, in_use, true)
+                    }
+                }
+            };
+            match connection.open_bi().await {
+                Ok((send, recv)) => return Ok((send, recv, in_use)),
+                Err(error) if fresh => return Err(format!("opening a stream: {error}")),
+                // It ended just now, and is not found again.
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
 /// One TCP connection, one stream, no parsing. There is no HTTP to answer a
 /// failed dial with, so the client sees a hangup and the reason goes to stderr.
-async fn splice_pinned(
-    tcp: TcpStream,
-    dialer: &Dialer,
-    text: &str,
-    ticket: &EndpointTicket,
-) -> Result<(), String> {
-    let connection = dialer.connection(text, ticket).await?;
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(|e| format!("opening a stream: {e}"))?;
+async fn splice_pinned(tcp: TcpStream, pinned: &Pinned) -> Result<(), String> {
+    let (mut send, mut recv, _in_use) = pinned.stream().await?;
     send.write_all(HANDSHAKE).await.map_err(|e| format!("handshake: {e}"))?;
     let (mut local_read, mut local_write) = tcp.into_split();
-    let id = ticket.endpoint_addr().id.fmt_short();
+    let id = pinned.ticket.endpoint_addr().id.fmt_short();
     // Each direction ends on its own, as in `handle`.
     let up = async {
         if let Err(error) = tokio::io::copy(&mut local_read, &mut send).await {
@@ -299,10 +384,11 @@ async fn accept_loop(
 }
 
 /// One iroh endpoint per ticket, kept for the next request, and a NEW
-/// connection for every request.
+/// connection for every call. The gateway makes one per request; [`Pinned`]
+/// shares them.
 ///
 /// The endpoint is the expensive part (it binds and reaches a relay). The
-/// connection must not be shared: `dumbpipe listen-tcp` serves exactly one
+/// gateway's connections must not be shared: `dumbpipe listen-tcp` serves exactly one
 /// stream per connection and then closes the connection, so a second stream on
 /// it, or any stream racing the first, dies with "connection lost". That is
 /// what `dumbpipe connect-tcp` does too: a connection per TCP connection.
@@ -312,7 +398,7 @@ struct Dialer {
 }
 
 impl Dialer {
-    async fn connection(&self, key: &str, ticket: &EndpointTicket) -> Result<Connection, String> {
+    async fn connection(&self, key: &str, ticket: &EndpointTicket, limit: Duration) -> Result<Connection, String> {
         let mut addr = ticket.endpoint_addr().clone();
         // Debugging aid: keep only the endpoint id and relay, which is how a
         // listener on another network is reached, and which a listener on this
@@ -336,7 +422,7 @@ impl Dialer {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), endpoint.connect(addr.clone(), ALPN))
+        tokio::time::timeout(limit, endpoint.connect(addr.clone(), ALPN))
             .await
             .map_err(|_| format!("connecting to {}: timed out", addr.id.fmt_short()))?
             .map_err(|e| format!("connecting to {}: {e}", addr.id.fmt_short()))
@@ -412,7 +498,7 @@ async fn handle(
         strip_path: (place == "path").then_some(ticket_text.as_str()),
         drop_ticket_header: place == "header",
     };
-    let connection = match dialer.connection(&ticket_text, &ticket).await {
+    let connection = match dialer.connection(&ticket_text, &ticket, GATEWAY_DIAL).await {
         Ok(connection) => connection,
         Err(error) => return refuse(tcp, "502 Bad Gateway", &error).await,
     };
@@ -751,6 +837,89 @@ async fn forward_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `caos-iroh serve` in small: answers every stream of every connection with
+    /// the bytes it got, once the other side has sent them all.
+    async fn listener(connections: Arc<AtomicUsize>) -> (Endpoint, EndpointTicket) {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let addr = iroh::EndpointAddr::new(endpoint.id()).with_ip_addr(endpoint.bound_sockets()[0]);
+        let accepting = endpoint.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = accepting.accept().await {
+                connections.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let connection = incoming.await.unwrap();
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        tokio::spawn(async move {
+                            let got = recv.read_to_end(1024).await.unwrap();
+                            assert_eq!(&got[..HANDSHAKE.len()], HANDSHAKE);
+                            send.write_all(&got[HANDSHAKE.len()..]).await.unwrap();
+                            send.finish().unwrap();
+                        });
+                    }
+                });
+            }
+        });
+        (endpoint, EndpointTicket::new(addr))
+    }
+
+    async fn pinned(ticket: EndpointTicket) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(pin_loop(listener, Arc::new(Dialer::default()), "ticket".to_string(), ticket));
+        addr
+    }
+
+    #[tokio::test]
+    async fn pinned_requests_share_connections() {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (_endpoint, ticket) = listener(connections.clone()).await;
+        let addr = pinned(ticket).await;
+        // One after the other: all on one connection.
+        for i in 0..100u32 {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(&i.to_be_bytes()).await.unwrap();
+            tcp.shutdown().await.unwrap();
+            assert_eq!(tcp.read_u32().await.unwrap(), i);
+        }
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+        // More at once than a listener lets one connection have: none waits.
+        let mut open = Vec::new();
+        for i in 0..3 * STREAMS as u32 {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(&i.to_be_bytes()).await.unwrap();
+            open.push(tcp);
+        }
+        for (i, tcp) in open.iter_mut().enumerate().rev() {
+            tcp.shutdown().await.unwrap();
+            assert_eq!(tcp.read_u32().await.unwrap(), i as u32);
+        }
+        assert!((3..=4).contains(&connections.load(Ordering::Relaxed)));
+    }
+
+    #[tokio::test]
+    async fn a_pinned_port_dials_again_when_the_connection_ends() {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (endpoint, ticket) = listener(connections.clone()).await;
+        let pinned = Pinned {
+            dialer: Arc::new(Dialer::default()),
+            text: "ticket".to_string(),
+            ticket,
+            open: Mutex::default(),
+        };
+        drop(pinned.stream().await.unwrap());
+        pinned.open.lock().await[0].connection.close(0u32.into(), b"");
+        drop(pinned.stream().await.unwrap());
+        assert_eq!(connections.load(Ordering::Relaxed), 2);
+        drop(endpoint);
+    }
 
     #[test]
     fn host_round_trips_through_labels() {
