@@ -13,8 +13,9 @@ from a private Nix cache, has no open port, and is reached over SSM.
 
 Nix jobs (`required-nix=true`: every flake build) go to a second runner on the same
 machine, `caos-nix-runner`. Production has one machine for them, whose disk stays. Here
-their store is on the machine's own disk and goes with it, so the first build on a new
-machine starts cold.
+their store is on the machine's own disk and goes with it. A new machine first copies
+the core of the commits in `/daveey-caos/core-revisions` from the Nix cache
+(`../store-fill.nix`), so its first build needs no compiling of dependencies.
 
 Different from production: the groups follow the work. The container group:
 
@@ -89,6 +90,10 @@ The server and the container runners must run the same one.
    aws ssm put-parameter --region us-west-2 --overwrite --name /daveey-caos/cache-revision --value $REV
    aws ec2 run-instances --region us-west-2 --launch-template LaunchTemplateName=daveey-caos-cache
    ```
+
+   It also builds the core of each commit in `/daveey-caos/core-revisions`, with spaces
+   between. Put those there that jobs pin; a commit with the same Rust dependencies as
+   one of them needs no entry of its own.
 
    The newest log below `s3://daveey-caos-767406518141/cache-log/` says whether it worked.
 

@@ -214,7 +214,7 @@ locals {
   kinds = {
     runner = {
       secrets    = [for s in aws_secretsmanager_secret.runner_ticket : s.arn]
-      parameters = [aws_ssm_parameter.deployed_revision.arn]
+      parameters = [aws_ssm_parameter.deployed_revision.arn, aws_ssm_parameter.core_revisions.arn]
       tag        = "caos-leaving"
     }
     coglet-runner = {

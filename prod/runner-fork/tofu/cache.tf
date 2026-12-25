@@ -12,6 +12,14 @@ resource "aws_ssm_parameter" "cache_revision" {
   lifecycle { ignore_changes = [value] }
 }
 
+resource "aws_ssm_parameter" "core_revisions" {
+  name        = "/daveey-caos/core-revisions"
+  description = "The commits, with spaces between, whose core a new runner machine has ready for nix jobs (../store-fill.nix)."
+  type        = "String"
+  value       = "unset"
+  lifecycle { ignore_changes = [value] }
+}
+
 resource "aws_iam_role" "cache" {
   name               = "daveey-caos-cache"
   assume_role_policy = data.aws_iam_policy_document.ec2.json
@@ -30,7 +38,7 @@ resource "aws_iam_role_policy_attachment" "cache_shell" {
 data "aws_iam_policy_document" "cache" {
   statement {
     actions   = ["ssm:GetParameter"]
-    resources = [aws_ssm_parameter.cache_revision.arn]
+    resources = [aws_ssm_parameter.cache_revision.arn, aws_ssm_parameter.core_revisions.arn]
   }
   # The first machine makes the key, so the secret half never leaves AWS.
   statement {
@@ -48,7 +56,7 @@ data "aws_iam_policy_document" "cache" {
   # Not `cogorad/`, which is in the same bucket.
   statement {
     actions = ["s3:PutObject"]
-    resources = [for path in ["nix-cache-info", "*.narinfo", "nar/*", "cache-log/*"] :
+    resources = [for path in ["nix-cache-info", "*.narinfo", "nar/*", "core/*", "cache-log/*"] :
     "${aws_s3_bucket.store.arn}/${path}"]
   }
 }
@@ -84,7 +92,7 @@ locals {
         timerConfig.OnActiveSec = "30s";
       };
       systemd.services.caos-cache = {
-        path = [ pkgs.git config.nix.package pkgs.awscli2 ];
+        path = [ pkgs.git config.nix.package pkgs.awscli2 pkgs.jq ];
         environment.HOME = "/root";
         serviceConfig = {
           Type = "oneshot";
@@ -133,6 +141,10 @@ locals {
               nix-store --query --requisites --include-outputs "$drv"
             fi
           done < "$RUNTIME_DIRECTORY/built" > "$RUNTIME_DIRECTORY/all"
+          # And the sources that flake.lock names: GitHub makes a machine that asks for
+          # them wait for minutes when it has had too many requests.
+          sources() { nix flake archive --json "$1" | jq -r '.. | .path? // empty' | sort -u; }
+          sources "github:softmax-universe/daveey-caos/$rev" >> "$RUNTIME_DIRECTORY/all"
           grep -v '\.drv$' "$RUNTIME_DIRECTORY/all" | sort -u > "$RUNTIME_DIRECTORY/paths"
           # Asked once for the sign-in: under load the machine does not answer each of
           # nix's own requests for it in time, and the upload breaks off.
@@ -143,6 +155,36 @@ locals {
             --stdin < "$RUNTIME_DIRECTORY/paths"
           echo "in the cache for $rev:"
           cat "$RUNTIME_DIRECTORY/built"
+
+          # What the nix jobs of a core build (../store-fill.nix): the results, and what
+          # the workspace itself is built from, because the next commit changes only that.
+          revisions=$(aws ssm get-parameter --region ${local.region} \
+            --name ${aws_ssm_parameter.core_revisions.name} --query Parameter.Value --output text)
+          if [ "$revisions" = unset ]; then revisions=; fi
+          for core in $revisions; do
+            packages=github:softmax-universe/daveey-caos/$core#packages.x86_64-linux
+            nix build --no-link --print-out-paths \
+              --option extra-substituters "$cache" --option extra-trusted-public-keys "$public" \
+              "$packages.caos-core-parts" "$packages.caos-worker-cargo-docker" \
+              "$packages.caos-worker-runner-docker" "$packages.caos-worker-flake-builder-docker" \
+              > "$RUNTIME_DIRECTORY/core"
+            sources "github:softmax-universe/daveey-caos/$core" >> "$RUNTIME_DIRECTORY/core"
+            workspace=$(nix path-info --derivation "$packages.worker-cargo")
+            nix-store --query --references "$workspace" > "$RUNTIME_DIRECTORY/inputs"
+            grep -v '\.drv$' "$RUNTIME_DIRECTORY/inputs" >> "$RUNTIME_DIRECTORY/core"
+            # Made and not only asked for: the workspace itself came from the cache, so
+            # what it is built from need not be here.
+            grep '\.drv$' "$RUNTIME_DIRECTORY/inputs" | xargs nix-store --realise \
+              --option extra-substituters "$cache" --option extra-trusted-public-keys "$public" \
+              > "$RUNTIME_DIRECTORY/outputs"
+            grep -vE -- '-(debug|doc|info|man)$' "$RUNTIME_DIRECTORY/outputs" >> "$RUNTIME_DIRECTORY/core"
+            nix copy --option http-connections 8 \
+              --to "$cache&compression=zstd&parallel-compression=true&secret-key=$key" \
+              --stdin < "$RUNTIME_DIRECTORY/core"
+            aws s3 cp --region ${local.region} --only-show-errors "$RUNTIME_DIRECTORY/core" \
+              "s3://${aws_s3_bucket.store.bucket}/core/$core"
+            echo "the core of $core is in the cache: $(wc -l < "$RUNTIME_DIRECTORY/core") paths"
+          done
         '';
       };
       # Done, or not done in two hours.

@@ -14,8 +14,8 @@
 #    those it has. If jobs wait before that is done, it stays.
 #
 # Each machine takes nix jobs too, where production has one machine for them with a disk
-# that outlives it. Here the store lives as long as the machine, so the first build on a
-# new one is slow.
+# that outlives it. Here the store lives as long as the machine, and a new one starts with
+# what store-fill.nix puts there.
 {
   config,
   lib,
@@ -33,6 +33,7 @@ in
     ../runner/configuration.nix
     ./cache.nix
     ./server-address.nix
+    ./store-fill.nix
   ];
 
   options.caos.runnerFork = {
