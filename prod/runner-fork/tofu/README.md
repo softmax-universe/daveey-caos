@@ -45,11 +45,10 @@ among them, so the coglets stay with their runtime while machines come and go
 
 2. `tofu init -backend-config=bucket=daveey-caos-tofu-767406518141 -backend-config=region=us-west-2`,
    then `tofu apply -var runner_max=0`. This makes everything except machines.
-3. The Nix cache is optional. Without it each new machine builds its system itself,
-   many minutes long. To use it, an administrator makes a key pair
-   (`nix key generate-secret --key-name daveey-caos-1`), stores the secret half in
-   `daveey-caos/nix-cache-signing-key`, and commits the public half as
-   `prod/runner-fork/nix-cache.pub`.
+3. The Nix cache, without which each new machine compiles its system itself for about
+   ten minutes. Fill it once (step 1 of "A new revision"); that also makes the key pair.
+   Commit the public half, which is in the log, as `prod/runner-fork/nix-cache.pub`, and
+   `tofu apply` again.
 4. On the server, with runner tickets on, write the tickets without printing them:
 
    ```sh
@@ -72,13 +71,15 @@ among them, so the coglets stay with their runtime while machines come and go
 
 The server and the container runners must run the same one.
 
-1. If the cache is used, build the runner's system on a Linux machine with an
-   administrator's sign-in and put it there. The server's role cannot, as in production:
+1. Fill the cache. A machine builds the systems of `$REV`, signs and uploads them, and
+   ends itself (`cache.tf`):
 
    ```sh
-   nix build github:softmax-universe/daveey-caos/$REV#nixosConfigurations.runner-fork.config.system.build.toplevel
-   nix copy --to "s3://daveey-caos-767406518141?region=us-west-2&secret-key=<key file>" ./result
+   aws ssm put-parameter --region us-west-2 --overwrite --name /daveey-caos/cache-revision --value $REV
+   aws ec2 run-instances --region us-west-2 --launch-template LaunchTemplateName=daveey-caos-cache
    ```
+
+   The newest log below `s3://daveey-caos-767406518141/cache-log/` says whether it worked.
 
 2. Stop `caosd`, so that no runner can claim a job, and remove each container runner
    with `aws autoscaling terminate-instance-in-auto-scaling-group --instance-id <id>
