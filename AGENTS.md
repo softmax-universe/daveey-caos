@@ -307,7 +307,7 @@ are the kind of thing that is invisible until 29 clients arrive at once.
   goes to the nix runner's log, not the plain runnerd's. That is not a hang.
   The store only grows; nothing collects it yet. What re-keys it: anything under `rust/`,
   `std/cargo`, `std/flake-builder`, the flake and its lock. What does NOT: edits
-  to `tests/`, `dev/`, `design/`, `examples/`, `spec/`, `.github/` and the top-level
+  to `tests/`, `dev/`, `design/`, `examples/`, `spec/`, `apple/`, `.github/` and the top-level
   docs (`README.md`, `AGENTS.md`, `CLAUDE.md`, `SPEC.md`, `ENGINEERING.md`),
   which the root expression blanks before the nix builds see the repo (`NIXIN` in
   `.caos-expr`). Once built, the core is cached by key, so the next stack or

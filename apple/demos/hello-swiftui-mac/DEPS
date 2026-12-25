@@ -1,0 +1,2 @@
+# (format `<path> <name>`) The rule that builds this app.
+../../rules/mac-app mac-app

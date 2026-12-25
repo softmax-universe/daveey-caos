@@ -1,0 +1,6 @@
+# images/swift: the Swift cross-compiling image every Apple rule here runs on
+# (flake.nix says what is in it). A script worker: /worker runs the `worker1`
+# script a rule curries on, as caos' std/bash does. This directory is a flake,
+# so its image is caos' flake-builder applied to the directory itself, with
+# apple/'s one lock.
+run --base:@=DEEP-DEPS/flake-builder --in:@=. --lock:@=DEEP-DEPS/flake.lock
