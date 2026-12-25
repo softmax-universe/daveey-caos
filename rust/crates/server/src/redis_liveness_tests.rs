@@ -93,12 +93,18 @@ fn result_of(fixture: &Fixture, ticket: &str) -> String {
 }
 
 #[test]
-fn redis_liveness_failed_lease_read_neither_ends_nor_restarts_a_ticket() {
+fn redis_liveness_failed_lease_read_does_not_end_a_ticket() {
     let fixture = Fixture::with_faults(|args| lease_read(args).then_some(Fault::Fails));
     let ticket = "c".repeat(40);
-    let (key, pending) = peer_ticket(&fixture, &ticket);
+    peer_ticket(&fixture, &ticket);
     assert_eq!(result_of(&fixture, &ticket), "pending\n");
+}
 
+#[test]
+fn redis_liveness_failed_lease_read_does_not_restart_a_ticket() {
+    let fixture = Fixture::with_faults(|args| lease_read(args).then_some(Fault::Fails));
+    let ticket = "e".repeat(40);
+    let (key, pending) = peer_ticket(&fixture, &ticket);
     let config = std::sync::Arc::new(fixture.config.clone());
     start_work(&config, &ticket, "run".to_string(), |_, _| {
         Ok("tree x".to_string())
