@@ -243,6 +243,10 @@ fn main() {
         std::process::exit(if healthy { 0 } else { 1 });
     }
     install_termination_handlers();
+    runner::check_limits().unwrap_or_else(|error| {
+        eprintln!("fatal: {error}");
+        std::process::exit(1);
+    });
 
     let addr = std::env::var("SERVER_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string());
     let git_dir = env_or("CAOS_GIT_DIR", DEFAULT_GIT_DIR);
@@ -886,9 +890,7 @@ fn serve_mcp(config: &Arc<Config>, mut request: Request) -> std::io::Result<()> 
 /// [`secret_context`] for a request that asks for work: refused while its key
 /// has too much work waiting (`runner::admit`).
 fn admitted_context(config: &Config, request: &Request) -> Result<secrets::Context, HttpError> {
-    let context = secret_context(config, request)?;
-    runner::admit(context.client())?;
-    Ok(context)
+    secret_context(config, request)?.admitted()
 }
 
 /// The secrets a request's SecretReaderKeys hold, for its session.

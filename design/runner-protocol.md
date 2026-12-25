@@ -204,13 +204,24 @@ the command that starts the work asks for its priority explicitly.
 
 Two limits keep one caller from taking the whole pool. Both are off unless the
 server's environment sets them; 0 is off too, and a value that is not a whole
-number stops the server at its first dispatch.
+number stops the server at startup.
 
-A job belongs to the caller whose request started it: the digests of the
-SecretReaderKeys the request named that hold secrets or, when none does, of all
-it named. Jobs that a run starts belong to the same caller. A request that names
-no key (the probe) is outside both limits. When an identical request joins a job, the job stays with
-the caller that started it.
+A job counts against the SecretReaderKeys (by digest) of the request that
+started it: against each one that holds secrets or, when none does, against each
+one it named. It is held back when any of them is full, so another key beside
+the one the work needs gets a caller nothing. Jobs that a run starts count
+against the same keys. A request that names no key (the probe) is outside both
+limits.
+
+These limits are for callers that cooperate. They keep one project's mistake
+from taking the pool, and do not stop a caller that wants more: whoever can push
+secrets can make another key and work under it alone. For that there is the
+blacklist.
+
+When an identical request joins a job, the job stays with the keys that started
+it. So a caller far below its own limit can wait on another's held job, and get
+its 429. That needs two callers whose requests are identical including what
+their secrets grant, and a retry then starts the job under the second one's key.
 
 - **`CAOS_MAX_RUNNING_PER_KEY`**: how many of a caller's jobs run at once. More
   are accepted and wait: polls pass them over and no idle owner is evicted for
@@ -221,8 +232,11 @@ the caller that started it.
 - **`CAOS_MAX_WAITING_PER_KEY`**: with this many of a caller's jobs waiting, a
   NEW request from outside (`/run`, `/eval`, `/start`, `/submit`, an MCP tool
   call) is answered 429 "busy" and starts nothing. What a run in progress starts
-  is never refused, or work already begun could not finish. The count is taken
-  when the request arrives, so requests that arrive together can pass it by a few.
+  is never refused, or work already begun could not finish. An admitted request
+  counts as one waiting job until its first job is dispatched, or until it ends
+  without one; so `/start`, which answers before that, cannot be used to pass
+  the limit. The check comes before the cache is read, so a caller at its limit
+  is also refused what the cache could have answered.
 
 A job that stays running while it waits for its children occupies one of its
 caller's places. Set the running limit above the number of such jobs, as with

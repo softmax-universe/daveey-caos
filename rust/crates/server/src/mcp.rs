@@ -162,8 +162,9 @@ fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, 
     let session = session_id_for(claude_session)?;
     let secrets = crate::secrets::Context::admit(config, &caller.readers, Some(&session))
         .map_err(|e| e.message().to_string())?
-        .with_priority(requested_priority(&args));
-    crate::runner::admit(secrets.client()).map_err(|e| e.message().to_string())?;
+        .with_priority(requested_priority(&args))
+        .admitted()
+        .map_err(|e| e.message().to_string())?;
     let params = step_params(caller, &session, step_name, &args)?;
     if name == "start" {
         // The ticket goes back at once, and the job declares its call and runs it

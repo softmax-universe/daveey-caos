@@ -48,9 +48,11 @@ pub(crate) struct Context {
     /// the same reason as `probe`: this context follows a request into every
     /// sub-run. It decides no grant and is in no cache key.
     priority: i32,
-    /// Who the request's jobs count against (design/runner-protocol.md,
-    /// "Limits per key"); see [`client_of`]. `None` when it named no key.
-    client: Option<String>,
+    /// The keys the request's jobs count against (design/runner-protocol.md,
+    /// "Limits per key"); see [`clients_of`]. Empty when it named no key.
+    clients: Vec<String>,
+    /// The request's place among those that wait (`runner::admit`).
+    admission: Option<Arc<crate::runner::Admission>>,
 }
 
 /// How far back a SecretReaderKey still counts as active.
@@ -90,14 +92,14 @@ pub(crate) fn metrics(config: &Config) -> String {
     }
 }
 
-/// One name for the caller behind a request's keys: the digests of those that
-/// hold secrets or, when none does, of all it named. So a caller cannot get a
-/// fresh limit by adding a made-up key to the one its work needs.
-fn client_of(holding: &[String], named: &[String]) -> String {
+/// The keys a request counts against, as digests: those that hold secrets or,
+/// when none does, all it named. A job counts against each of them, so adding a
+/// key to the one its work needs does not get a caller a fresh limit.
+fn clients_of(holding: &[String], named: &[String]) -> Vec<String> {
     let mut digests = if holding.is_empty() { named } else { holding }.to_vec();
     digests.sort();
     digests.dedup();
-    digests.join(",")
+    digests
 }
 
 impl Context {
@@ -124,7 +126,7 @@ impl Context {
             .iter()
             .map(|held| crate::blacklist::key_digest(&held.key))
             .collect();
-        let client = Some(client_of(&used, &reader_digests));
+        let clients = clients_of(&used, &reader_digests);
         if !used.is_empty() {
             let now = unix_now();
             if let Err(error) = sorted_set_touch(
@@ -161,7 +163,8 @@ impl Context {
             head,
             probe: false,
             priority: 0,
-            client,
+            clients,
+            admission: None,
         })
     }
 
@@ -189,8 +192,19 @@ impl Context {
         self.probe
     }
 
-    pub(crate) fn client(&self) -> Option<&str> {
-        self.client.as_deref()
+    pub(crate) fn clients(&self) -> &[String] {
+        &self.clients
+    }
+
+    /// The same context, once `runner::admit` lets its request start work: 429
+    /// while one of its keys has too much waiting.
+    pub(crate) fn admitted(mut self) -> Result<Context, HttpError> {
+        self.admission = crate::runner::admit(&self.clients)?;
+        Ok(self)
+    }
+
+    pub(crate) fn admission(&self) -> Option<Arc<crate::runner::Admission>> {
+        self.admission.clone()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -424,17 +438,18 @@ fn blob_oid(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::client_of;
+    use super::clients_of;
 
     #[test]
-    fn a_caller_is_its_secret_holding_keys_or_else_all_it_named() {
+    fn a_request_counts_against_its_secret_holding_keys_or_else_all_it_named() {
         let named = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
-        let held = named(&["b", "a"]);
-        let caller = client_of(&held, &named(&["b", "a"]));
-        assert_eq!(caller, client_of(&named(&["a", "b"]), &named(&["a", "b"])));
-        // A made-up key beside them does not make another caller.
-        assert_eq!(caller, client_of(&held, &named(&["b", "made-up", "a"])));
+        let held = named(&["b", "a", "b"]);
+        // A key without secrets beside them does not count.
+        assert_eq!(
+            clients_of(&held, &named(&["b", "made-up", "a"])),
+            ["a", "b"]
+        );
         // Keys without secrets still name a caller.
-        assert_eq!(client_of(&[], &named(&["empty"])), "empty");
+        assert_eq!(clients_of(&[], &named(&["empty"])), ["empty"]);
     }
 }
