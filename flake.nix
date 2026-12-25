@@ -1097,6 +1097,11 @@ sandbox = false''
         #                port (11205-11207). Off by default: those tickets reach
         #                an unauthenticated redis and the registry.
         #   caosd runner-ticket <server|registry|redis>  one of those tickets.
+        #   CAOS_KNOWN_CLIENTS=report|enforce caosd up --runner-tickets  adds a
+        #                ticket for lasting machines (`caosd runner-ticket
+        #                machines`, UDP 11208) that checks who dials against
+        #                stack/known-clients in CAOS_DATA (design/
+        #                iroh-transport.md, "Known clients"). Off by default.
         # NO std-build AND NO std-check, and both went for the same reason.
         # Publishing is not separable from bring-up any more: `stack/serve`
         # publishes and then starts the seeder with the tree that publish
@@ -1481,6 +1486,9 @@ sandbox = false''
                 fi
                 iroh_publish+=(-p 11205:11205/udp -p 11206:11206/udp -p 11207:11207/udp)
               fi
+              if [ "''${CAOS_KNOWN_CLIENTS:-off}" != off ]; then
+                iroh_publish+=(-p 11208:11208/udp)
+              fi
 
               # WHAT GOES IN THE TICKET: exactly what the operator names,
               # and nothing else.
@@ -1628,6 +1636,7 @@ sandbox = false''
                 -e CAOS_STACK_IROH="$IROH" \
                 -e CAOS_STACK_IROH_ADVERTISE="$IROH_ADVERTISE" \
                 -e CAOS_STACK_RUNNER_TICKETS="$RUNNER_TICKETS" \
+                -e CAOS_STACK_KNOWN_CLIENTS="''${CAOS_KNOWN_CLIENTS:-off}" \
                 -e CAOS_IROH_RELAY="''${CAOS_IROH_RELAY:-}" \
                 -e CAOS_STACK_RUNNER_SERVER_URL=http://caos-server \
                 -e CAOS_STACK_RUNNER_REDIS_ADDR=caos-redis:6379 \
@@ -1778,8 +1787,8 @@ sandbox = false''
               # and `iroh-vhost pin` parses the endpoint ticket alone and refuses
               # the URL ("wrong prefix, expected endpoint").
               case "''${2:-}" in
-              server | registry | redis) ;;
-              *) die "usage: caosd runner-ticket <server|registry|redis>" ;;
+              server | registry | redis | machines) ;;
+              *) die "usage: caosd runner-ticket <server|registry|redis|machines>" ;;
               esac
               ticket="$CAOS_DATA/stack/iroh-runner/$2/ticket"
               if [ ! -e "$ticket" ]; then

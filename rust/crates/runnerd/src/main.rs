@@ -427,6 +427,7 @@ fn main() {
             std::env::var("CAOS_SERVER_URL").ok().as_deref(),
             "http://caos-server",
             token.as_deref(),
+            std::env::var("CAOS_SERVER_KEY_FILE").ok().as_deref(),
         ) {
             Ok(resolved) => resolved,
             Err(e) => {
