@@ -235,6 +235,7 @@ type SharedOutput = Arc<Mutex<Output>>;
 #[derive(Clone, Copy)]
 enum Leave {
     Evicted,
+    HostLeaves,
     LifetimeCap,
     LeaseLost,
 }
@@ -243,10 +244,55 @@ impl Leave {
     fn describe(self) -> &'static str {
         match self {
             Leave::Evicted => "the server evicted this runner",
+            Leave::HostLeaves => "this runner's host takes no more jobs",
             Leave::LifetimeCap => "the image's CAOS_RESIDENT_MAX_SECS ran out",
             Leave::LeaseLost => "the server no longer recognizes this runner's lease",
         }
     }
+}
+
+/// Set by `SIGUSR1`. Looked at only between jobs: one that runs is finished, and one
+/// that a poll under way still brings is run.
+static HOST_LEAVES: AtomicBool = AtomicBool::new(false);
+
+/// Sets [`HOST_LEAVES`] from a thread that waits for the signal, which is blocked
+/// everywhere else. A handler would interrupt a poll under way, and the job that the
+/// server gives as its answer would be lost. To be called before any other thread
+/// starts. `Command` unblocks all signals for the worker.
+#[cfg(target_os = "linux")]
+fn watch_for_leave() -> Result<(), String> {
+    // As large as glibc's and musl's, 1024 bits.
+    #[repr(C)]
+    struct SigSet([u64; 16]);
+    extern "C" {
+        fn sigemptyset(set: *mut SigSet) -> i32;
+        fn sigaddset(set: *mut SigSet, signum: i32) -> i32;
+        fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
+        fn sigwait(set: *const SigSet, signum: *mut i32) -> i32;
+    }
+    const SIG_BLOCK: i32 = 0;
+    const SIGUSR1: i32 = 10;
+    let mut set = SigSet([0; 16]);
+    let blocked = unsafe {
+        sigemptyset(&mut set);
+        sigaddset(&mut set, SIGUSR1);
+        pthread_sigmask(SIG_BLOCK, &set, std::ptr::null_mut())
+    };
+    if blocked != 0 {
+        return Err(format!("blocking SIGUSR1: error {blocked}"));
+    }
+    std::thread::spawn(move || {
+        let mut signum = 0;
+        while unsafe { sigwait(&set, &mut signum) } != 0 {}
+        HOST_LEAVES.store(true, Ordering::Relaxed);
+    });
+    Ok(())
+}
+
+/// Only runnerd's containers are told.
+#[cfg(not(target_os = "linux"))]
+fn watch_for_leave() -> Result<(), String> {
+    Ok(())
 }
 
 /// Whether the runner goes back to polling for any job of its image, or is done.
@@ -287,7 +333,11 @@ struct Runner {
 /// (required args `{base: <oid>}`, learned from our own materialization of the
 /// first job's args) until a poll comes back empty (`idle`), the server evicts us
 /// (`exit`), or we never learned the oid.
+///
+/// After `SIGUSR1` it ends as soon as it has no job, also with a resident worker.
+/// The runnerd that started it sends that when its host is to go away.
 pub fn run(job_json: &str) -> Result<(), String> {
+    watch_for_leave()?;
     let (tx, rx) = mpsc::channel();
     let mut runner = Runner {
         t: HttpTransport::from_env()?,
@@ -317,7 +367,7 @@ pub fn run(job_json: &str) -> Result<(), String> {
         if !runner.cfg.resident && is_single_shot() {
             return Ok(());
         }
-        if matches!(after, After::Done) {
+        if matches!(after, After::Done) || HOST_LEAVES.load(Ordering::Relaxed) {
             return Ok(());
         }
         match next_job(&runner.t, &oid, &runner.requires, &token)? {
@@ -487,7 +537,10 @@ impl Runner {
             .clear();
 
         loop {
-            let leave = self.must_leave(heartbeat);
+            let host_leaves = HOST_LEAVES.load(Ordering::Relaxed);
+            let leave = self
+                .must_leave(heartbeat)
+                .or(host_leaves.then_some(Leave::HostLeaves));
             // A worker that died between jobs is noticed within one poll.
             if let Ok(Event::Exit(_)) = self.rx.try_recv() {
                 worker.join_readers();
