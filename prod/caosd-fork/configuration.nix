@@ -32,6 +32,8 @@ let
       repo_git config --add transfer.hideRefs ${hidden}
     fi
   '';
+  # Made here once and kept with the stack's state. `CAOS_RUNNER_TOKEN=…`, one line.
+  tokenFile = "/data/caos/runner-token.env";
 in
 {
   imports = [
@@ -44,7 +46,32 @@ in
 
   nix.settings.substituters = lib.mkForce [ "https://cache.nixos.org" ];
 
+  # The `server` runner ticket reaches the job queue, and Cogora has one too. Only
+  # who also has this token is handed jobs, with the secrets in them. Runners on
+  # other machines read it from Secrets Manager (prod/README.md).
+  systemd.services.caosd-runner-token = {
+    description = "Make the token that runners show to get jobs";
+    requiredBy = [ "caosd.service" ];
+    before = [ "caosd.service" ];
+    unitConfig.RequiresMountsFor = dirOf tokenFile;
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      UMask = "0077";
+    };
+    script = ''
+      set -euo pipefail
+      if [ ! -s ${tokenFile} ]; then
+        token=$(${pkgs.openssl}/bin/openssl rand -hex 32)
+        printf 'CAOS_RUNNER_TOKEN=%s\n' "$token" > ${tokenFile}.new
+        mv ${tokenFile}.new ${tokenFile}
+      fi
+    '';
+  };
+
   systemd.services.caosd = {
+    # Missing or unreadable, and the server does not start.
+    serviceConfig.EnvironmentFile = tokenFile;
     environment = {
       CAOS_RUNNER_SLOTS = lib.mkForce "6";
       CAOS_STACK_NIX_SLOTS = lib.mkForce "2";

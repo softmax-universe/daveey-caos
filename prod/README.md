@@ -323,6 +323,18 @@ sudo rm -r /data/caos/stack/iroh /data/caos/stack/iroh-runner
 `secrets.git` beside the git store holds the secrets that people pushed to the
 other server. Decide whether they belong here before the first start.
 
+Getting jobs also takes a token, which the server makes at its first start and keeps in
+`/data/caos/runner-token.env` (`CAOS_RUNNER_TOKEN`, root only). The tickets alone are not
+enough, because not everyone with the `server` ticket is a runner. Start the server only
+with `systemctl`: `caosd up` by hand starts it without the token. To give the token to
+the runners, without showing it:
+
+```sh
+sudo sh -c '. /data/caos/runner-token.env && printf %s "$CAOS_RUNNER_TOKEN"' |
+  aws secretsmanager put-secret-value --region us-west-2 \
+    --secret-id daveey-caos/runner-ticket/token --secret-string file:///dev/stdin >/dev/null
+```
+
 ## After deploying
 
 `caosd` is a systemd unit, enabled, so it comes back on its own after a reboot.
