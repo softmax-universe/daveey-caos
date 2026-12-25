@@ -84,11 +84,12 @@ deleting diagnostics that people rely on.
 
 Nothing enforces these today. Reviewers check them by hand.
 
-- **CI.** `release.yml` runs the suite only in `softmax-universe/caos`, and
-  `caos-iroh.yml` only checks the `caos-iroh` crate, on changes under `rust/`
-  or to the workflow. In any other copy of this repository, run
-  `caos-std/caos-test` with `only` as [AGENTS.md](AGENTS.md#running-the-tests)
-  says, and report in the PR what ran and what did not.
+- **CI.** `release.yml` runs the suite only in `softmax-universe/caos`.
+  `test.yml` runs on every pull request but covers only what needs no stack
+  ([AGENTS.md](AGENTS.md#before-committing) lists it). In any other copy of this
+  repository, run `caos-std/caos-test` with `only` as
+  [AGENTS.md](AGENTS.md#running-the-tests) says, and report in the PR what ran
+  and what did not.
 - **Outcome types.** No check finds an operation that folds outcomes into a
   `bool`, `None`/`nil`, empty value or timeout.
 - **Catch-all arms.** In the `session-protocol` crate, Clippy rejects a
@@ -97,9 +98,10 @@ Nothing enforces these today. Reviewers check them by hand.
   other wrapper, or `matches!`. Other Rust crates and Swift's `default` are
   unchecked.
 - **Go and Swift.** `tests/go-vet` runs `go vet` over `std/go/prelude` and the
-  Go workers under `std/`. No other Go is vetted, including the modules under
-  `prod/` and `integrations/`. Neither the suite nor CI runs the Swift tests in
-  `apps/macos-runner`.
+  Go workers under `std/`; `test.yml` also vets the Go modules under `prod/`,
+  `integrations/delta/connector` and the single-file Go scripts (not
+  `tests/put-over/worker.go` or `tests/go-build/multi`). Neither the suite nor
+  CI runs the Swift tests in `apps/macos-runner`.
 - **Ownership and change kinds.** No check covers the ownership rules or a PR's
   declared kind.
 - **Fault injection.** [design/liveness-paths.md](design/liveness-paths.md)
