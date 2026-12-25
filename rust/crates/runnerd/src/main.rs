@@ -532,78 +532,107 @@ fn main() {
     slot_loop(&config, 0)
 }
 
+/// What asking the engine about an image's config env came to.
+enum Inspection {
+    /// The image was read; this is what it declares, which may be nothing.
+    Inspected(ImageGrants),
+    /// The engine could not say, and why.
+    CouldNotInspect(String),
+}
+
+fn inspect_image(config: &Config, image_ref: &str) -> Inspection {
+    let engine = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new(&config.docker_bin)
+            .args(&config.docker_args)
+            .args(args)
+            .output()
+            .map_err(|e| format!("running {}: {e}", config.docker_bin))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(format!("{}: {}", out.status, stderr.trim()))
+        }
+    };
+    let inspect = || {
+        engine(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{range .Config.Env}}{{println .}}{{end}}",
+            image_ref,
+        ])
+    };
+    let env = inspect().or_else(|_| {
+        // Not pulled yet: `run` would have fetched it, so fetch it here.
+        let pulled = engine(&["pull", image_ref]);
+        inspect().map_err(|inspect_error| match pulled {
+            Ok(_) => format!("inspect: {inspect_error}"),
+            Err(pull_error) => format!("pull: {pull_error}; inspect: {inspect_error}"),
+        })
+    });
+    match env {
+        Ok(env) => Inspection::Inspected(declared_grants(image_ref, &env)),
+        Err(why) => Inspection::CouldNotInspect(why),
+    }
+}
+
+/// The grants in an image's config env, one `NAME=value` per line.
+fn declared_grants(image_ref: &str, env: &str) -> ImageGrants {
+    let mut grants = ImageGrants::default();
+    for line in env.lines() {
+        let line = line.trim();
+        if line == format!("{SOCKET_GRANT_ENV}=1") {
+            grants.socket = true;
+        } else if line == format!("{SYS_ADMIN_GRANT_ENV}=1") {
+            grants.sys_admin = true;
+        } else if let Some(list) = line.strip_prefix(&format!("{DEVICE_GRANT_ENV}=")) {
+            for path in list.split_whitespace() {
+                if valid_mountpoint(path) {
+                    grants.devices.push(path.to_string());
+                } else {
+                    eprintln!("caos-runnerd: {image_ref} asks for device {path:?}, which is not an absolute traversal-free path; ignoring it");
+                }
+            }
+        } else if let Some(list) = line.strip_prefix(&format!("{VOLUME_GRANT_ENV}=")) {
+            for path in list.split_whitespace() {
+                if valid_mountpoint(path) {
+                    grants.volumes.push(path.to_string());
+                } else {
+                    eprintln!(
+                        "caos-runnerd: {image_ref} asks for mountpoint {path:?}, \
+                         which is not an absolute traversal-free path; ignoring it"
+                    );
+                }
+            }
+        }
+    }
+    grants
+}
+
 /// Does this image ASK for the engine socket (`SOCKET_GRANT_ENV` in its config
 /// env)? Read from the image itself, not from the job or its args, so a caller
 /// cannot talk its way into the grant — only the image's author can, and the
 /// image is content-addressed.
 ///
 /// `image inspect` needs the image present, and `run` is what normally pulls
-/// it, so a miss pulls first. Both answers are memoized per ref: a wrong
-/// answer here is a silent loss of containment, so the failure mode is chosen
-/// deliberately — anything that goes wrong reads as "no grant".
+/// it, so a miss pulls first. A wrong answer here is a silent loss of
+/// containment, so the failure mode is chosen deliberately — anything that
+/// goes wrong grants this job nothing. Only a successful inspect is memoized
+/// per ref: a failure says nothing about the image, so the next job retries.
 fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
     if let Some(known) = config.grants.lock().expect("grant memo").get(image_ref) {
         return known.clone();
     }
-    let inspect = |args: &[&str]| {
-        Command::new(&config.docker_bin)
-            .args(&config.docker_args)
-            .args(args)
-            .output()
-    };
-    let mut out = inspect(&[
-        "image",
-        "inspect",
-        "--format",
-        "{{range .Config.Env}}{{println .}}{{end}}",
-        image_ref,
-    ]);
-    if !matches!(&out, Ok(o) if o.status.success()) {
-        // Not pulled yet: `run` would have fetched it, so fetch it here.
-        let _ = inspect(&["pull", image_ref]);
-        out = inspect(&[
-            "image",
-            "inspect",
-            "--format",
-            "{{range .Config.Env}}{{println .}}{{end}}",
-            image_ref,
-        ]);
-    }
-    let mut grants = ImageGrants::default();
-    match &out {
-        Ok(o) if o.status.success() => {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
-                let line = line.trim();
-                if line == format!("{SOCKET_GRANT_ENV}=1") {
-                    grants.socket = true;
-                } else if line == format!("{SYS_ADMIN_GRANT_ENV}=1") {
-                    grants.sys_admin = true;
-                } else if let Some(list) = line.strip_prefix(&format!("{DEVICE_GRANT_ENV}=")) {
-                    for path in list.split_whitespace() {
-                        if valid_mountpoint(path) {
-                            grants.devices.push(path.to_string());
-                        } else {
-                            eprintln!("caos-runnerd: {image_ref} asks for device {path:?}, which is not an absolute traversal-free path; ignoring it");
-                        }
-                    }
-                } else if let Some(list) = line.strip_prefix(&format!("{VOLUME_GRANT_ENV}=")) {
-                    for path in list.split_whitespace() {
-                        if valid_mountpoint(path) {
-                            grants.volumes.push(path.to_string());
-                        } else {
-                            eprintln!(
-                                "caos-runnerd: {image_ref} asks for mountpoint {path:?}, \
-                                 which is not an absolute traversal-free path; ignoring it"
-                            );
-                        }
-                    }
-                }
-            }
+    let grants = match inspect_image(config, image_ref) {
+        Inspection::Inspected(grants) => grants,
+        Inspection::CouldNotInspect(why) => {
+            eprintln!(
+                "caos-runnerd: cannot inspect {image_ref}; granting it nothing for this job: {why}"
+            );
+            return ImageGrants::default();
         }
-        // The wrong answer here is a silent loss of containment, so anything
-        // that goes wrong reads as "nothing granted".
-        _ => eprintln!("caos-runnerd: cannot inspect {image_ref}; granting it nothing"),
-    }
+    };
     if grants.socket {
         eprintln!("caos-runnerd: {image_ref} declares {SOCKET_GRANT_ENV}; granting engine socket");
     }
@@ -1394,6 +1423,87 @@ mod tests {
             resolve_server_url("https://caos.example.com:8443", Backend::Macos),
             "https://caos.example.com:8443"
         );
+    }
+
+    /// Marks the argument that tells `fake_engine` where its state is.
+    const FAKE_ENGINE_DIR: &str = "fake-engine-dir=";
+
+    /// Stands in for the container engine, as the unit-test sandbox has no
+    /// shell: the test below runs this test binary as `docker_bin`. It fails
+    /// while a `down` file exists, and does nothing in an ordinary test run.
+    #[test]
+    fn fake_engine() {
+        let Some(dir) = std::env::args().find_map(|a| {
+            a.strip_prefix(FAKE_ENGINE_DIR)
+                .map(std::path::PathBuf::from)
+        }) else {
+            return;
+        };
+        if dir.join("down").exists() {
+            eprintln!("engine unavailable");
+            std::process::exit(1);
+        }
+        println!("\n{SOCKET_GRANT_ENV}=1");
+        println!("{SYS_ADMIN_GRANT_ENV}=1");
+        println!("{DEVICE_GRANT_ENV}=/dev/fuse");
+        println!("{VOLUME_GRANT_ENV}=/nix");
+    }
+
+    #[test]
+    fn a_failed_inspect_is_retried_and_a_successful_one_memoized() {
+        let dir = std::env::temp_dir().join(format!("runnerd-grants-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let down = dir.join("down");
+        let config = Config {
+            server_url: String::new(),
+            worker_redis_addr: None,
+            token: None,
+            required: Default::default(),
+            volumes: false,
+            slots: 1,
+            network: String::new(),
+            docker_bin: std::env::current_exe()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+            // The engine verbs that follow `--` are filters matching no test.
+            docker_args: vec![
+                "--exact".to_string(),
+                "tests::fake_engine".to_string(),
+                "--nocapture".to_string(),
+                "--".to_string(),
+                format!("{FAKE_ENGINE_DIR}{}", dir.display()),
+            ],
+            socket: None,
+            grants: Mutex::new(HashMap::new()),
+            old_images: Mutex::new(HashSet::new()),
+        };
+        let granted = || {
+            let g = image_grants(&config, "image");
+            (g.socket, g.sys_admin, g.devices, g.volumes)
+        };
+        let nothing = (false, false, Vec::new(), Vec::new());
+        let declared = (
+            true,
+            true,
+            vec!["/dev/fuse".to_string()],
+            vec!["/nix".to_string()],
+        );
+
+        std::fs::write(&down, "").unwrap();
+        assert!(matches!(
+            inspect_image(&config, "image"),
+            Inspection::CouldNotInspect(why) if why.contains("engine unavailable")
+        ));
+        assert_eq!(granted(), nothing);
+        std::fs::remove_file(&down).unwrap();
+        assert_eq!(granted(), declared);
+        std::fs::write(&down, "").unwrap();
+        assert_eq!(granted(), declared);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
