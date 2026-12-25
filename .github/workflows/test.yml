@@ -140,6 +140,7 @@ jobs:
       - run: bash tests/lint/lint-bake-anchor.sh .
 
   test:
+    name: ${{ github.repository == 'softmax-universe/caos' && 'host-test' || 'test' }}
     needs: [changes, rust, go, lint]
     if: always()
     runs-on: ubuntu-latest
