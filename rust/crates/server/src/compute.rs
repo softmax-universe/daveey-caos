@@ -282,7 +282,7 @@ fn evaluate(
     };
     let id = store_git_blob(config, identity.as_bytes()).map_err(|e| HttpError::new(500, e))?;
     let key = result_key(config, &id.to_string());
-    if let Ok(Some(result)) = cache_get(&config.redis_addr, &key) {
+    if let Some(result) = cache_get_logged(&config.redis_addr, &key) {
         return Ok(result);
     }
     let began = Instant::now();
@@ -313,7 +313,7 @@ fn evaluate(
     };
     EVAL_SECONDS.observe(secrets.probe(), began.elapsed());
     let result = result?;
-    let _ = cache_set(&config.redis_addr, &key, &result);
+    cache_set_logged(&config.redis_addr, &key, &result);
     Ok(result)
 }
 
@@ -649,9 +649,7 @@ fn run_with(
                     if std::env::var("CAOS_IMAGE_RESOLVE").as_deref() == Ok("none") {
                         return None;
                     }
-                    cache_get(&config.redis_addr, key)
-                        .ok()
-                        .flatten()
+                    cache_get_logged(&config.redis_addr, key)
                         .map(|digest| image_ref(config, &digest))
                 })
             })
@@ -2755,14 +2753,14 @@ fn key_lock(key: &str) -> std::sync::Arc<Mutex<()>> {
 /// not enough.
 fn convert_git_image(config: &Config, git_hash: &str) -> Result<String, String> {
     let image_key = format!("caos:image:{git_hash}");
-    if let Ok(Some(manifest_digest)) = cache_get(&config.redis_addr, &image_key) {
+    if let Some(manifest_digest) = cache_get_logged(&config.redis_addr, &image_key) {
         eprintln!("image cache hit: {git_hash} -> {manifest_digest}");
         return Ok(image_ref(config, &manifest_digest));
     }
     let lock = key_lock(&image_key);
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
     // RE-READ under the lock: while we waited, the winner finished and cached.
-    if let Ok(Some(manifest_digest)) = cache_get(&config.redis_addr, &image_key) {
+    if let Some(manifest_digest) = cache_get_logged(&config.redis_addr, &image_key) {
         eprintln!("image cache hit (after wait): {git_hash} -> {manifest_digest}");
         return Ok(image_ref(config, &manifest_digest));
     }
@@ -2834,7 +2832,7 @@ fn convert_git_image(config: &Config, git_hash: &str) -> Result<String, String> 
     let manifest_digest = format!("sha256:{}", sha256_hex(&manifest_bytes));
     push_manifest(config, &manifest_digest, &manifest_bytes)?;
 
-    let _ = cache_set(&config.redis_addr, &image_key, &manifest_digest);
+    cache_set_logged(&config.redis_addr, &image_key, &manifest_digest);
     eprintln!("converted image {git_hash} -> {manifest_digest}");
     Ok(image_ref(config, &manifest_digest))
 }
@@ -3022,7 +3020,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
 /// in Redis so an unchanged layer is never re-tarred or re-pushed.
 fn ensure_layer(config: &Config, layer_oid: &str) -> Result<(String, u64), String> {
     let key = format!("caos:layer:{layer_oid}");
-    if let Ok(Some(value)) = cache_get(&config.redis_addr, &key) {
+    if let Some(value) = cache_get_logged(&config.redis_addr, &key) {
         if let Some((digest, size)) = value.split_once(' ') {
             if let Ok(size) = size.parse::<u64>() {
                 eprintln!("layer cache hit: {layer_oid} -> {digest}");
@@ -3036,7 +3034,7 @@ fn ensure_layer(config: &Config, layer_oid: &str) -> Result<(String, u64), Strin
     // layer on disk at once as well as N pushes.
     let lock = key_lock(&key);
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(Some(value)) = cache_get(&config.redis_addr, &key) {
+    if let Some(value) = cache_get_logged(&config.redis_addr, &key) {
         if let Some((digest, size)) = value.split_once(' ') {
             if let Ok(size) = size.parse::<u64>() {
                 eprintln!("layer cache hit (after wait): {layer_oid} -> {digest}");
@@ -3048,7 +3046,7 @@ fn ensure_layer(config: &Config, layer_oid: &str) -> Result<(String, u64), Strin
     let digest = format!("sha256:{}", sha256_hex(&tar));
     let size = tar.len() as u64;
     push_blob(config, &digest, &tar)?;
-    let _ = cache_set(&config.redis_addr, &key, &format!("{digest} {size}"));
+    cache_set_logged(&config.redis_addr, &key, &format!("{digest} {size}"));
     eprintln!("converted layer {layer_oid} -> {digest} ({size} bytes)");
     Ok((digest, size))
 }
@@ -3064,7 +3062,9 @@ fn build_layer_tar(config: &Config, tree_hash: &str) -> Result<Vec<u8>, String> 
         apply_layer_metadata(&dir)?;
         tar_dir(&dir)
     })();
-    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        eprintln!("warning: cannot remove {}: {e}", dir.display());
+    }
     result
 }
 
@@ -3343,6 +3343,23 @@ fn cache_set(addr: &str, key: &str, value: &str) -> Result<(), String> {
         .write_all(&resp_command(&["SET", key, value]))
         .map_err(|e| format!("write: {e}"))?;
     read_status_reply(&mut BufReader::new(stream))
+}
+
+/// [`cache_get`] for a caller that goes on without the value: a failure is
+/// logged and reads as a miss.
+fn cache_get_logged(addr: &str, key: &str) -> Option<String> {
+    cache_get(addr, key).unwrap_or_else(|e| {
+        eprintln!("warning: cannot read {key}: {e}");
+        None
+    })
+}
+
+/// [`cache_set`] for a caller that goes on without the write: a failure is
+/// logged.
+fn cache_set_logged(addr: &str, key: &str, value: &str) {
+    if let Err(e) = cache_set(addr, key, value) {
+        eprintln!("warning: cannot write {key}: {e}");
+    }
 }
 
 /// `SET key value EX secs` in Redis: a value that expires unless set again.
@@ -4132,7 +4149,7 @@ fn start_work(
         if live.contains(ticket) {
             return Ok(());
         }
-        if let Ok(Some(state)) = cache_get(&config.redis_addr, &key) {
+        if let Some(state) = cache_get_logged(&config.redis_addr, &key) {
             if state.starts_with("ok ") {
                 return Ok(());
             }

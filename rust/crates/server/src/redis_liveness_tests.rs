@@ -3,6 +3,7 @@
 //! redis whose address swallows connections.
 use super::native_identity_tests::{digest, Fault, Faults, Fixture};
 use super::*;
+use std::io::Read;
 
 fn trace_write(args: &[String]) -> bool {
     args[0] == "RPUSH" && args[1].starts_with("caos:trace:")
@@ -125,6 +126,131 @@ fn redis_liveness_ticket_of_an_owner_without_a_lease_is_lost() {
         result_of(&fixture, &ticket),
         "failed 500 the server restarted before this finished; start it again\n"
     );
+}
+
+/// Run `scenario` in a child test process and return what it logged, which the
+/// test harness keeps to itself otherwise. `None` in that child.
+fn log_of(test: &str, scenario: fn()) -> Option<String> {
+    const CHILD: &str = "CAOS_TEST_LOG_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        scenario();
+        return None;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("compute::redis_liveness_tests::{test}")])
+        .arg("--nocapture")
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{log}");
+    Some(log)
+}
+
+/// The lines of `log` that report `action` failing on a key under `prefix`.
+fn warnings(log: &str, action: &str, prefix: &str) -> usize {
+    let start = format!("warning: cannot {action} {prefix}");
+    log.lines()
+        .filter(|line| line.starts_with(&start) && line.contains("ERR injected"))
+        .count()
+}
+
+#[test]
+fn redis_liveness_failed_walk_memo_is_logged_and_the_walk_answers() {
+    let log = log_of(
+        "redis_liveness_failed_walk_memo_is_logged_and_the_walk_answers",
+        || {
+            let fixture = Fixture::with_faults(|args| {
+                (matches!(args[0].as_str(), "GET" | "SET") && args[1].starts_with("caos:result:"))
+                    .then_some(Fault::Fails)
+            });
+            let secrets = crate::secrets::Context::default();
+            let answer = evaluate(&fixture.config, &fixture.request, "", &secrets, None, None)
+                .unwrap_or_else(|e| panic!("{}", e.message()));
+            assert_eq!(answer, format!("tree {}", fixture.request));
+        },
+    );
+    let Some(log) = log else { return };
+    assert_eq!(warnings(&log, "read", "caos:result:"), 1, "{log}");
+    assert_eq!(warnings(&log, "write", "caos:result:"), 1, "{log}");
+}
+
+/// A registry that accepts every push and already holds an empty base image.
+fn empty_registry() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let (status, body) = if request.starts_with("POST ") {
+                ("202 Accepted", "")
+            } else if request.starts_with("PUT ") {
+                ("201 Created", "")
+            } else if request.contains("/manifests/") {
+                ("200 OK", r#"{"layers":[],"config":{"digest":"sha256:0"}}"#)
+            } else {
+                ("200 OK", r#"{"rootfs":{"diff_ids":[]}}"#)
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nLocation: /upload\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            reader.get_mut().write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    url
+}
+
+#[test]
+fn redis_liveness_failed_image_memo_is_logged_and_the_image_converts() {
+    let log = log_of(
+        "redis_liveness_failed_image_memo_is_logged_and_the_image_converts",
+        || {
+            let fixture = Fixture::with_faults(|args| {
+                (matches!(args[0].as_str(), "GET" | "SET") && args[1].starts_with("caos:image:"))
+                    .then_some(Fault::Fails)
+            });
+            let mut config = fixture.config.clone();
+            config.registry_push_url = empty_registry();
+            let repo = config.repo.to_thread_local();
+            let entry = |name: &str, content: &str| gix::objs::tree::Entry {
+                mode: gix::objs::tree::EntryKind::Blob.into(),
+                filename: name.into(),
+                oid: repo.write_blob(content).unwrap().detach(),
+            };
+            let base = format!("docker://registry.invalid/base@sha256:{}", "a".repeat(64));
+            let tree = gix::objs::Tree {
+                entries: vec![entry("base", &base), entry("config.json", "{}")],
+            };
+            let image = repo.write_object(&tree).unwrap().to_string();
+            let converted = convert_git_image(&config, &image).unwrap();
+            assert!(
+                converted.starts_with("unused/caos@sha256:"),
+                "{converted}"
+            );
+        },
+    );
+    let Some(log) = log else { return };
+    // Read once before the key's lock and once under it.
+    assert_eq!(warnings(&log, "read", "caos:image:"), 2, "{log}");
+    assert_eq!(warnings(&log, "write", "caos:image:"), 1, "{log}");
 }
 
 /// Linux drops the SYNs sent to a listener whose accept queue is full, which is
