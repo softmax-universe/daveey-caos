@@ -1143,7 +1143,7 @@ fn start_sub_run(
     let arg_tree = arg_tree.to_string();
     let stack = stack.to_vec();
     let secrets = secrets.clone();
-    let work = move || {
+    crate::threads::run(move || {
         let result = run_work_request(
             &config,
             &WorkRequest {
@@ -1157,9 +1157,8 @@ fn start_sub_run(
             Ok(result) => eprintln!("sub-run completed: arg_tree={arg_tree} -> {result}"),
             Err(error) => eprintln!("sub-run failed: arg_tree={arg_tree}: {}", error.message()),
         }
-    };
-    crate::threads::start(std::thread::Builder::new(), work)
-        .map_err(|e| HttpError::new(500, format!("cannot start the sub-run: {e}")))
+    })
+    .map_err(|e| HttpError::new(500, format!("cannot start the sub-run: {e}")))
 }
 
 // ---- Single-flight -----------------------------------------------------------
@@ -4069,10 +4068,7 @@ fn start_work(
         ticket: ticket.to_string(),
         outcome: None,
     };
-    let builder = std::thread::Builder::new()
-        .name(format!("ticket-{ticket}"))
-        .stack_size(EVAL_STACK_BYTES);
-    let spawned = crate::threads::start(builder, move || {
+    let spawned = crate::threads::run(move || {
         crate::status::requested(&guard.config, &guard.ticket);
         crate::status::started(&guard.config, &guard.ticket);
         crate::status::named(&guard.config, &guard.ticket, &label);
