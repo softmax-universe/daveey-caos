@@ -357,6 +357,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_scratch_removal_still_answers() {
+        let fixture = crate::locator::tests::Fixture::new("ignore-check");
+        let scratch = fixture.dir.join("check");
+        let ignored = ignored_files(
+            "https://host/repo",
+            &fixture.dir.join("source/.git").display().to_string(),
+            &fixture.rev,
+            &scratch,
+            |_| Err(std::io::Error::other("injected removal failure")),
+        );
+        let ignored = ignored.unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(ignored, [b"x.log".to_vec()]);
+        assert!(scratch.exists());
+    }
+
+    #[test]
     fn only_authentication_failures_are_certain() {
         let missing =
             b"fatal: could not read Username for 'https://github.com': terminal prompts disabled\n";
