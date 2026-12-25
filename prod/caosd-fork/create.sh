@@ -3,10 +3,11 @@
 # Where that is comes from the environment:
 #
 #   AWS_PROFILE ACCOUNT VPC SUBNET AZ   the account and the network to use
-#   DLM_ROLE                            optional: the role that takes the daily snapshots
+#   DLM_ROLE                            optional: the role that takes the snapshots
 #
 #   ./create.sh check                    read-only: identity, AMI, dry run
 #   ./create.sh machine                  role, security group, instance, IP, daily snapshots
+#   ./create.sh watch                    hourly snapshots too, and an alarm on the data disk
 #   ./create.sh deploy <rev>             start applying the caosd-fork role at <rev>
 #   ./create.sh deploy-status            how far that is ("exited" and "success" when done)
 #
@@ -25,6 +26,16 @@ tags() { echo "ResourceType=$1,Tags=[{Key=Name,Value=$NAME}]"; }
 instance() {
   q ec2 describe-instances --filters "Name=tag:Name,Values=$NAME,daveey-caos" \
     Name=instance-state-name,Values=pending,running --query 'Reservations[].Instances[].InstanceId'
+}
+# Every volume named $NAME: hourly snapshots, 24 kept, and daily ones, seven kept.
+snapshots() {
+  cat <<JSON
+{"ResourceTypes": ["VOLUME"], "TargetTags": [{"Key": "Name", "Value": "$NAME"}], "Schedules": [
+  {"Name": "hourly", "CreateRule": {"Interval": 1, "IntervalUnit": "HOURS", "Times": ["00:30"]},
+   "RetainRule": {"Count": 24}, "CopyTags": true},
+  {"Name": "daily", "CreateRule": {"Interval": 24, "IntervalUnit": "HOURS", "Times": ["09:00"]},
+   "RetainRule": {"Count": 7}, "CopyTags": true}]}
+JSON
 }
 require_account() {
   local got; got=$(q sts get-caller-identity --query Account)
@@ -80,11 +91,22 @@ machine)
   aws ec2 wait instance-running --instance-ids "$id"
   ip=$(q ec2 allocate-address --domain vpc --tag-specifications "$(tags elastic-ip)" --query AllocationId)
   aws ec2 associate-address --instance-id "$id" --allocation-id "$ip" >/dev/null
-  # Daily snapshots, seven kept.
   aws dlm create-lifecycle-policy --description "$NAME daily" --state ENABLED \
-    --execution-role-arn "arn:aws:iam::$ACCOUNT:role/$DLM_ROLE" \
-    --policy-details "{\"ResourceTypes\":[\"VOLUME\"],\"TargetTags\":[{\"Key\":\"Name\",\"Value\":\"$NAME\"}],\"Schedules\":[{\"Name\":\"daily\",\"CreateRule\":{\"Interval\":24,\"IntervalUnit\":\"HOURS\",\"Times\":[\"09:00\"]},\"RetainRule\":{\"Count\":7},\"CopyTags\":true}]}"
+    --execution-role-arn "arn:aws:iam::$ACCOUNT:role/$DLM_ROLE" --policy-details "$(snapshots)"
   echo "created $id"
+  ;;
+watch)
+  policy=$(q dlm get-lifecycle-policies --query "Policies[?Description=='$NAME daily'].PolicyId")
+  aws dlm update-lifecycle-policy --policy-id "$policy" --policy-details "$(snapshots)"
+  # Whoever should hear the alarm is subscribed to this topic by hand.
+  topic=$(q sns create-topic --name daveey-caos-alarms --query TopicArn)
+  # Also when the server stops reporting.
+  aws cloudwatch put-metric-alarm --alarm-name daveey-caos-data-disk \
+    --alarm-description "The Chaos server's data disk is 70% full, or it has not said so for 15 minutes." \
+    --namespace daveey-caos --metric-name DataDiskUsedPercent --statistic Maximum --period 300 \
+    --evaluation-periods 3 --datapoints-to-alarm 3 --threshold 70 \
+    --comparison-operator GreaterThanOrEqualToThreshold --treat-missing-data breaching \
+    --alarm-actions "$topic" --ok-actions "$topic"
   ;;
 deploy)
   rev="${2:?deploy needs the commit of the fork}"
@@ -114,5 +136,5 @@ deploy-status)
 systemctl show caos-deploy -p ActiveState -p SubState -p Result
 systemctl is-active caosd; journalctl -u caos-deploy -n 15 -o cat --no-pager; df -h / /data"
   ;;
-*) echo "usage: $0 check|machine|deploy <rev>|deploy-status" >&2; exit 2 ;;
+*) echo "usage: $0 check|machine|watch|deploy <rev>|deploy-status" >&2; exit 2 ;;
 esac
