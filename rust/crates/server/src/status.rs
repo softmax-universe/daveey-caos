@@ -437,7 +437,9 @@ impl Record {
 
 /// Read one ArgTree's record.
 pub(crate) fn read(config: &Config, arg_tree: &str) -> Record {
-    let raw = match crate::compute::list_read(&config.redis_addr, &key(arg_tree)) {
+    let key = key(arg_tree);
+    catch_up(&config.redis_addr, &key);
+    let raw = match crate::compute::list_read(&config.redis_addr, &key) {
         Ok(raw) => raw,
         Err(err) => {
             eprintln!("warning: cannot read trace record for {arg_tree}: {err}");
