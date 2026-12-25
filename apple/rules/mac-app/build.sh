@@ -62,7 +62,8 @@ echo "mac-app: $name ($bundle_id), ${#sources[@]} source file(s), macOS $min_os,
 work=/tmp/build
 mkdir -p "$work"
 # -use-ld=lld: clang finds images/swift's ld64.lld, which is upstream lld.
-# -I shims: Swift 6.3 does not find the SwiftShims module in a resource dir given by hand.
+# -I shims: Swift 6.3.2 does not find the SwiftShims module by itself when it compiles
+# the SDK's Swift.swiftinterface.
 # -isysroot for the link: without it the app records the deployment target as its SDK
 # version, and macOS picks some behavior by that number.
 if ! swiftc \

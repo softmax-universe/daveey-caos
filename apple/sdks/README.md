@@ -9,9 +9,9 @@ also forbids using or hosting one on computers that are not Apple's (section 2.7
 the [Xcode and Apple SDKs Agreement](https://www.apple.com/legal/sla/docs/xcode.pdf)),
 so decide that before importing one.
 An entry here holds only the SDK's caos hash, which resolves only on a caos
-server the tarball was imported into. The same tarball always gives the same
-hash, so importing it again on another server makes the entry resolve there
-too.
+server the tarball was imported into. Only the very same tarball gives the same
+hash. Packing the SDK again gives another one, so on another server put the hash
+you got into the entry.
 
 | entry | SDK | from | Swift |
 |---|---|---|---|
@@ -27,7 +27,7 @@ match the SDK's Swift: the `swift-compiler-version` line in the SDK's
 1. On the Mac, pack it:
 
    ```bash
-   SDK=$(realpath "$(xcrun --sdk macosx --show-sdk-path)"); tar -C "$(dirname "$SDK")" --options xz:threads=0 -cJf ~/MacOSX.sdk.tar.xz "$(basename "$SDK")"
+   SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk; tar -C "$(dirname "$SDK")" --options xz:threads=0 -cJf ~/MacOSX.sdk.tar.xz "$(basename "$SDK")"
    ```
 
 2. Send it:
