@@ -58,7 +58,7 @@ var reserved = regexp.MustCompile(strings.Join([]string{
 	`(?:^|[^-\w])rm` + words + `["']?(?:/data/caos/stack|/data(?:/caos)?/?\*?["']?(?:$|[\s;&|)<>]))`,
 	`\bdocker\s+(container|image|volume)\s+(rm|remove)\b`,
 	`\bdocker\s+(image|system)\s+prune` + words + `(-[a-z]*a[a-z]*|--all|--volumes)\b`,
-	`\bdocker(-|\s+)compose(` + words + `[^\s;&|]+)?` + words + `down` + words + `(-[a-z]*v[a-z]*|--volumes)\b`,
+	`\bdocker(-|\s+)compose` + words + `down` + words + `(-[a-z]*v[a-z]*|--volumes)\b`,
 }, "|"))
 
 // run executes a shell command on the prod host through SSM RunShellScript
