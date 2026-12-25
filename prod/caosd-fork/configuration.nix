@@ -22,9 +22,10 @@
 }:
 let
   docker = "${config.virtualisation.docker.package}/bin/docker";
-  # Coglets' refs: knowing one gives access, so the server must list none
-  # (cogora, `cogorad runtime`, refuses a server that does).
-  hidden = "refs/cogora/private/";
+  # Cogora's refs: knowing one gives access, so the server must list none
+  # (cogora, `cogorad runtime`, refuses a server that does). Git can then neither
+  # fetch them by name nor push to them; `/ref` still reads and writes them.
+  hidden = "refs/cogora/";
   hideRefs = pkgs.writeShellScript "caosd-hide-refs" ''
     set -eu
     repo_git() { ${docker} exec caos-stack git --git-dir=/state/git "$@"; }
@@ -36,7 +37,10 @@ let
   tokenFile = "/data/caos/runner-token.env";
 in
 {
-  imports = [ ../caosd/configuration.nix ];
+  imports = [
+    ../caosd/configuration.nix
+    ./disk-metric.nix
+  ];
 
   caos.datadog.enable = false;
 
