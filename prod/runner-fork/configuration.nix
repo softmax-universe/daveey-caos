@@ -32,6 +32,7 @@ in
   imports = [
     ../runner/configuration.nix
     ./cache.nix
+    ./server-address.nix
   ];
 
   options.caos.runnerFork = {

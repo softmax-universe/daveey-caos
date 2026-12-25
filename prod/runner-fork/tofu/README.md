@@ -37,6 +37,10 @@ among them, so the coglets stay with their runtime while machines come and go
 (`../../coglet-runner/configuration.nix`). It may have as many machines as
 `coglet_runner_max` says; 0, the default, means none.
 
+The machines are in the server's subnet and reach it at its private address, although
+the tickets name the public one (`../server-address.nix`): AWS charges for traffic to a
+public address. `iptables -t nat -L caos-server -v -n` on a machine shows whether it is used.
+
 ## First time
 
 1. The state bucket, once:

@@ -2130,6 +2130,7 @@ sandbox = false''
           "${nixpkgs}/nixos/modules/virtualisation/amazon-image.nix"
           ./prod/coglet-runner/configuration.nix
           ./prod/runner-fork/cache.nix
+          ./prod/runner-fork/server-address.nix
           {
             networking.hostName = "coglet-runner-fork";
             caos.cogletRunner = {
