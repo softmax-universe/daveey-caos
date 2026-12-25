@@ -3,6 +3,7 @@
 # copies an older server's data to it. Where that is comes from the environment:
 #
 #   AWS_PROFILE ACCOUNT VPC SUBNET AZ   the account and the network to use
+#   DLM_ROLE                            optional: the role that takes the daily snapshots
 #   OLD_INSTANCE                        for `copy`: the instance with the old data,
 #                                       of which only a disk snapshot is taken
 #
@@ -19,6 +20,7 @@ set -euo pipefail
 export AWS_REGION="${AZ%?}" AWS_PAGER=""
 NAME=caosd-fork
 TYPE="${TYPE:-m7i.2xlarge}" ROOT_GB=100 DATA_GB="${DATA_GB:-300}"
+DLM_ROLE="${DLM_ROLE:-AWSDataLifecycleManagerDefaultRole}"
 OLD_DIR=var/lib/daveey-caos/stack
 
 q() { aws "$@" --output text; }
@@ -81,9 +83,9 @@ machine)
   aws ec2 wait instance-running --instance-ids "$id"
   ip=$(q ec2 allocate-address --domain vpc --tag-specifications "$(tags elastic-ip)" --query AllocationId)
   aws ec2 associate-address --instance-id "$id" --allocation-id "$ip" >/dev/null
-  # Daily snapshots, seven kept, with AWS's default role for that.
+  # Daily snapshots, seven kept.
   aws dlm create-lifecycle-policy --description "$NAME daily" --state ENABLED \
-    --execution-role-arn "arn:aws:iam::$ACCOUNT:role/AWSDataLifecycleManagerDefaultRole" \
+    --execution-role-arn "arn:aws:iam::$ACCOUNT:role/$DLM_ROLE" \
     --policy-details "{\"ResourceTypes\":[\"VOLUME\"],\"TargetTags\":[{\"Key\":\"Name\",\"Value\":\"$NAME\"}],\"Schedules\":[{\"Name\":\"daily\",\"CreateRule\":{\"Interval\":24,\"IntervalUnit\":\"HOURS\",\"Times\":[\"09:00\"]},\"RetainRule\":{\"Count\":7},\"CopyTags\":true}]}"
   echo "created $id"
   ;;
@@ -124,13 +126,14 @@ copy)
   aws ec2 attach-volume --volume-id "$vol" --instance-id "$id" --device /dev/sdg >/dev/null
   aws ec2 wait volume-in-use --volume-ids "$vol"
   sleep 10
-  # nvme serials name the volume, so the right disk is mounted, read-only.
+  # nvme serials name the volume, so the right disk is mounted. Once
+  # read-write, so that ext4 replays the journal of a disk that was in use.
   # The new server's own identity (iroh) stays; the old one is not copied.
   on_host 14400 "set -eu
 export PATH=/run/wrappers/bin:/run/current-system/sw/bin
 disk=\$(lsblk -dno NAME,SERIAL | grep ${vol/-/} | cut -d' ' -f1)
 part=\$(lsblk -bnro NAME,SIZE,FSTYPE /dev/\$disk | grep ext4 | sort -k2 -n | tail -n1 | cut -d' ' -f1)
-mkdir -p /mnt/old; mount -o ro,noload /dev/\$part /mnt/old
+mkdir -p /mnt/old; mount /dev/\$part /mnt/old; mount -o remount,ro /mnt/old
 from=/mnt/old/$OLD_DIR; to=/data/caos/stack; test -d \$from/git
 systemctl stop caosd
 mkdir /data/caos/first-start
