@@ -86,9 +86,11 @@ own: it must not start it, or stop it. A job whose runner says nothing within
 `CAOS_LEASE_SECS` (15s) was never started, for example because a machine died with its
 poll parked, and is offered again. One whose runner was heard and is then silent for
 `CAOS_JOB_SILENCE_SECS` (120s) fails and does not run again by itself: what it did
-outside may be done already. `caos runner` stops its job after 90s without an answer
-from the server, so it no longer runs when the caller tries again. Without `renews` a job has no limit, as before. For a job
-of an instance the first word is the same, and then the lease on its `tenure` counts.
+outside may be done already. `caos runner` stops its job after 90s (`CAOS_JOB_ALONE_SECS`)
+without an answer from the server, so it no longer runs when the caller tries again.
+`runnerd` does the same with a container, whose image may have an older `caos`.
+Without `renews` a job has no limit, as before. For a job of an instance the first
+word is the same, and then the lease on its `tenure` counts.
 
 No `args`/`salt`: those are exactly the entries of the `req` tree, which
 IS the ArgTree (`base` and `salt` are its reserved entries — there is no `std`

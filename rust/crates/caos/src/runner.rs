@@ -104,7 +104,8 @@ const DEFAULT_LEASE_RENEW_MS: u32 = 5000;
 /// After this long without an answer from the server a job stops by itself. Less than
 /// the server waits (`CAOS_JOB_SILENCE_SECS`, 120 s) before it fails the job, so that
 /// the job has stopped here when its caller tries again.
-const JOB_ALONE_LIMIT: Duration = Duration::from_secs(90);
+const JOB_ALONE_SECS_ENV: &str = "CAOS_JOB_ALONE_SECS";
+const DEFAULT_JOB_ALONE_SECS: u32 = 90;
 
 /// The unix socket `caos next` reaches the runner on. Root-owned and mode 0600:
 /// the unprivileged worker gets to it only through the setuid `caos`.
@@ -434,6 +435,7 @@ impl Runner {
                 holding,
                 job.token.clone(),
                 self.cfg.renew,
+                || {},
             )),
             None => None,
         };
@@ -957,13 +959,27 @@ impl Drop for Heartbeat {
 }
 
 impl Heartbeat {
-    /// Says at `url` that the job with this nonce is still here, until dropped.
-    pub fn of_job(url: String, nonce: &str, token: Option<String>) -> Self {
+    /// Says at `url` that the job with this nonce is still here, until dropped. Calls
+    /// `stop_job`, again and again, once the server has not answered for so long that
+    /// it gives the job up.
+    pub fn of_job(
+        url: String,
+        nonce: &str,
+        token: Option<String>,
+        stop_job: impl FnMut() + Send + 'static,
+    ) -> Self {
         let renew = Duration::from_millis(u64::from(DEFAULT_LEASE_RENEW_MS));
-        Heartbeat::start(url, Holding::Job(nonce.to_string()), token, renew)
+        let holding = Holding::Job(nonce.to_string());
+        Heartbeat::start(url, holding, token, renew, stop_job)
     }
 
-    fn start(url: String, holding: Holding, token: Option<String>, renew: Duration) -> Self {
+    fn start(
+        url: String,
+        holding: Holding,
+        token: Option<String>,
+        renew: Duration,
+        mut stop_job: impl FnMut() + Send + 'static,
+    ) -> Self {
         let body = match &holding {
             Holding::Tenure(tenure) => serde_json::json!({ "tenure": tenure }),
             Holding::Job(nonce) => serde_json::json!({ "nonce": nonce }),
@@ -978,7 +994,9 @@ impl Heartbeat {
         };
         let (stop, lost) = (heartbeat.stop.clone(), heartbeat.lost.clone());
         let (url, token) = (heartbeat.url.clone(), heartbeat.token.clone());
-        let alone_limit = (!heartbeat.of_instance()).then_some(JOB_ALONE_LIMIT);
+        let alone = crate::env_u32(JOB_ALONE_SECS_ENV).unwrap_or(DEFAULT_JOB_ALONE_SECS);
+        let alone_limit =
+            (!heartbeat.of_instance()).then_some(Duration::from_secs(u64::from(alone)));
         std::thread::spawn(move || {
             let mut answered = Instant::now();
             while !stop.load(Ordering::Relaxed) {
@@ -990,9 +1008,13 @@ impl Heartbeat {
                 if status == Ok(200) {
                     answered = asked;
                 }
-                if status == Ok(410) || alone_limit.is_some_and(|max| answered.elapsed() > max) {
+                if status == Ok(410) {
                     lost.store(true, Ordering::Relaxed);
                     return;
+                }
+                if alone_limit.is_some_and(|max| answered.elapsed() > max) {
+                    lost.store(true, Ordering::Relaxed);
+                    stop_job();
                 }
                 let until = Instant::now() + renew;
                 while Instant::now() < until && !stop.load(Ordering::Relaxed) {

@@ -27,6 +27,7 @@ fn main() {
     } else if cfg!(target_os = "linux") {
         a_job_for_an_old_image_gets_our_runner_and_stays_out_of_every_argument();
         a_job_starts_only_once_the_server_heard_that_it_arrived();
+        a_job_ends_when_the_server_no_longer_answers();
         match std::env::var("CAOS_TEST_OLD_IMAGE") {
             Ok(base) => a_real_old_image_runs_its_job(&base),
             Err(_) => println!("CAOS_TEST_OLD_IMAGE is not set: no test with a real container"),
@@ -43,6 +44,8 @@ struct Served {
     /// The nonces of `/runner/lease`, and those that it refuses.
     renewed: Vec<String>,
     gone: Vec<String>,
+    /// Nobody gets an answer any more.
+    silent: bool,
 }
 
 struct Server {
@@ -115,6 +118,9 @@ fn answer(stream: std::net::TcpStream, served: &Mutex<Served>) {
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
 
+    if served.lock().unwrap().silent {
+        return;
+    }
     let mut gone = false;
     let found = match (method, path) {
         ("POST", "/runner/poll") => {
@@ -218,6 +224,12 @@ fn docker(notes: &Path) {
     };
     note("calls", &mut args.join(" ").as_bytes());
     match args[0].as_str() {
+        "run" if notes.join("endless").exists() => {
+            std::fs::write(notes.join("runs"), "").unwrap();
+            until("it is removed", || notes.join("removed").exists());
+            std::process::exit(137);
+        }
+        "rm" => std::fs::write(notes.join("removed"), "").unwrap(),
         "run" => {
             eprintln!("caos: invalid job json: EOF while parsing a value at line 1 column 1");
             std::process::exit(1);
@@ -308,6 +320,33 @@ fn a_job_starts_only_once_the_server_heard_that_it_arrived() {
     let served = server.served.lock().unwrap();
     assert_eq!(served.renewed[..2], ["late", "ours"]);
     assert_eq!(served.results, Vec::<Value>::new());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The server gives up a job that it no longer hears of. So the job must be over when
+/// the caller tries again, also in an image whose `caos` does not know that.
+fn a_job_ends_when_the_server_no_longer_answers() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("runnerd-cut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("endless"), "").unwrap();
+    let server = Server::start();
+    server.give("image@sha256:1", "aaaa", "job");
+    server.served.lock().unwrap().jobs[0]["renew"] = json!(true);
+    let itself = std::env::current_exe().unwrap();
+    let mut command = Runnerd::command(&server, itself.to_str().unwrap(), "none");
+    command
+        .env(DOCKER_NOTES, &dir)
+        .env("CAOS_JOB_ALONE_SECS", "8");
+    let runnerd = Runnerd(command.spawn().unwrap());
+    until("the job runs", || dir.join("runs").exists());
+    until("a second word", || {
+        server.served.lock().unwrap().renewed.len() > 2
+    });
+    assert!(!dir.join("removed").exists());
+    server.served.lock().unwrap().silent = true;
+    until("the job was stopped", || dir.join("removed").exists());
+    drop(runnerd);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

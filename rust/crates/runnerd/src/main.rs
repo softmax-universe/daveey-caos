@@ -1001,8 +1001,10 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
         "runnerd slot {slot}: arg_tree {} -> container ({})",
         job.arg_tree, job.image_ref
     );
+    let name = format!("caos-worker-{}", job.nonce);
     // Said from here as well as from the container, whose image may have a `caos` that
-    // does not know how. The container goes on alone once it has further jobs.
+    // does not know how, nor how to stop. The container goes on alone once it has
+    // further jobs: the server no longer knows this one then.
     let _heartbeat = if job.renew {
         let url = format!("{}/runner/lease", config.server_url.trim_end_matches('/'));
         if !caos::runner::accept_job(&url, &job.nonce, &config.token) {
@@ -1013,11 +1015,17 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
             return;
         }
         let token = config.token.clone();
-        Some(caos::runner::Heartbeat::of_job(url, &job.nonce, token))
+        let mut remove = Command::new(&config.docker_bin);
+        remove.args(&config.docker_args).args(["rm", "-f", &name]);
+        let stop_job = move || {
+            let _ = remove.output();
+        };
+        Some(caos::runner::Heartbeat::of_job(
+            url, &job.nonce, token, stop_job,
+        ))
     } else {
         None
     };
-    let name = format!("caos-worker-{}", job.nonce);
     // The job rides on the container's stdin (`--interactive`, `--job=-`),
     // never in an argument. The payload carries the job's granted secrets and
     // its bearer token, and an argument is world-readable twice over: in the
