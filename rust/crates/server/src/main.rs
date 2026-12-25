@@ -1546,7 +1546,7 @@ mod tests {
 
     #[test]
     fn a_sweep_deletes_old_refs_and_skips_a_left_over_lock() {
-        let refs = ["refs/caos/req/a", "refs/caos/res/b", "refs/heads/main"];
+        let refs = ["refs/caos/req/a", "refs/caos/res/b", "refs/tags/kept"];
         let dir = repo_with_refs("sweep-test", &refs);
         let lock = dir.join("refs/caos/req/dead.lock");
         std::fs::write(&lock, "").unwrap();
