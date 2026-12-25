@@ -3134,6 +3134,14 @@ fn wait_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Result<b
         },
     )? {
         progress::TryAppend::HeadChanged(_) => Ok(true),
+        // A child that has reported is answered from its record. Joining its
+        // relay again runs a FAILED child's step again (a failure is not
+        // memoized), and the head that leaves is refused as a second report.
+        progress::TryAppend::Appended(_) if child.status != TaskStatus::Pending => {
+            let (block, proposal) = wait_callback_block(state, &started)?;
+            complete_compute(state, &started, block, proposal)?;
+            Ok(true)
+        }
         progress::TryAppend::Appended(_) => {
             dispatch_wait_started(state, site.request, call, &started)?;
             Ok(false)
