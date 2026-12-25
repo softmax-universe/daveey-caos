@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,14 +42,56 @@ func gauge(c conf, name string, value float64) {
 	w.Check(fmt.Fprintf(conn, "%s:%.3f|g|#service:caos,env:production,target:%s", name, value, c.target))
 }
 
+// The probe's deadlines. Every external call has one, so that a hung server or
+// a hung SSM ends in a CRITICAL check and not in systemd killing the unit with
+// checks unsent. probeWorstCase has to stay under TimeoutStartSec of
+// caos-watchdog-probe.service (configuration.nix); probe_test.go compares them.
+const (
+	lsRemoteLimit = 30 * time.Second
+	// Ten times the slowest std/hello measured (see hello).
+	helloLimit = 60 * time.Second
+	// killAfter is how long after its limit a command that ignored SIGTERM is
+	// killed; pipeWait is how long its output is waited for once it is gone.
+	killAfter = 5 * time.Second
+	pipeWait  = time.Second
+
+	// The two SSM calls: how long the command may run on the host, and how long
+	// we wait for the whole round trip.
+	ticketExecution   = 30 * time.Second
+	ticketWait        = 40 * time.Second
+	ssmCheckExecution = 60 * time.Second
+	ssmCheckWait      = 60 * time.Second
+
+	// The longest path: a ticket fetch and a failed ls-remote, a refreshed
+	// ticket and a second ls-remote, then hello and the SSM check.
+	probeWorstCase = 2*(ticketWait+pipeWait) +
+		2*(lsRemoteLimit+killAfter+pipeWait) +
+		(helloLimit + killAfter + pipeWait) +
+		(ssmCheckWait + pipeWait)
+)
+
+// bounded runs a command in dir under coreutils `timeout`, which signals the
+// whole process group, and returns its combined output.
+func bounded(dir string, limit time.Duration, name string, args ...string) ([]byte, error) {
+	cmd := exec.Command("timeout", append([]string{
+		"-k", strconv.Itoa(int(killAfter.Seconds())), strconv.Itoa(int(limit.Seconds())), name}, args...)...)
+	cmd.Dir = dir
+	cmd.WaitDelay = pipeWait
+	out, err := cmd.CombinedOutput()
+	// Succeeded, but something it started still held the pipe: not a failure.
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+	return out, err
+}
+
 // lsRemote exercises the whole client path to the server: git-remote-caos,
 // caos-iroh, the relay or a direct hole-punch, and the server's git transport.
 // It is what every `git fetch caos` does, so if it fails nobody can use the
 // server, whatever the host metrics say.
 func lsRemote(ticket string) (bool, string, time.Duration) {
 	started := time.Now()
-	cmd := exec.Command("timeout", "60", "git", "ls-remote", ticket)
-	out, err := cmd.CombinedOutput()
+	out, err := bounded("", lsRemoteLimit, "git", "ls-remote", ticket)
 	elapsed := time.Since(started).Round(100 * time.Millisecond)
 	if err != nil {
 		return false, fmt.Sprintf("git ls-remote failed after %s: %s", elapsed, strings.TrimSpace(string(out))), elapsed
@@ -76,23 +120,24 @@ func hello(c conf, ticket string) (bool, string, time.Duration) {
 	w.Must(exec.Command("git", "-C", repo, "remote", "set-url", "caos", ticket).Run())
 
 	started := time.Now()
-	cmd := exec.Command("timeout", "600", "caos-cli", "run",
+	out, err := bounded(repo, helloLimit, "caos-cli", "run",
 		"--base:@@=git+https://github.com/softmax-universe/caos?rev="+c.helloRev+"&dir=std/hello",
 		"--date="+started.UTC().Format(time.RFC3339))
-	cmd.Dir = repo
-	out, err := cmd.CombinedOutput()
 	elapsed := time.Since(started).Round(100 * time.Millisecond)
 	if err != nil {
 		return false, fmt.Sprintf("caos-cli run std/hello failed after %s: %s", elapsed, strings.TrimSpace(string(out))), elapsed
 	}
-	w.True(strings.Contains(string(out), "date = "), "std/hello returned without echoing its argument: %s", out)
+	if !strings.Contains(string(out), "date = ") {
+		return false, fmt.Sprintf("std/hello returned without echoing its argument: %s", strings.TrimSpace(string(out))), elapsed
+	}
 	return true, fmt.Sprintf("std/hello round trip %s", elapsed), elapsed
 }
 
 // probe is what the timer runs. It never exits non-zero for a failing target:
 // the result IS the service check, and a probe that died would read as the
-// watchdog being broken rather than the server. Only a broken probe (no
-// agent to talk to, no AWS credentials) fails the unit.
+// watchdog being broken rather than the server. All three checks are sent even
+// when SSM, which the ticket comes over, fails or hangs. Only a broken probe
+// (no agent to talk to, no state dir to write) fails the unit.
 func probe(c conf) {
 	// Say that this traffic is a probe, so the server's metrics count it apart
 	// from real use (spec/metrics.md). `CAOS_PROBE` makes caos-cli send
@@ -104,20 +149,27 @@ func probe(c conf) {
 	w.Must(os.Setenv("GIT_CONFIG_VALUE_0", "X-Caos-Probe: 1"))
 	// Client reachability, with one retry on a fresh ticket: a stack wipe
 	// re-keys the server, and a stale cached ticket must not read as an outage.
-	t := ticket(c, false)
-	ok, msg, elapsed := lsRemote(t)
-	if !ok {
-		t = ticket(c, true)
-		ok, msg, elapsed = lsRemote(t)
-		if ok {
-			msg = "ok after refreshing the cached ticket: " + msg
+	var ok bool
+	var msg string
+	var elapsed time.Duration
+	t, err := ticket(c, false)
+	if err != nil {
+		msg = "ls-remote not attempted: " + err.Error()
+	} else if ok, msg, elapsed = lsRemote(t); !ok {
+		if fresh, err := ticket(c, true); err != nil {
+			msg += "; ticket refresh failed: " + err.Error()
+		} else {
+			t = fresh
+			if ok, msg, elapsed = lsRemote(t); ok {
+				msg = "ok after refreshing the cached ticket: " + msg
+			}
 		}
 	}
 	serviceCheck(c, "caos.probe.iroh", ok, msg)
 	if ok {
 		gauge(c, "caos.probe.iroh.seconds", elapsed.Seconds())
 		// Only worth asking if the server answers at all; a dead server
-		// would otherwise cost a 10-minute timeout on every probe.
+		// would otherwise cost all of helloLimit on every probe.
 		ok, msg, elapsed = hello(c, t)
 		serviceCheck(c, "caos.probe.run", ok, msg)
 		if ok {
@@ -132,7 +184,7 @@ func probe(c conf) {
 	// guard in prod/base.nix exists for this) while the agent still pings. A
 	// RunCommand round trip is the test that catches it.
 	started := time.Now()
-	inv := c.run("true", 60*time.Second)
+	inv := c.run("true", ssmCheckExecution, ssmCheckWait)
 	elapsed = time.Since(started).Round(time.Second)
 	if inv.Status == "Success" {
 		serviceCheck(c, "caos.probe.ssm", true, fmt.Sprintf("RunCommand round trip %s", elapsed))

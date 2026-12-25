@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,17 +14,21 @@ import (
 	"caos/w"
 )
 
-// aws runs one AWS CLI command against the configured region and returns its
-// stdout, failing with the CLI's own stderr. The CLI rather than the SDK: the
-// instance role is the credential either way, and the CLI is already on the
-// host for the operator, so this binary stays one small module.
-func (c conf) aws(args ...string) string {
-	cmd := exec.Command("aws", append([]string{"--region", c.region, "--output", "json"}, args...)...)
+// aws runs one AWS CLI command against the configured region, until ctx ends,
+// and returns its stdout, or an error carrying the CLI's own stderr. The CLI
+// rather than the SDK: the instance role is the credential either way, and the
+// CLI is already on the host for the operator, so this binary stays one small
+// module.
+func (c conf) aws(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "aws", append([]string{"--region", c.region, "--output", "json"}, args...)...)
+	cmd.WaitDelay = pipeWait
 	var errb strings.Builder
 	cmd.Stderr = &errb
 	out, err := cmd.Output()
-	w.True(err == nil, "aws %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
-	return string(out)
+	if err != nil {
+		return nil, fmt.Errorf("aws %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+	}
+	return out, nil
 }
 
 // invocation is the part of GetCommandInvocation this program reads.
@@ -61,32 +66,48 @@ var reserved = regexp.MustCompile(strings.Join([]string{
 	`\bdocker(-|\s+)compose` + words + `down` + words + `(-[a-z]*v[a-z]*|--volumes)\b`,
 }, "|"))
 
-// run executes a shell command on the prod host through SSM RunShellScript
-// and waits for it, up to timeout. SSM runs it as root. It returns the
-// invocation, including a non-Success status, so the caller decides whether
-// a failing command is a finding (probe) or a failure (ssh).
-func (c conf) run(command string, timeout time.Duration) invocation {
+// The statuses run reports itself, beside SSM's own.
+const (
+	statusSendFailed = "SendFailed" // send-command failed or did not return
+	statusNoAnswer   = "NoAnswer"   // sent, but not finished within the wait
+)
+
+// run executes a shell command on the prod host through SSM RunShellScript.
+// The host may run it for up to execution; the whole round trip is over within
+// wait. SSM runs it as root. It returns the invocation, including a non-Success
+// status, so the caller decides whether a failing command is a finding (probe)
+// or a failure (ssh).
+func (c conf) run(command string, execution, wait time.Duration) invocation {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
 	params := w.Check(json.Marshal(map[string][]string{
 		"commands":         {command},
-		"executionTimeout": {strconv.Itoa(int(timeout.Seconds()))},
+		"executionTimeout": {strconv.Itoa(int(execution.Seconds()))},
 	}))
-	var sent struct {
-		Command struct{ CommandId string }
-	}
-	w.Must(json.Unmarshal([]byte(c.aws("ssm", "send-command",
+	out, err := c.aws(ctx, "ssm", "send-command",
 		"--instance-ids", c.target,
 		"--document-name", "AWS-RunShellScript",
 		"--comment", "caos-watchdog",
-		"--parameters", string(params))), &sent))
+		"--parameters", string(params))
+	if err != nil {
+		return invocation{Status: statusSendFailed, StandardErrorContent: err.Error()}
+	}
+	var sent struct {
+		Command struct{ CommandId string }
+	}
+	w.Must(json.Unmarshal(out, &sent))
 
-	deadline := time.Now().Add(timeout + 30*time.Second)
 	for {
-		time.Sleep(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			return invocation{Status: statusNoAnswer, StandardErrorContent: fmt.Sprintf(
+				"ssm command %s not finished after %s", sent.Command.CommandId, wait)}
+		case <-time.After(2 * time.Second):
+		}
 		// InvocationDoesNotExist for the first second or two after send is
 		// normal; it is "not yet", not "broken".
-		cmd := exec.Command("aws", "--region", c.region, "--output", "json",
-			"ssm", "get-command-invocation", "--command-id", sent.Command.CommandId, "--instance-id", c.target)
-		out, err := cmd.Output()
+		out, err := c.aws(ctx, "ssm", "get-command-invocation",
+			"--command-id", sent.Command.CommandId, "--instance-id", c.target)
 		if err == nil {
 			var inv invocation
 			w.Must(json.Unmarshal(out, &inv))
@@ -96,8 +117,6 @@ func (c conf) run(command string, timeout time.Duration) invocation {
 				return inv
 			}
 		}
-		w.True(time.Now().Before(deadline), "ssm command %s still %s after %s",
-			sent.Command.CommandId, "running", timeout)
 	}
 }
 
@@ -116,7 +135,7 @@ func sshMain(c conf, args []string) {
 			"and stop; do not look for another way to do it.\n", m)
 		os.Exit(3)
 	}
-	inv := c.run(command, timeout)
+	inv := c.run(command, timeout, timeout+30*time.Second)
 	fmt.Fprint(os.Stdout, inv.StandardOutputContent)
 	fmt.Fprint(os.Stderr, inv.StandardErrorContent)
 	if inv.Status != "Success" {
@@ -132,18 +151,22 @@ func sshMain(c conf, args []string) {
 // is read off the host once and cached: it survives caosd restarts, so the
 // cache is only wrong after a stack wipe, and the probe refreshes it before
 // calling a failed ls-remote an outage.
-func ticket(c conf, refresh bool) string {
+func ticket(c conf, refresh bool) (string, error) {
 	path := c.stateDir + "/ticket"
 	if !refresh {
 		if b, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(b))) > 0 {
-			return strings.TrimSpace(string(b))
+			return strings.TrimSpace(string(b)), nil
 		}
 	}
-	inv := c.run("cat /data/caos/stack/iroh/ticket", 30*time.Second)
-	w.True(inv.Status == "Success", "reading the ticket on %s: %s: %s", c.target, inv.Status,
-		strings.TrimSpace(inv.StandardErrorContent))
+	inv := c.run("cat /data/caos/stack/iroh/ticket", ticketExecution, ticketWait)
+	if inv.Status != "Success" {
+		return "", fmt.Errorf("reading the ticket on %s: %s: %s", c.target, inv.Status,
+			strings.TrimSpace(inv.StandardErrorContent))
+	}
 	t := strings.TrimSpace(inv.StandardOutputContent)
-	w.True(strings.HasPrefix(t, "caos://"), "the ticket file does not hold a caos:// ticket: %q", t[:min(len(t), 12)])
+	if !strings.HasPrefix(t, "caos://") {
+		return "", fmt.Errorf("the ticket file does not hold a caos:// ticket: %q", t[:min(len(t), 12)])
+	}
 	w.Must(os.WriteFile(path, []byte(t+"\n"), 0o600))
-	return t
+	return t, nil
 }

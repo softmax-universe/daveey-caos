@@ -111,7 +111,7 @@ func main() {
 		case "ticket":
 			refresh := len(args) == 1 && args[0] == "--refresh"
 			w.True(len(args) == 0 || refresh, "ticket takes only --refresh")
-			fmt.Println(ticket(c, refresh))
+			fmt.Println(w.Check(ticket(c, refresh)))
 		default:
 			usage()
 		}

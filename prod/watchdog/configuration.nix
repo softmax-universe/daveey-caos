@@ -194,6 +194,8 @@ in
         Group = "caos-watchdog";
         WorkingDirectory = stateDir;
         ExecStart = "${cfg.package}/bin/caos-watchdog probe";
+        # Must exceed the probe's own deadlines (probeWorstCase in probe.go),
+        # or a hang is killed here before it is reported.
         TimeoutStartSec = "5min";
       };
     };
