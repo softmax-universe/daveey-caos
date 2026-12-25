@@ -6,6 +6,9 @@
 //! connection made to it its own stream on ONE iroh connection to the ticket's
 //! server, so the program on the near side sees an ordinary HTTP server.
 //!
+//! When that connection is gone (the server restarted, the machine slept), the
+//! next request dials a new one. A request that was under way is lost.
+//!
 //! It is the one implementation of that adapter. `git-remote-caos` (git speaks
 //! HTTP to it), `caos-iroh listen` (a long-lived port for anything else) and
 //! `runnerd` (a macOS runner reaching a `caos://` server) all use this and not a
@@ -49,7 +52,10 @@ use std::sync::Arc;
 
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
+
+use iroh::endpoint::{RecvStream, SendStream};
+use iroh::Endpoint;
 
 use crate::{splice, Client, Ticket};
 
@@ -76,7 +82,7 @@ impl LoopbackBridge {
     /// bad ticket is reported by the first request failing with the reason on
     /// stderr, which is where the caller is already looking.
     pub async fn bind(ticket: Ticket, port: u16, bearer: Option<String>) -> Result<Self, String> {
-        Self::bind_with(Dialer::Ticket(ticket), port, bearer).await
+        Self::bind_with(Link::new(None, Dial::Ticket(ticket)), port, bearer).await
     }
 
     /// Like [`bind`](Self::bind), but over a client the caller has already
@@ -87,9 +93,23 @@ impl LoopbackBridge {
         port: u16,
         bearer: Option<String>,
     ) -> Result<Self, String> {
-        let cell = OnceCell::new();
-        let _ = cell.set(client);
-        Self::bind_with(Dialer::Connected(Arc::new(cell)), port, bearer).await
+        Self::bind_with(Link::new(Some(client), Dial::Never), port, bearer).await
+    }
+
+    /// Like [`bind`](Self::bind), but dialling, and dialling again, on an endpoint
+    /// the caller made.
+    pub async fn bind_dialling(
+        endpoint: Endpoint,
+        ticket: Ticket,
+        port: u16,
+        bearer: Option<String>,
+    ) -> Result<Self, String> {
+        Self::bind_with(
+            Link::new(None, Dial::Endpoint(endpoint, ticket)),
+            port,
+            bearer,
+        )
+        .await
     }
 
     /// Like [`bind`](Self::bind), but on a caller-chosen address (`:0` for any
@@ -99,16 +119,16 @@ impl LoopbackBridge {
         addr: SocketAddr,
         bearer: Option<String>,
     ) -> Result<Self, String> {
-        Self::bind_with_addr(Dialer::Ticket(ticket), addr, bearer).await
+        Self::bind_with_addr(Link::new(None, Dial::Ticket(ticket)), addr, bearer).await
     }
 
-    async fn bind_with(dialer: Dialer, port: u16, bearer: Option<String>) -> Result<Self, String> {
+    async fn bind_with(link: Link, port: u16, bearer: Option<String>) -> Result<Self, String> {
         let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
-        Self::bind_with_addr(dialer, addr, bearer).await
+        Self::bind_with_addr(link, addr, bearer).await
     }
 
     async fn bind_with_addr(
-        dialer: Dialer,
+        link: Link,
         addr: SocketAddr,
         bearer: Option<String>,
     ) -> Result<Self, String> {
@@ -118,7 +138,7 @@ impl LoopbackBridge {
         let addr = listener
             .local_addr()
             .map_err(|e| format!("reading the loopback port: {e}"))?;
-        let task = tokio::spawn(forward(listener, dialer, bearer));
+        let task = tokio::spawn(forward(listener, link, bearer));
         Ok(Self { addr, task })
     }
 
@@ -145,21 +165,86 @@ impl Drop for LoopbackBridge {
     }
 }
 
-/// How the bridge gets its one iroh connection.
-enum Dialer {
-    /// Dial this ticket when the first request arrives.
+/// The bridge's connection, and how to replace it.
+struct Link {
+    /// Held while dialling, so requests that arrive together share one dial.
+    client: Mutex<Option<Arc<Client>>>,
+    dial: Dial,
+}
+
+/// What to do when a request finds no live connection.
+enum Dial {
+    /// Dial this ticket.
     Ticket(Ticket),
-    /// Already connected.
-    Connected(Arc<OnceCell<Client>>),
+    /// The same, on this endpoint.
+    Endpoint(Endpoint, Ticket),
+    /// Nothing: the caller handed over a connection and no ticket.
+    Never,
+}
+
+impl Link {
+    fn new(client: Option<Client>, dial: Dial) -> Self {
+        Self {
+            client: Mutex::new(client.map(Arc::new)),
+            dial,
+        }
+    }
+
+    /// A stream on the live connection, dialling when there is none. Dialling
+    /// again is safe: no byte of the caller's request has been sent yet.
+    ///
+    /// The client is returned too, because dropping the last handle closes the
+    /// connection under a stream that is still running.
+    async fn open(&self) -> Result<(Arc<Client>, SendStream, RecvStream), String> {
+        // The lock is not held while opening: that waits when the connection has
+        // as many streams as the server allows.
+        let seen = self.client.lock().await.clone();
+        let mut lost = None;
+        if let Some(client) = &seen {
+            match client.open().await {
+                Ok((send, recv)) => return Ok((client.clone(), send, recv)),
+                Err(error) => lost = Some(error),
+            }
+        }
+        let client = self.redial(seen, lost).await?;
+        let (send, recv) = client.open().await?;
+        Ok((client, send, recv))
+    }
+
+    /// The connection that replaces `seen`, dialled here unless another request
+    /// has replaced it already.
+    async fn redial(
+        &self,
+        seen: Option<Arc<Client>>,
+        lost: Option<String>,
+    ) -> Result<Arc<Client>, String> {
+        let mut held = self.client.lock().await;
+        if let Some(client) = held.as_ref() {
+            if !seen.is_some_and(|seen| Arc::ptr_eq(&seen, client)) {
+                return Ok(client.clone());
+            }
+        }
+        let client = match &self.dial {
+            Dial::Ticket(ticket) => Client::connect(ticket).await?,
+            Dial::Endpoint(endpoint, ticket) => {
+                Client::connect_on(endpoint.clone(), ticket).await?
+            }
+            Dial::Never => {
+                return Err(lost.unwrap_or_else(|| "the bridge has no connection".to_string()))
+            }
+        };
+        if let Some(error) = lost {
+            eprintln!("caos-iroh: bridge: connected again after: {error}");
+        }
+        let client = Arc::new(client);
+        *held = Some(client.clone());
+        Ok(client)
+    }
 }
 
 /// Accept connections and give each its own stream.
-async fn forward(listener: TcpListener, dialer: Dialer, bearer: Option<String>) {
-    // ONE cell for the life of the bridge, shared by every connection.
-    let (client, ticket): (Arc<OnceCell<Client>>, Option<Arc<Ticket>>) = match dialer {
-        Dialer::Ticket(ticket) => (Arc::new(OnceCell::new()), Some(Arc::new(ticket))),
-        Dialer::Connected(cell) => (cell, None),
-    };
+async fn forward(listener: TcpListener, link: Link, bearer: Option<String>) {
+    let link = Arc::new(link);
     let bearer = Arc::new(bearer);
     loop {
         let (socket, _) = match listener.accept().await {
@@ -169,9 +254,9 @@ async fn forward(listener: TcpListener, dialer: Dialer, bearer: Option<String>) 
                 return;
             }
         };
-        let (client, ticket, bearer) = (client.clone(), ticket.clone(), bearer.clone());
+        let (link, bearer) = (link.clone(), bearer.clone());
         tokio::spawn(async move {
-            if let Err(error) = carry(socket, &client, ticket.as_deref(), bearer.as_deref()).await {
+            if let Err(error) = carry(socket, &link, bearer.as_deref()).await {
                 eprintln!("caos-iroh: bridge: {error}");
             }
         });
@@ -179,12 +264,7 @@ async fn forward(listener: TcpListener, dialer: Dialer, bearer: Option<String>) 
 }
 
 /// Carry one TCP connection over one stream.
-async fn carry(
-    mut socket: TcpStream,
-    client: &OnceCell<Client>,
-    ticket: Option<&Ticket>,
-    bearer: Option<&str>,
-) -> Result<(), String> {
+async fn carry(mut socket: TcpStream, link: &Link, bearer: Option<&str>) -> Result<(), String> {
     // READ AND REWRITE THE HEAD BEFORE DIALLING when there is a token, so a
     // connection that never sends one costs nothing and a malformed one is
     // refused here rather than forwarded.
@@ -192,17 +272,8 @@ async fn carry(
         Some(token) => Some(read_head_and_inject(&mut socket, token).await?),
         None => None,
     };
-    // ONE connection for the life of the bridge, dialled by whichever request
-    // comes first; every other request is a stream on it.
-    let client = client
-        .get_or_try_init(|| async {
-            match ticket {
-                Some(ticket) => Client::connect(ticket).await,
-                None => Err("the bridge has no connection and no ticket to dial".to_string()),
-            }
-        })
-        .await?;
-    let (mut send, recv) = client.open().await?;
+    // ONE connection for every request that finds it alive; each is a stream on it.
+    let (_client, mut send, recv) = link.open().await?;
     if let Some(head) = head {
         send.write_all(&head)
             .await
