@@ -118,8 +118,6 @@ jobs:
               std/go/prelude/* | prod/watchdog/* | prod/caosd/deploy/* | integrations/delta/connector/*) continue ;;
               # A multi-package fixture of tests/go-build, not a lone file.
               tests/go-build/multi/*) continue ;;
-              # Fails `go vet` (non-constant format strings).
-              tests/put-over/worker.go) continue ;;
             esac
             mkdir -p "$module/s/${f%.go}"
             cp "$f" "$module/s/${f%.go}/main.go"
@@ -127,8 +125,8 @@ jobs:
           cd "$module"
           go vet ./s/...
 
-  # The repository's checks that need only the tree (`tests/lint` runs the same
-  # two in the suite).
+  # The repository's checks that need only the tree: the two scripts `tests/lint`
+  # also runs in the suite, and the Python tests, which the suite does not run.
   lint:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -138,6 +136,10 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash tests/lint/lint-flake-src.sh .
       - run: bash tests/lint/lint-bake-anchor.sh .
+      # Standard library only. Each directory is discovered on its own: a test
+      # imports the module beside it by its bare name.
+      - run: python3 -m unittest discover -v -s integrations/hermes/tests
+      - run: python3 -m unittest discover -v -s integrations/delta/protocol
 
   test:
     name: ${{ github.repository == 'softmax-universe/caos' && 'host-test' || 'test' }}

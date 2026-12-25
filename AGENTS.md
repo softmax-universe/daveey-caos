@@ -382,12 +382,13 @@ concurrency.
     workspace (on the glibc host target, not the musl one the suite builds);
     `go vet` and `go test` of the Go modules (`std/go/prelude`,
     `prod/watchdog`, `prod/caosd/deploy`, `integrations/delta/connector`);
-    `go vet` of the single-file Go scripts; `tests/lint`'s two scripts.
+    `go vet` of the single-file Go scripts; `tests/lint`'s two scripts; the
+    Python tests of `integrations/hermes/tests` and
+    `integrations/delta/protocol`.
   - Not covered: every other `tests/<name>`, which needs a stack; `unit-clippy`
     (`caos-iroh.yml` runs clippy on `caos-iroh` alone); `unit-doc`;
-    `go vet` of `tests/put-over/worker.go`
-    (fails) and of the `tests/go-build/multi` fixture; `gofmt`; `nix build`;
-    the Rust outside `rust/` (`std/*`, `tools/`, `ios/`); Python; Swift.
+    `go vet` of the `tests/go-build/multi` fixture; `gofmt`; `nix build`;
+    the Rust outside `rust/` (`std/*`, `tools/`, `ios/`); Swift.
 
 - **Never read a gate's exit status through a pipe.** `cmd 2>&1 | tail`
   reports `tail`'s status, so a failed command looks like a pass — that happened,

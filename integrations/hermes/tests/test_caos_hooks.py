@@ -1,6 +1,7 @@
 """The caos-hooks plugin says why a record was dropped, and stays fail-open.
 
-Not part of the suite. From the repository root:
+Not part of the suite; `.github/workflows/test.yml` runs it. From the repository
+root:
 
     python3 -m unittest discover -s integrations/hermes/tests
 """
