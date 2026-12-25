@@ -85,8 +85,8 @@ in
     # Missing or unreadable, and the server does not start.
     serviceConfig.EnvironmentFile = tokenFile;
     environment = {
-      CAOS_RUNNER_SLOTS = lib.mkForce "6";
-      CAOS_STACK_NIX_SLOTS = lib.mkForce "2";
+      CAOS_RUNNER_SLOTS = lib.mkForce "9";
+      CAOS_STACK_NIX_SLOTS = lib.mkForce "3";
       # Docker publishes ports past the host's firewall. Neither has any
       # authentication, so both stay on this machine.
       CAOS_HTTP_PUBLISH = "127.0.0.1:9090:80";
