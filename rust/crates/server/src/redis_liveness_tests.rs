@@ -87,8 +87,8 @@ fn peer_ticket(fixture: &Fixture, ticket: &str) -> (String, String) {
 }
 
 fn result_of(fixture: &Fixture, ticket: &str) -> String {
-    let answer = expression_result(&fixture.config, ticket)
-        .unwrap_or_else(|e| panic!("{}", e.message()));
+    let answer =
+        expression_result(&fixture.config, ticket).unwrap_or_else(|e| panic!("{}", e.message()));
     String::from_utf8(answer).unwrap()
 }
 
