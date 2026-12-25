@@ -56,7 +56,7 @@ in
     fullPercent = lib.mkOption {
       type = lib.types.ints.between 1 100;
       default = 75;
-      description = "How much of the slots of the others the work may take for them to have room.";
+      description = "How much of the slots, and of the processors, of the others the work may take for them to have room.";
     };
     fullDiskPercent = lib.mkOption {
       type = lib.types.ints.between 61 100;
@@ -197,10 +197,18 @@ in
         fi
 
         workers=$(docker ps -q --filter label=caos.runnerd.owner | wc -l)
+        # In hundredths of a processor, over 15 minutes. The jobs are spread out, so the
+        # other machines are as busy.
+        read -r _ _ load _ </proc/loadavg
+        load=$((10#''${load/./}))
         if [ -n "$slots" ]; then
           while read -r free busy waiting here; do
             others=$((free + busy > here ? free + busy - here : 0))
             if [ $(((busy + waiting) * 100)) -gt $((others * ${toString cfg.fullPercent})) ]; then
+              touch "$needed"
+            fi
+            if [ "$others" -gt 0 ] \
+              && [ $((load * (free + busy))) -gt $(($(nproc) * others * ${toString cfg.fullPercent})) ]; then
               touch "$needed"
             fi
           done <<<"$slots"
