@@ -15,15 +15,19 @@
 # an earlier one. Every OFFSITE_FULL_HOURS a copy has all objects and starts a new chain.
 #
 # It only reads the store and never holds a lock in it. If a copy fails, the next one
-# takes in what that one had. The names of private refs are in the copies, so their bucket
-# has to be as closed as the disk; no file name, log or metric has one. They do not have the server's keys, its secrets, or the
-# registry: a restore starts from the last snapshot of the disk, where there is one.
+# takes in what that one had.
+#
+# The copies have the names of private refs. So they are encrypted with a key that lies on
+# the data disk: who reads the bucket reads nothing without that disk or a snapshot of it.
+# No file name, log or metric has the name of a ref. The server's own keys, its secrets and
+# the registry are not in the copies: a restore starts from a snapshot of the disk.
 set -euo pipefail
 
 target="${OFFSITE_TARGET:?s3://<bucket>/<prefix>, or a directory}" # without a slash at the end
 state=${OFFSITE_STATE:-/var/lib/caos-offsite}
 seconds=${OFFSITE_SECONDS:-30}
 full_hours=${OFFSITE_FULL_HOURS:-12}
+key=${OFFSITE_KEY:?the file made by age-keygen, which lies on the data disk}
 
 put() { # <file> <name>
   case "$target" in
@@ -45,7 +49,7 @@ names() { # every copy, oldest first
   case "$target" in
     s3://*) aws s3 ls "$target/" | awk '{ print $4 }' ;;
     *) ls "$target" ;;
-  esac | grep -E '^[0-9]{8}T[0-9]{6}-(full|part)\.tar\.zst$' | LC_ALL=C sort
+  esac | grep -E '^[0-9]{8}T[0-9]{6}-(full|part)\.tar\.zst\.age$' | LC_ALL=C sort
 }
 
 once() {
@@ -88,14 +92,14 @@ once() {
   echo "$last" > "$work/after"
   tar -C "$work" -cf "$work/copy" refs HEAD after
   tar -C "$git" --null -T "$work/files" -rf "$work/copy"
-  zstd -q -3 --rm "$work/copy" -o "$work/copy.zst"
-  put "$work/copy.zst" "$name-$kind.tar.zst"
+  zstd -q -3 -c "$work/copy" | age --encrypt -i "$key" -o "$work/sealed"
+  put "$work/sealed" "$name-$kind.tar.zst.age"
   mv "$work/refs" "$state/refs"
   mv "$work/seen" "$state/seen"
   if [ "$kind" = full ]; then echo "$now" > "$state/full"; fi
   echo "$name $now" > "$state/last.new"
   mv "$state/last.new" "$state/last"
-  echo "caos-offsite: $name-$kind, $(tr -cd '\0' < "$work/files" | wc -c) objects, $(stat -c %s "$work/copy.zst") bytes"
+  echo "caos-offsite: $name-$kind, $(tr -cd '\0' < "$work/files" | wc -c) objects, $(stat -c %s "$work/sealed") bytes"
   say_age 0
 }
 
@@ -121,7 +125,7 @@ restore() {
   all=$(names | awk -v until="$until" 'substr($0, 1, 15) <= until')
   chain=$(awk '/-full/ { n = 0 } { line[n++] = $0 } END { for (i = 0; i < n; i++) print line[i] }' <<< "$all")
   case "$chain" in
-    *-full.tar.zst*) ;;
+    *-full.tar.zst.age*) ;;
     *) echo "caos-offsite: no full copy there" >&2; return 1 ;;
   esac
   if [ ! -e "$git" ]; then git init -q --bare "$git"; fi
@@ -130,7 +134,7 @@ restore() {
   get_all "$work/copies" "$chain"
   while read -r name; do
     mkdir "$work/new"
-    zstd -qdc "$work/copies/$name" | tar -C "$work/new" -xf - --no-same-owner
+    age --decrypt -i "$key" "$work/copies/$name" | zstd -qdc | tar -C "$work/new" -xf - --no-same-owner
     # A copy that is missing in between would leave holes that show up much later.
     # One that reaches further back than it had to is fine.
     after=$(cat "$work/new/after")

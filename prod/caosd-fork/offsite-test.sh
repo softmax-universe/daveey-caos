@@ -8,6 +8,8 @@ trap 'rm -rf "$dir"' EXIT
 export OFFSITE_TARGET=$dir/bucket OFFSITE_STATE=$dir/state OFFSITE_GIT=$dir/store.git
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@localhost GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@localhost
 mkdir "$dir/bucket"
+export OFFSITE_KEY=$dir/key
+age-keygen -o "$OFFSITE_KEY" 2>/dev/null
 git init -q --bare "$OFFSITE_GIT"
 fail() { echo "FAILED: $*" >&2; exit 1; }
 g() { git --git-dir="$OFFSITE_GIT" "$@"; }
@@ -24,12 +26,12 @@ newest() { ls "$dir/bucket" | sort | tail -n 1; }
 # Quiet: the first copy is full, the next only what is new, and nothing new makes none.
 step refs/heads/a one
 "$tool" once
-[[ "$(newest)" == *-full.tar.zst ]] || fail "the first copy is not full"
+[[ "$(newest)" == *-full.tar.zst.age ]] || fail "the first copy is not full"
 sleep 1.1
 step refs/cogora/hidden two
 g update-ref -d refs/heads/a
 "$tool" once
-[[ "$(newest)" == *-part.tar.zst ]] || fail "the second copy is not a part"
+[[ "$(newest)" == *-part.tar.zst.age ]] || fail "the second copy is not a part"
 sleep 1.1
 "$tool" once
 [ "$(ls "$dir/bucket" | wc -l)" = 2 ] || fail "a copy of nothing"
@@ -78,6 +80,10 @@ sleep 1.1
 "$tool" restore "$dir/late.git" > /dev/null
 git --git-dir="$dir/late.git" rev-parse -q --verify refs/heads/late > /dev/null || fail "lost after a failure"
 
+# Another key opens nothing.
+age-keygen -o "$dir/other" 2>/dev/null
+if OFFSITE_KEY=$dir/other "$tool" restore "$dir/o.git" > /dev/null 2>&1; then fail "opened with another key"; fi
+
 # A missing part is seen.
 mkdir "$dir/holes"
 cp "$dir/bucket"/* "$dir/holes/"
@@ -88,7 +94,7 @@ if OFFSITE_TARGET=$dir/holes "$tool" restore "$dir/h.git" > /dev/null 2>&1; then
 echo 0 > "$OFFSITE_STATE/full"
 sleep 1.1
 "$tool" once > /dev/null
-[[ "$(newest)" == *-full.tar.zst ]] || fail "no new full copy"
+[[ "$(newest)" == *-full.tar.zst.age ]] || fail "no new full copy"
 mkdir "$dir/young"
 cp "$dir/bucket/$(newest)" "$dir/young/"
 OFFSITE_TARGET=$dir/young "$tool" restore "$dir/young.git" > /dev/null

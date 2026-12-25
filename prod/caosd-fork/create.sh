@@ -138,7 +138,10 @@ offsite)
     --namespace daveey-caos --metric-name OffsiteCopyGood --statistic Sum --period 300 \
     --evaluation-periods 1 --threshold 1 --comparison-operator LessThanThreshold --treat-missing-data breaching \
     --alarm-actions "$topic" --ok-actions "$topic"
-  echo "On the server, before the next deploy: echo OFFSITE_TARGET=s3://$bucket/store > /data/caos/offsite.env"
+  echo "On the server, as root, before the next deploy:"
+  echo "  (umask 077; nix shell nixpkgs#age -c age-keygen -o /data/caos/offsite.key 2>/dev/null)"
+  echo "  echo OFFSITE_TARGET=s3://$bucket/store > /data/caos/offsite.env"
+  echo "  echo OFFSITE_KEY=/data/caos/offsite.key >> /data/caos/offsite.env"
   ;;
 offsite-read)
   bucket="${2:?offsite-read needs the bucket}"

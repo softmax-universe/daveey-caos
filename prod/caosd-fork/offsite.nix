@@ -3,7 +3,8 @@
 # `daveey-caos OffsiteCopyGood` says when copies stop.
 { pkgs, ... }:
 let
-  # `OFFSITE_TARGET=s3://<bucket>/store`, one line, made by hand. Without it: no copies.
+  # `OFFSITE_TARGET=s3://<bucket>/store` and `OFFSITE_KEY=/data/caos/offsite.key`, made by
+  # hand as `create.sh offsite` says. Without it: no copies.
   target = "/data/caos/offsite.env";
 in
 {
@@ -17,6 +18,7 @@ in
       ConditionPathExists = target;
     };
     path = [
+      pkgs.age
       pkgs.awscli2
       pkgs.diffutils
       pkgs.findutils

@@ -37,10 +37,12 @@ that gap to less than a minute, with the copies `offsite.sh` keeps in S3.
    time (`20261225T163000`, UTC).
 
    ```
-   OFFSITE_TARGET=s3://<bucket>/store offsite.sh restore <the copy>/caos/stack/git
+   OFFSITE_KEY=<the copy>/caos/offsite.key OFFSITE_TARGET=s3://<bucket>/store \
+     offsite.sh restore <the copy>/caos/stack/git
    ```
 
-   The server's role may only write there. `create.sh offsite-read <bucket> on` lets it
+   The copies are encrypted, and the key is only on the data disk and in its snapshots. So
+   a snapshot is needed too. The server's role may only write there. `create.sh offsite-read <bucket> on` lets it
    read before this, and `off` ends that. Compare the number of refs with what you expect.
    After a restore the copying starts a new chain: remove `/var/lib/caos-offsite` if this
    machine copied before.
