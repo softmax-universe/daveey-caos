@@ -606,6 +606,8 @@ mod imp {
         Ok(out)
     }
 
+    // Called only by `darwin`, which the Linux test build leaves out.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn validate_roots_disjoint(
         work_root: &Path,
         cache_root: &Path,
