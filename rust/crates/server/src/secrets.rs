@@ -30,7 +30,8 @@ use crate::{Config, HttpError};
 pub(crate) struct Context {
     stored: Arc<Vec<Stored>>,
     /// The digest of every SecretReaderKey the request presented, held or not,
-    /// so every dispatch of the run can be checked against the blacklist.
+    /// so every dispatch of the run can be checked against the blacklist and
+    /// counted for them (`mod usage`).
     reader_digests: Vec<String>,
     /// Every input a grant depends on: the stores' trees, which hold the
     /// approved trees themselves, and the session. A push or another session
@@ -113,10 +114,7 @@ impl Context {
         if keys.is_empty() {
             return Ok(Context::default());
         }
-        let reader_digests: Vec<String> = keys
-            .iter()
-            .map(|key| crate::blacklist::key_digest(key))
-            .collect();
+        let reader_digests = crate::blacklist::key_digests(&keys);
         crate::blacklist::check_reader_keys(config, &reader_digests)?;
         let (stored, trees) =
             crate::secret_store::load(config, &keys).map_err(|e| HttpError::new(400, e))?;

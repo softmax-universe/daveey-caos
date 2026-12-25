@@ -677,6 +677,7 @@ Run `time result/bin/caos-cli run-tool caos-test`
     - WorkRequests as described below. The input is the hash of the ArgTree as a git tree (the stack travels alongside it, not inside the hashed tree). The result is the hash of the WorkResult
     - Starting and waiting for work (`POST /start`, `POST /start/<verb>`, `GET /result/<ticket>`, `GET /wait/<ticket>`, `GET /eval/<verb>`) and the MCP tool server (`POST /mcp`), which drive caos over plain HTTP. See [HTTP API](spec/http-api.md)
     - `GET /metrics`, which reports counts of runner jobs, Git commands and WorkRequests, and how long jobs queue, jobs run and evaluations take. See [Metrics](spec/metrics.md)
+    - `GET /usage`, which reports the jobs started and the runner time used by the work of each SecretReaderKey the caller presents, and of no other. See [Usage per key](spec/usage.md)
 
 # Tracing
 
