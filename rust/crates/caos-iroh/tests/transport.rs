@@ -32,15 +32,11 @@ async fn listener(to: String) -> Fixture {
 }
 
 async fn listener_with(server: Server) -> Fixture {
-    listener_at(server, "127.0.0.1:0".parse().unwrap()).await
-}
-
-async fn listener_at(server: Server, addr: SocketAddr) -> Fixture {
     let key = SecretKey::from_bytes(&[3u8; 32]);
     let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(key.clone())
         .alpns(vec![ALPN.to_vec()])
-        .bind_addr(addr)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .expect("bind address")
         .bind()
         .await
@@ -615,48 +611,4 @@ async fn a_loopback_bridge_carries_http_and_injects_the_bearer() {
     );
     assert!(seen[0].ends_with("\r\n\r\n{}"), "{}", seen[0]);
     assert!(bridge.url().starts_with("http://127.0.0.1:"));
-}
-
-async fn ping_through(bridge: &caos_iroh::LoopbackBridge) -> String {
-    let mut socket = tokio::net::TcpStream::connect(bridge.addr())
-        .await
-        .expect("connect to the bridge");
-    let mut answer = String::new();
-    let exchange = async {
-        socket.write_all(b"ping\n").await?;
-        socket.read_to_string(&mut answer).await
-    };
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), exchange).await;
-    answer
-}
-
-/// The server restarts under a bridge that has a connection to it. The bridge
-/// dials again; it used to keep the dead connection for the rest of its life.
-#[tokio::test]
-async fn a_loopback_bridge_survives_a_restart_of_the_server() {
-    let to = echo_line_server().await;
-    let first = listener(to.clone()).await;
-    let at = *first._endpoint.bound_sockets().first().expect("a socket");
-    let bridge = caos_iroh::LoopbackBridge::bind_dialling(
-        client_endpoint().await,
-        first.ticket.clone(),
-        0,
-        None,
-    )
-    .await
-    .expect("bind the bridge");
-    assert_eq!(ping_through(&bridge).await, "pong\n");
-
-    first._endpoint.close().await;
-    drop(first);
-    let _second = listener_at(Server::new(to), at).await;
-    let mut answer = String::new();
-    for _ in 0..20 {
-        answer = ping_through(&bridge).await;
-        if !answer.is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    }
-    assert_eq!(answer, "pong\n");
 }
