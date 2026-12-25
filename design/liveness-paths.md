@@ -46,7 +46,7 @@ and 815220db36a248028fdc79c13e9711cd (registry and skopeo deadlines).
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
 | Trace events. Queued to writer threads, dropped when the queue is full | `status::record`, `status::writer` | yes | yes | T-fail; T-trace, T-queue |
-| Log lines. `eprintln!` panics if stderr cannot be written. A request thread loses its job (`threads::Pool::work`); a sweeper, pruner or trace writer or `ticket-lease` renewer thread ends for good | every file | no | no: the write blocks, in places under a lock | none |
+| Log lines. `eprintln!` panics if stderr cannot be written. A request thread loses its job (`threads::Pool::work`); a sweeper, pruner or trace writer thread ends for good. The sweeper still does from the lines `runner::sweep` and `runner::sweep_silent` print; its eviction step and the `ticket-lease` renewer's own log line do not end their threads (see Lease renewal) | every file | no | no: the write blocks, in places under a lock | none |
 
 ## Admitting a request
 
