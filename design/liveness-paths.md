@@ -1,0 +1,179 @@
+# The server's liveness paths
+
+The audit behind [ENGINEERING.md, "Optional work stays off liveness
+paths"](../ENGINEERING.md#optional-work-stays-off-liveness-paths), for
+`rust/crates/server` only. It describes the code at commit
+`9ea53ecfb400688b469fbae9b6e081414bc653f7`.
+
+## How to read it
+
+- **Fails** and **Hangs** say whether that fault stays off the path. They are
+  judged by reading the code. Only a named test has injected the fault.
+- **delays**: the path waits for the fault and then goes on. A Redis call has a
+  5 s timeout (`compute::REDIS_TIMEOUT`) on the connect, and on each write and
+  read. That is not a deadline for the whole call, and name resolution is
+  outside it (`compute::redis_connect`).
+- **no**: the fault can fail or stop the path.
+- **not verified**: neither reading nor a test settled it.
+- **Test** is what injects the fault; **none** means nothing does.
+
+The tests named here are in `rust/crates/server/src/redis_liveness_tests.rs`.
+Their short names:
+
+| Short | Test |
+| --- | --- |
+| T-fail | `redis_liveness_result_is_delivered_when_writes_fail` |
+| T-trace | `redis_liveness_hung_trace_writes_do_not_delay_the_result` |
+| T-cache | `redis_liveness_hung_cache_write_delays_the_result_by_one_timeout` |
+| T-queue | `redis_liveness_full_trace_queue_does_not_block` |
+
+T-queue records events directly. The other three drive one `GET /run` with a
+native worker and no trace root. So these tests do
+not reach image conversion, the receipt's image lookup, evaluation, tickets or
+session traces.
+
+Other cards cover: f891a5e480d6435c91fe2d8cd83cc6b5 (Redis connect, trace
+writes; done), 407ce22f7a8a4569ab5305bba4a58d17 (discarded `cache_set` errors)
+and 815220db36a248028fdc79c13e9711cd (registry and skopeo deadlines).
+
+`module::function` below is in `rust/crates/server/src/module.rs`.
+
+## Every path
+
+| Optional work | Where | Fails | Hangs | Test |
+| --- | --- | --- | --- | --- |
+| Trace events. Queued to writer threads, dropped when the queue is full | `status::record`, `status::writer` | yes | yes | T-fail; T-trace, T-queue |
+| Log lines. `eprintln!` panics if stderr cannot be written. A request thread loses its job (`threads::Pool::work`); a sweeper, pruner or trace writer or `ticket-lease` renewer thread ends for good | every file | no | no: the write blocks, in places under a lock | none |
+
+## Admitting a request
+
+Every request that asks for work and names a reader key.
+
+| Optional work | Where | Fails | Hangs | Test |
+| --- | --- | --- | --- | --- |
+| Recording the keys in use, for `/metrics` | `secrets::Context::admit` | yes, logged | delays | none |
+
+## Job dispatch
+
+`GET /run`, promise sub-runs, `POST /sub-run`, and the runner's
+`POST /runner/poll`.
+
+| Optional work | Where | Fails | Hangs | Test |
+| --- | --- | --- | --- | --- |
+| `requested`, `started` events | `compute::run_dispatch`, `compute::run_dispatch_inner` | yes | yes | T-fail; T-trace |
+| `child` events, recorded before the run they name | `compute::resolve_promise`, `compute::ServerEvalHost::dispatch`, `compute::start_bundle` | yes | yes | none |
+| Work request counter, in memory | `compute::run_work_request_receipt` | yes (atomic) | yes | none |
+| Result cache reads, one before and one after claiming the flight | `compute::run_prepared_request`, `compute::claim_flight_after_miss` | yes, logged | delays, twice | none |
+| Image and layer memo reads | `compute::convert_git_image`, `compute::ensure_layer` | yes, **not logged** | delays, twice each, under a per-key lock | none |
+| Image and layer memo writes | the same two | yes, not logged (407ce22f) | delays, under the lock | none |
+| Removing the layer's temporary directory | `compute::build_layer_tar` | yes, **not logged** | not verified | none |
+| Pool accounting, queue-time histogram and usage counts, in memory, under the rendezvous lock | `runner::poll`, `runner::claim` | not verified | not verified | none |
+
+The registry requests and `skopeo copy` are not optional. They have deadlines
+on the commit above (815220db, `compute::registry_deadline_tests`).
+
+## Result delivery
+
+`POST /runner/result`, then the thread that waits for the job, up to the answer.
+
+| Optional work | Where | Fails | Hangs | Test |
+| --- | --- | --- | --- | --- |
+| `ended`, `continuation`, `out-trace` events | `compute::run_dispatch`, `compute::resolve_promise`, `runner::result` to `compute::run_dispatch_inner` | yes | yes | `ended`: T-fail, T-trace. The others: none |
+| Result cache write, while the flight is held | `compute::run_dispatch_inner` | yes, logged | delays, waiters too | T-fail; T-cache |
+| The receipt's image lookup, after the result, for non-native git images | `compute::run_with`, `compute::receipt_image` | yes, **not logged** | delays | none |
+| Pool accounting, run-time histogram and usage counts, in memory, under the rendezvous lock | `runner::result` | not verified | not verified | none |
+
+`compute::pin_result` is not optional: a run succeeds only once its result is
+pinned. Its reflog line (`ref_files::append_reflog`) is history, and a failure
+to write it fails the move (not verified whether `git update-ref`, tried next,
+fails too).
+
+## Lease renewal
+
+`POST /runner/lease`, the sweeper thread (`runner::spawn_sweeper`), and the
+ticket owner's lease (`compute::hold_lease`, renewed by the `ticket-lease`
+thread).
+
+| Optional work | Where | Fails | Hangs | Test |
+| --- | --- | --- | --- | --- |
+| Scans under the same lock as renewal, for `/metrics`, `/usage` and `/runner/pools` | `runner::metrics`, `runner::usage`, `runner::pools` | yes: a poisoned lock is taken anyway (`runner::lock`) | not verified (in memory) | none |
+| Evicting owners idle too long, with no job waiting. It runs on the thread that also expires lapsed leases | `runner::evict_long_idle_owners`, from `runner::spawn_sweeper` | **no**: a panic ends lease expiry | **no** (in memory) | none that injects a fault |
+| Log line when the ticket lease cannot be written | `compute::hold_lease` | **no**: a panic ends the renewer | **no**: the write blocks renewal | none |
+
+That log line is the only optional work on the ticket lease. It panics only if
+Redis fails while stderr cannot be written, and the renewer has no
+`catch_unwind`. The `HELD` `OnceLock` means it is never restarted, so once the
+lease expires peer servers treat this server's pending tickets as `Gone`.
+
+## Tickets
+
+`/start`, `/wait`, `/result`, `/eval/<verb>` and MCP tool calls.
+
+| Optional work | Where | Fails | Hangs | Test |
+| --- | --- | --- | --- | --- |
+| `requested`, `started`, `name`, `ended` events; a bundle's `child` | `compute::start_work`, `compute::start_bundle` | yes | yes | none (the same queue as above) |
+| Storing the session's trace root, for an MCP call | `compute::session_trace_root`, from `mcp::record_call` | yes, logged | not verified | none |
+| Opening the session's trace: a **synchronous** read, once per session and server process | `status::session_call`, from `compute::start_work` and `mcp::record_call` | yes, logged | delays the run or the ticket: up to 1 s for the writers, then the read | none |
+
+## A job's own trace calls
+
+The job's worker waits for the answer to `POST /trace/child` and
+`POST /trace/phase`.
+
+| Optional work | Where | Fails | Hangs | Test |
+| --- | --- | --- | --- | --- |
+| `child` edge | `runner::trace_child` | yes | yes | none |
+| Phase: reads the record **synchronously** to close the last phase | `status::phase` | yes, logged | delays: up to 1 s, then a read, for each record read | none |
+
+## Evaluation
+
+`/eval`, `/submit`, `/start` with a bundle, and `eval` continuations.
+
+| Optional work | Where | Fails | Hangs | Test |
+| --- | --- | --- | --- | --- |
+| Walk memo read and write | `compute::evaluate` | yes, **not logged** (write: 407ce22f) | delays | none |
+| Per-expression memo read and write | `eval_cache::get`, `eval_cache::put` | yes, logged | delays, for each expression on the walk that is not in this process's memory (`eval_cache::get` looks there first) | none |
+| `child` event for each run the walk dispatches | `compute::ServerEvalHost::dispatch` | yes | yes | none |
+| Evaluation time histogram, in memory | `compute::evaluate` | yes (atomics) | yes | none |
+| Grant record write | `secrets::record_grant` | yes, logged | delays | none |
+| Session trace of a top-level walk | `compute::evaluate` | yes | delays (`status::session_call`) | none |
+| Locator tree memo ref | `locator::resolve_root` | **no**: the request fails | **no**: no deadline on git | none |
+| Approved tool memo ref | `grant_history::tool_tree_endpoint` | **no**: the request fails | **no** | none |
+| Removing fetch staging | `locator::Staging` (drop) | yes, logged | not verified | none |
+
+`secrets::records`, which reads the grant records back, is not optional. A
+failed read there is remembered as "no records".
+
+## Git transfers and secrets pushes
+
+`git::serve`, `/git/import`, `/git/push`, `/secrets/push`.
+
+| Optional work | Where | Fails | Hangs | Test |
+| --- | --- | --- | --- | --- |
+| Read and write counters | `git::serve` | yes (atomics) | yes | none |
+| Removing import staging | `import::Incoming` (drop) | yes, logged | not verified | none |
+| Removing the ignore-check directory | `push::ignored_files` | **no**: the push is refused | not verified | none |
+| Pruning replaced secrets, under the push lock | `secret_store::prune`, from `secret_store::push_endpoint` | yes, logged | **no**: no deadline on `git prune` | none |
+
+## Objects and refs
+
+`/object`, `/objects`, `/read`, `/ref` and the `ref` waits (`refs::wait_for_change`).
+The only optional work found is removing temporary files (`loose::write_temp`,
+`loose::write_durable`, `loose::write_batch`; failures ignored, hang not
+verified, no test) and the reflog (`ref_files::append_reflog`), whose failure
+fails a ref move.
+
+## Background and startup
+
+| Optional work | Where | Fails | Hangs | Test |
+| --- | --- | --- | --- | --- |
+| Pruning old request and result refs, on its own thread. It takes ref locks that pushes and pins also take | `main::spawn_request_ref_pruner` | yes: it fails no request; see below | not verified: no deadline on git | none |
+| Removing a crash's temporary objects, before the server listens | `loose::sweep_temporaries` | yes, not logged | **no** | none (success only) |
+| `/metrics`' count of keys, from Redis | `secrets::metrics` | yes, logged | delays the scrape | none |
+
+The ref pruner ignores git's exit status and logs that it pruned. It also
+takes every old file under `refs/caos/req` and `refs/caos/res` for a ref, and
+git refuses a whole `update-ref --stdin` batch that names a `.lock` file. So
+one leftover lock stops all pruning. No request fails, but refs then pile up,
+and `main::spawn_request_ref_pruner`'s comment records suite runs slowing as
+they did.
