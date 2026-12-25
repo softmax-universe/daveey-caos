@@ -32,17 +32,20 @@ const (
 	dataLabel = "caos-data"
 	imds      = "http://169.254.169.254"
 	irohPort  = 11204
-	// The SSM parameter a new runner host reads at first boot to switch to
-	// the revision this server runs (metta devops/tf/caos, runner.tf). A
-	// runner at another revision may not speak the server's protocol: on
-	// 2026-12-25 one that booted main failed every job it claimed.
-	revisionParam  = "/caos/deployed-revision"
 	revisionRegion = "us-east-1"
 )
 
 // hostAttr is the nixosConfigurations role this driver applies. The flake
 // injects another one for a server that is not production (prod/caosd-fork).
 var hostAttr = "caosd-prod"
+
+// revisionParam is the SSM parameter a new runner host reads at first boot to
+// switch to the revision this server runs (metta devops/tf/caos, runner.tf). A
+// runner at another revision may not speak the server's protocol: on
+// 2026-12-25 one that booted main failed every job it claimed. Production's
+// runners follow this one, so the driver of any other server is linked with
+// its own, or with "" to record nothing.
+var revisionParam = "/caos/deployed-revision"
 
 // defaultFlake is the flake this binary was BUILT from, injected by the flake
 // itself (-X main.defaultFlake=path:${self}). Without it the default was a
@@ -225,9 +228,11 @@ func main() {
 
 		// After the switch, so the parameter names what runs. Through the
 		// instance role, which may write only this parameter.
-		w.Step(since() + " recording " + revisionParam)
-		run("aws", "ssm", "put-parameter", "--region", revisionRegion,
-			"--name", revisionParam, "--value", rev, "--overwrite")
+		if revisionParam != "" {
+			w.Step(since() + " recording " + revisionParam)
+			run("aws", "ssm", "put-parameter", "--region", revisionRegion,
+				"--name", revisionParam, "--value", rev, "--overwrite")
+		}
 
 		fmt.Fprintf(os.Stderr, "\ndone in %.1fs. 'systemctl status caosd' for the stack.\n",
 			time.Since(started).Seconds())
