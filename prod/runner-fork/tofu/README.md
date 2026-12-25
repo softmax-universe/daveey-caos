@@ -50,8 +50,7 @@ Different from production: the container group follows the work.
    ```
 
    For the coglet runner, `daveey-caos/coglet-runner/{ticket,runtime-id,cogora-token}`.
-5. Import `prod/runner-fork/queue-metric.nix` in the server's role.
-6. Do "A new revision", then `tofu apply`. Try one machine by hand first:
+5. Do "A new revision", then `tofu apply`. Try one machine by hand first:
    `aws autoscaling set-desired-capacity --auto-scaling-group-name daveey-caos-runner --desired-capacity 1`.
 
 ## A new revision

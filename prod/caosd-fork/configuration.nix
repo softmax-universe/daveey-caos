@@ -34,7 +34,11 @@ let
   '';
 in
 {
-  imports = [ ../caosd/configuration.nix ];
+  imports = [
+    ../caosd/configuration.nix
+    # How many jobs wait, which is what adds runner machines.
+    ../runner-fork/queue-metric.nix
+  ];
 
   caos.datadog.enable = false;
 
