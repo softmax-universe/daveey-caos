@@ -303,8 +303,9 @@ advertises a private address and makes every client fall back to an iroh relay
 ## The fork's own server
 
 `caosd-fork` is one machine that is separate from production: no Datadog, no
-access to the production binary cache, and its own six runner slots beside the
-runners that hold its tickets. It needs what "What the machine needs first" lists, and is deployed with
+access to the production binary cache, and nine runner slots of its own, three of them
+for nix jobs, beside the runners that hold its tickets. It needs what "What the machine
+needs first" lists, and is deployed with
 
 ```sh
 nix run github:softmax-universe/daveey-caos/<rev>#deploy-caosd-fork
@@ -334,6 +335,19 @@ sudo sh -c '. /data/caos/runner-token.env && printf %s "$CAOS_RUNNER_TOKEN"' |
   aws secretsmanager put-secret-value --region us-west-2 \
     --secret-id daveey-caos/runner-ticket/token --secret-string file:///dev/stdin >/dev/null
 ```
+
+To enlarge the data disk, which needs no restart (a volume can't shrink again, and
+AWS limits how soon the same one can be changed again):
+
+```
+aws ec2 modify-volume --volume-id <data volume> --size <GB>
+aws ec2 describe-volumes-modifications --volume-ids <data volume>   # until `optimizing`
+# on the host:
+resize2fs "$(findmnt -no SOURCE /data)" && df -h /data
+```
+
+Never delete the one ref under `refs/cogora/private/placeholder-`: without it, any
+client could create a ref named `refs/cogora` and so block all refs below.
 
 ## After deploying
 
