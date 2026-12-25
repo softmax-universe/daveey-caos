@@ -82,7 +82,7 @@ var (
 type Check struct {
 	Name     string `json:"name"`
 	State    string `json:"state"`
-	Standing string `json:"standing"` // passing, failing or pending
+	Standing string `json:"standing"` // passing, failing, pending or incomplete
 	URL      string `json:"url"`
 }
 
@@ -388,7 +388,7 @@ func readCI(s *State) {
 		base := repoPath(s, "/commits/"+t.Commit)
 		ops = append(ops,
 			map[string]any{"op": "api", "method": "GET", "path": base + "/check-runs?per_page=100"},
-			map[string]any{"op": "api", "method": "GET", "path": base + "/status"})
+			map[string]any{"op": "api", "method": "GET", "path": base + "/status?per_page=100"})
 	}
 	if len(ops) == 0 {
 		decide(s)
@@ -455,15 +455,17 @@ func statusStanding(state string) string {
 	return "failing"
 }
 
-// verdict is a layer's CI as one word: failing, pending, passing, or "" when
-// it has no checks.
+// verdict is a layer's CI as one word: failing, incomplete (GitHub cut a list
+// off), pending, passing, or "" when it has no checks.
 func verdict(checks []Check) string {
 	v := ""
 	for _, c := range checks {
 		switch {
 		case c.Standing == "failing":
 			return "failing"
-		case c.Standing == "pending":
+		case c.Standing == "incomplete":
+			v = "incomplete"
+		case c.Standing == "pending" && v != "incomplete":
 			v = "pending"
 		case v == "":
 			v = "passing"
@@ -482,6 +484,15 @@ func summary(checks []Check) string {
 		return "no checks"
 	case len(named["failing"]) > 0:
 		text := "FAILING: " + strings.Join(named["failing"], ", ")
+		if len(named["pending"]) > 0 {
+			text += "; pending: " + strings.Join(named["pending"], ", ")
+		}
+		if len(named["incomplete"]) > 0 {
+			text += "; incomplete: " + strings.Join(named["incomplete"], ", ")
+		}
+		return text
+	case len(named["incomplete"]) > 0:
+		text := "INCOMPLETE, not a pass: " + strings.Join(named["incomplete"], ", ")
 		if len(named["pending"]) > 0 {
 			text += "; pending: " + strings.Join(named["pending"], ", ")
 		}
@@ -518,19 +529,31 @@ func verdictStage(s *State) {
 			st := obj(raw)
 			checks = append(checks, Check{str(st["context"]), str(st["state"]), statusStanding(str(st["state"])), str(st["target_url"])})
 		}
+		// Only one page of each list is read. A list GitHub cut off is a check
+		// of its own standing, so that it can never read as passing.
+		for _, list := range []struct {
+			body      map[string]any
+			n         int
+			what      string
+		}{{obj(rs[2*k]["body"]), len(runs), "check runs"}, {obj(rs[2*k+1]["body"]), len(statuses), "commit statuses"}} {
+			if total := int(num(list.body["total_count"])); total > list.n {
+				checks = append(checks, Check{fmt.Sprintf("GitHub returned %d of %d %s", list.n, total, list.what), "incomplete", "incomplete", ""})
+			}
+		}
 		s.Targets[i].Checks, s.Targets[i].Read = checks, true
 	}
-	// Settled, as ci-status's wait-min: a check failed, or none is pending.
-	failing, pending := false, false
+	// Settled, as ci-status's wait-min: a check failed, a list was cut off, or
+	// none is pending.
+	blocked, pending := false, false
 	for _, t := range s.Targets {
 		switch verdict(t.Checks) {
-		case "failing":
-			failing = true
+		case "failing", "incomplete":
+			blocked = true
 		case "pending":
 			pending = true
 		}
 	}
-	settled := failing || !pending
+	settled := blocked || !pending
 	if !settled && time.Now().Unix() < s.Deadline {
 		time.Sleep(min(15*time.Second, time.Until(time.Unix(s.Deadline, 0))))
 		readCI(s)
@@ -562,12 +585,12 @@ func line(t Target) string {
 func detail(s *State) string {
 	var out strings.Builder
 	for _, t := range s.Targets {
-		if v := verdict(t.Checks); t.Number == 0 || (v != "failing" && v != "pending") {
+		if v := verdict(t.Checks); t.Number == 0 || v == "passing" || v == "" {
 			continue
 		}
 		fmt.Fprintf(&out, "\n%s  PR #%d\nchecks: %s\nrepository %s  branch %s  head %s\n", t.Name, t.Number, summary(t.Checks), s.Repository, t.Branch, short(t.Commit))
 		checks := append([]Check(nil), t.Checks...)
-		order := map[string]int{"failing": 0, "pending": 1, "passing": 2}
+		order := map[string]int{"failing": 0, "incomplete": 1, "pending": 2, "passing": 3}
 		sort.SliceStable(checks, func(i, j int) bool { return order[checks[i].Standing] < order[checks[j].Standing] })
 		for _, c := range checks {
 			fmt.Fprintf(&out, "%-16s %s", c.State, c.Name)
@@ -587,7 +610,7 @@ func title(t Target) string { return fmt.Sprintf("%s (#%d)", t.Title, t.Number) 
 func decide(s *State) {
 	var blockers []string
 	for _, t := range s.Targets {
-		if v := verdict(t.Checks); t.Number != 0 && (v == "failing" || v == "pending") {
+		if v := verdict(t.Checks); t.Number != 0 && v != "passing" && v != "" {
 			blockers = append(blockers, fmt.Sprintf("%s (PR #%d): %s", t.Name, t.Number, summary(t.Checks)))
 		}
 	}
