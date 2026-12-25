@@ -4,11 +4,15 @@
 # committing"; keep that list true when you change this file.
 #
 # `test` is the one check to require: it fails if any other job here fails or is
-# cancelled. No secrets, read-only token.
+# cancelled. In softmax-universe/caos it is named `host-test`: there, `test` is
+# already required and means the whole suite (release.yml). No secrets,
+# read-only token.
 name: test
 
 on:
   pull_request:
+  # A merge queue waits for every required check on its own entries.
+  merge_group:
   push:
     branches: [main]
 
