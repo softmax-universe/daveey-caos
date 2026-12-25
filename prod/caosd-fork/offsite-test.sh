@@ -98,4 +98,12 @@ sleep 1.1
 mkdir "$dir/young"
 cp "$dir/bucket/$(newest)" "$dir/young/"
 OFFSITE_TARGET=$dir/young "$tool" restore "$dir/young.git" > /dev/null
+
+# A new key: a new chain, which it opens alone.
+age-keygen -o "$dir/new" 2>/dev/null
+export OFFSITE_KEY=$dir/new
+sleep 1.1
+"$tool" once > /dev/null
+[[ "$(newest)" == *-full.tar.zst.age ]] || fail "no full copy with the new key"
+"$tool" restore "$dir/new.git" > /dev/null
 echo "all passed, $(ls "$dir/bucket" | wc -l) copies"

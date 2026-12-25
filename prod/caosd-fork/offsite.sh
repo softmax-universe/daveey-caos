@@ -62,8 +62,10 @@ once() {
   if [ -e "$state/last" ]; then
     read -r last since < "$state/last"
   fi
-  # A second full copy starts a chain that does not need the first.
-  if [ "$last" = none ] || [ $((now - $(cat "$state/full"))) -ge $((full_hours * 3600)) ]; then
+  # A second full copy starts a chain that does not need the first. A new key has to: the
+  # copies before it need the old one.
+  age-keygen -y "$key" > "$work/recipient"
+  if [ "$last" = none ] || ! cmp -s "$work/recipient" "$state/recipient" || [ $((now - $(cat "$state/full"))) -ge $((full_hours * 3600)) ]; then
     kind=full
     since=0
   fi
@@ -96,6 +98,7 @@ once() {
   put "$work/sealed" "$name-$kind.tar.zst.age"
   mv "$work/refs" "$state/refs"
   mv "$work/seen" "$state/seen"
+  mv "$work/recipient" "$state/recipient"
   if [ "$kind" = full ]; then echo "$now" > "$state/full"; fi
   echo "$name $now" > "$state/last.new"
   mv "$state/last.new" "$state/last"

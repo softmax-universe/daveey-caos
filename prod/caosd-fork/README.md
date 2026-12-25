@@ -42,7 +42,10 @@ that gap to less than a minute, with the copies `offsite.sh` keeps in S3.
    ```
 
    The copies are encrypted, and the key is only on the data disk and in its snapshots. So
-   a snapshot is needed too. The server's role may only write there. `create.sh offsite-read <bucket> on` lets it
+   a snapshot is needed too: take one right after the key is made. The key has to stay the
+   same. If it must change, keep the old one beside it until its copies are gone.
+
+   The server's role may only write there. `create.sh offsite-read <bucket> on` lets it
    read before this, and `off` ends that. Compare the number of refs with what you expect.
    After a restore the copying starts a new chain: remove `/var/lib/caos-offsite` if this
    machine copied before.
