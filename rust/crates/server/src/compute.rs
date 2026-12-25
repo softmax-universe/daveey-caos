@@ -858,11 +858,12 @@ fn run_prepared_request(
     // Priority is scheduling metadata, never part of the key above. A request
     // that arrives while an identical one is already waiting for (or running
     // on) a runner dedupes onto it via single-flight, so raise that job to the
-    // max of the two priorities. A no-op when nothing is dispatched for this
-    // ArgTree yet; the owner then dispatches at its own priority.
-    if request.secrets.priority() > 0 {
-        crate::runner::raise_priority(arg_tree, request.secrets.priority());
-    }
+    // max of the two priorities: unconditionally, since a request at the
+    // default 0 still lifts a job waiting at -5. Nothing is raised when the
+    // first request has not dispatched its job yet (it is still resolving its
+    // image, say); that job then waits at the first request's priority
+    // (design/runner-protocol.md, "Priority").
+    crate::runner::raise_priority(arg_tree, request.secrets.priority());
     serve_request(
         arg_tree,
         stack,
@@ -1043,6 +1044,14 @@ fn run_dispatch_inner(
         } else {
             resolve_image(config, image).map_err(fail)?
         };
+        crate::blacklist::check_job(
+            config,
+            secrets.reader_digests(),
+            arg_tree,
+            &arg_entries,
+            &image_ref,
+        )
+        .map_err(fail)?;
         // Find the secrets this job's identity is entitled to (SPEC, "Secrets"):
         // those of every image evaluation granted that ours contains. They ride
         // out of band in the job payload — never in the ArgTree, so never in the
@@ -4802,6 +4811,7 @@ mod receipt_tests {
             trace_root: String::new(),
             git_dir: dir.to_str().unwrap().into(),
             secrets_git: dir.to_str().unwrap().into(),
+            blacklist: dir.join("blacklist").to_str().unwrap().into(),
             repo: repo.into_sync(),
         };
         let answer = run_with(&config, &format!("req={arg_tree}"), |actual| {
@@ -5009,6 +5019,7 @@ mod host_profile_tests {
             trace_root: String::new(),
             git_dir: dir.display().to_string(),
             secrets_git: dir.display().to_string(),
+            blacklist: dir.join("blacklist").display().to_string(),
             repo: repo.into_sync(),
         };
 
