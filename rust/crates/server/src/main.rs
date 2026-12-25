@@ -368,11 +368,10 @@ fn main() {
     // runner's poll parks for its whole TTL, and several top-level runs may be
     // in flight at once. Threads are cheap here: each mostly blocks (compute
     // fans out its own threads for parallel promise maps — see
-    // compute::resolve_promise).
+    // compute::resolve_promise), and threads::run uses them again.
     for request in server.incoming_requests() {
         let config = Arc::clone(&config);
-        let builder = std::thread::Builder::new().stack_size(compute::EVAL_STACK_BYTES);
-        threads::start(builder, move || {
+        threads::run(move || {
             if let Err(err) = handle(config, request) {
                 // Only reachable if writing the response itself fails.
                 eprintln!("failed to send response: {err}");
