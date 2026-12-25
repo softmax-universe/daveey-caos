@@ -102,7 +102,10 @@ impl Fixture {
                         "+OK\r\n".into()
                     }
                     "RPUSH" => {
-                        lists.entry(args[1].clone()).or_default().push(args[2].clone());
+                        lists
+                            .entry(args[1].clone())
+                            .or_default()
+                            .push(args[2].clone());
                         ":1\r\n".into()
                     }
                     "LRANGE" => {
