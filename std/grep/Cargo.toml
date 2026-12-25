@@ -1,10 +1,9 @@
 # std/grep — search a tree with a regular expression. This directory IS the tool:
 # its Rust source (src/main.rs), this manifest, its `.caos-expr` and `DEPS`.
 #
-# It is two stages around std/rgrep. rgrep is the fold that finds the matches (one
-# job per directory, cached per subtree and pattern) and answers with a SPARSE
-# TREE; this tool validates the call, runs that fold over the scope the caller
-# named, and renders the tree as `path:linenum:line` lines, which is what a
+# It is two stages around std/rgrep. rgrep finds the matches (one job for the
+# whole scope) and answers with a SPARSE TREE; this tool validates the call, runs
+# rgrep over the scope the caller named, and renders the tree as `path:linenum:line` lines, which is what a
 # person or a model can read.
 #
 # regex is a crates.io dependency, already seeded by the std/cargo bake

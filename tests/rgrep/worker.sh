@@ -1,12 +1,12 @@
 #!/bin/bash
 # tests/rgrep — a WORKER test: no client, no repo.
 #
-# Exercises the rgrep worker directly (no LLM in the loop): a recursive grep
-# fold — one job per directory, results a SPARSE TREE (only matching files,
-# `linenum:line` content, child results embedded by hash). Covers the sparse
-# shape (non-matching files/dirs absent), regex matching, binary skipping, the
-# file-scoped blob result, the no-matches empty tree, and the (subtree, pattern)
-# cache: an identical second run is served from cache.
+# Exercises the rgrep worker directly (no LLM in the loop): a recursive grep in
+# one job, its result a SPARSE TREE (only matching files, `linenum:line`
+# content). Covers the sparse shape (non-matching files/dirs absent), regex
+# matching, binary skipping, the file-scoped blob result, the no-matches empty
+# tree, and the (tree, pattern) cache: an identical second run is served from
+# cache.
 #
 # FIVE STAGES: a run cannot be waited on, so each assertion is the `then` of the
 # run it is about. The cache check compares the two runs' OIDs rather than

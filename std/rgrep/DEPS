@@ -1,3 +1,6 @@
-# rgrep's dependency (format `<path> <name>`, path relative to this dir): the
-# tree-map that recurses for it. The per-directory grep, ./level, has its own.
-../tree-map tree-map
+# rgrep's build (format `<path> <name>`, path relative to this dir): std/go-build
+# compiles worker.go, std/image-with-worker bakes it onto std/go-runtime (no Go
+# toolchain).
+../go-build go-build
+../image-with-worker image-with-worker
+../go-runtime go-runtime
