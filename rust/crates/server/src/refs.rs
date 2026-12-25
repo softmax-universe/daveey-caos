@@ -180,6 +180,17 @@ pub(crate) fn set_many(
     objects: &gix::Repository,
     updates: &[Update],
 ) -> Result<(), HttpError> {
+    set_many_after(git_dir, objects, updates, &|| Ok(()))
+}
+
+/// [`set_many`], with the new values' objects stored but perhaps not flushed
+/// yet: `flush` does that, and is called before any ref moves.
+pub(crate) fn set_many_after(
+    git_dir: &str,
+    objects: &gix::Repository,
+    updates: &[Update],
+    flush: &dyn Fn() -> std::io::Result<()>,
+) -> Result<(), HttpError> {
     if updates.is_empty() {
         return Err(HttpError::new(400, "a ref update needs at least one ref"));
     }
@@ -192,20 +203,11 @@ pub(crate) fn set_many(
             ));
         }
         if let Value::Oid(oid) = &update.new {
-            let kind = object_kind(objects, oid)?;
-            if kind != gix::object::Kind::Commit {
-                return Err(HttpError::new(
-                    400,
-                    format!(
-                        "{oid} is a {kind}: a ref names a commit \
-                         (`caos put-commit` mints one)"
-                    ),
-                ));
-            }
+            require_commit(objects, oid, None)?;
         }
     }
 
-    match crate::ref_files::move_refs(Path::new(git_dir), updates)
+    match crate::ref_files::move_refs(Path::new(git_dir), updates, flush)
         .map_err(|e| HttpError::new(500, format!("moving refs: {e}")))?
     {
         Outcome::Moved => {
@@ -220,7 +222,7 @@ pub(crate) fn set_many(
             };
             return Err(conflict(name, &current, expected));
         }
-        Outcome::UseGit => {}
+        Outcome::UseGit => flush()?,
     }
 
     // Deleting a ref that is already gone needs no git at all, and `update-ref
@@ -374,6 +376,29 @@ fn object_kind(objects: &gix::Repository, oid: &str) -> Result<gix::object::Kind
         })
 }
 
+/// Refuse `oid` as a ref's value unless it is a commit: of the kind `sent`, or
+/// else as stored.
+pub(crate) fn require_commit(
+    objects: &gix::Repository,
+    oid: &str,
+    sent: Option<gix::object::Kind>,
+) -> Result<(), HttpError> {
+    let kind = match sent {
+        Some(kind) => kind,
+        None => object_kind(objects, oid)?,
+    };
+    if kind != gix::object::Kind::Commit {
+        return Err(HttpError::new(
+            400,
+            format!(
+                "{oid} is a {kind}: a ref names a commit \
+                 (`caos put-commit` mints one)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether an object of any kind is stored as `oid`.
 pub(crate) fn is_stored(objects: &gix::Repository, oid: &str) -> bool {
     object_kind(objects, oid).is_ok()
@@ -440,23 +465,30 @@ pub(crate) fn set_endpoint(config: &Config, body: &str) -> Result<Vec<u8>, HttpE
     let json: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| HttpError::new(400, format!("POST /ref wants a JSON object: {e}")))?;
     if let Some(list) = json.get("updates") {
-        let list = list
-            .as_array()
-            .ok_or_else(|| HttpError::new(400, "\"updates\" must be an array"))?;
-        let updates = list
-            .iter()
-            .map(parse_update)
-            .collect::<Result<Vec<_>, _>>()?;
+        let updates = parse_updates(list)?;
         set_many(&config.git_dir, &config.repo.to_thread_local(), &updates)?;
-        let mut answer = String::new();
-        for update in &updates {
-            answer.push_str(&format!("{} {}\n", update.name, update.new.text()));
-        }
-        return Ok(answer.into_bytes());
+        return Ok(moved(&updates).into_bytes());
     }
     let updates = [parse_update(&json)?];
     set_many(&config.git_dir, &config.repo.to_thread_local(), &updates)?;
     Ok(format!("{}\n", updates[0].new.text()).into_bytes())
+}
+
+/// What a request with `updates` is answered: a line `<ref> <value>` for each.
+pub(crate) fn moved(updates: &[Update]) -> String {
+    updates
+        .iter()
+        .map(|update| format!("{} {}\n", update.name, update.new.text()))
+        .collect()
+}
+
+/// The `updates` of a request.
+pub(crate) fn parse_updates(list: &serde_json::Value) -> Result<Vec<Update>, HttpError> {
+    list.as_array()
+        .ok_or_else(|| HttpError::new(400, "\"updates\" must be an array"))?
+        .iter()
+        .map(parse_update)
+        .collect()
 }
 
 /// One `{"name", "value", "expected"?}`.

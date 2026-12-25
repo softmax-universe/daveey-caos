@@ -2580,7 +2580,7 @@ fn pin_result_in(git_dir: &str, refname: &str, hash: &str) -> Result<(), HttpErr
         expected: crate::refs::Expected::Any,
     };
     if let Ok(crate::ref_files::Outcome::Moved) =
-        crate::ref_files::move_refs(std::path::Path::new(git_dir), &[pin])
+        crate::ref_files::move_refs(std::path::Path::new(git_dir), &[pin], &|| Ok(()))
     {
         return Ok(());
     }

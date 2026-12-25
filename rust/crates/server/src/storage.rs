@@ -5,6 +5,10 @@
 //! backs the compute half, which reads trees/blobs directly via [`fetch_tree`] /
 //! [`fetch_blob`] (no HTTP round-trip).
 
+use std::borrow::Cow;
+
+use gix::object::Kind;
+
 use crate::{Config, HttpError};
 
 /// A git tree entry, owned so it outlives the fetched object bytes.
@@ -45,41 +49,100 @@ pub(crate) fn head_object(config: &Config, hash: &str) -> Result<Vec<u8>, HttpEr
 /// return its hash (hex + `\n`). The type and size come from the body's header.
 pub(crate) fn post_object(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpError> {
     let repo = config.repo.to_thread_local();
-    let (kind, content) = parse_posted_object(body)?;
-    let id = match kind {
-        gix::object::Kind::Blob => write(config, kind, content)
-            .map_err(|err| HttpError::new(500, format!("failed to write blob: {err}")))?,
-        gix::object::Kind::Tree => {
-            // Validate the canonical tree encoding before writing it as a real
-            // tree object (so its hash is a genuine git tree hash).
+    let (kind, content, _) = parse_posted_object(body, true)?;
+    let content = check_form(&repo, kind, content)?;
+    check_references(&repo, kind, &content, &|_| None)?;
+    let id = write(config, kind, &content)
+        .map_err(|err| HttpError::new(500, format!("failed to write {kind}: {err}")))?;
+    Ok(format!("{id}\n").into_bytes())
+}
+
+/// Check what `content` says without looking at the store, and return the bytes
+/// to store. A tree is stored in its canonical encoding, so that its hash is a
+/// genuine git tree hash. A commit is stored as the *raw* bytes, so that the
+/// hash is exactly what the client computed over the bytes it sent.
+pub(crate) fn check_form<'a>(
+    repo: &gix::Repository,
+    kind: Kind,
+    content: &'a [u8],
+) -> Result<Cow<'a, [u8]>, HttpError> {
+    match kind {
+        Kind::Blob => Ok(content.into()),
+        Kind::Tree => {
             let tree = gix::objs::TreeRef::from_bytes(content, repo.object_hash())
                 .map_err(|err| HttpError::new(400, format!("invalid tree: {err}")))?;
-            validate_tree_dependencies(&repo, &tree)?;
             use gix::objs::WriteTo;
             let mut encoded = Vec::with_capacity(content.len());
             tree.write_to(&mut encoded)
                 .map_err(|err| HttpError::new(500, format!("failed to encode tree: {err}")))?;
-            write(config, kind, &encoded)
-                .map_err(|err| HttpError::new(500, format!("failed to write tree: {err}")))?
+            Ok(encoded.into())
         }
-        gix::object::Kind::Commit => {
-            // Validate the commit encoding, then store the *raw* bytes (rather
-            // than re-encoding the parsed form), so the hash is exactly what the
-            // client computed over the bytes it sent.
+        Kind::Commit => {
+            gix::objs::CommitRef::from_bytes(content, repo.object_hash())
+                .map_err(|err| HttpError::new(400, format!("invalid commit: {err}")))?;
+            crate::commit_check::check(content).map_err(refuse_commit)?;
+            Ok(content.into())
+        }
+        Kind::Tag => Err(HttpError::new(
+            400,
+            format!("unsupported object type: {kind} (expected blob, tree, or commit)"),
+        )),
+    }
+}
+
+fn refuse_commit(why: &str) -> HttpError {
+    HttpError::new(
+        400,
+        format!("invalid or incomplete commit history; upload its tree and parents first ({why})"),
+    )
+}
+
+/// Dependencies must precede their owner: check that what `content` (which
+/// passed [`check_form`]) references is stored with the right type, or that
+/// `staged` knows it. Startup checks the existing store, and Git transfers
+/// validate packs before publishing them, so checking direct edges here
+/// preserves complete history without walking it on every write.
+pub(crate) fn check_references(
+    repo: &gix::Repository,
+    kind: Kind,
+    content: &[u8],
+    staged: &dyn Fn(&gix::ObjectId) -> Option<Kind>,
+) -> Result<(), HttpError> {
+    match kind {
+        Kind::Blob | Kind::Tag => Ok(()),
+        Kind::Tree => {
+            let tree = gix::objs::TreeRef::from_bytes(content, repo.object_hash())
+                .map_err(|err| HttpError::new(400, format!("invalid tree: {err}")))?;
+            for entry in &tree.entries {
+                // A gitlink names a commit in a separate history; Git does not
+                // include that history in the containing tree's closure.
+                if entry.mode.is_commit() {
+                    continue;
+                }
+                let kind = if entry.mode.is_tree() {
+                    Kind::Tree
+                } else {
+                    Kind::Blob
+                };
+                require_object(repo, entry.oid.to_owned(), kind, staged)?;
+            }
+            Ok(())
+        }
+        Kind::Commit => {
             let commit = gix::objs::CommitRef::from_bytes(content, repo.object_hash())
                 .map_err(|err| HttpError::new(400, format!("invalid commit: {err}")))?;
-            validate_commit(&repo, &commit, content)?;
-            write(config, kind, content)
-                .map_err(|err| HttpError::new(500, format!("failed to write commit: {err}")))?
+            // What is stored under the id itself, not what a `refs/replace/`
+            // ref puts in its place.
+            let mut repo = repo.clone();
+            repo.objects.ignore_replacements = true;
+            let parents = commit.parents().map(|parent| (parent, Kind::Commit));
+            for (id, kind) in std::iter::once((commit.tree(), Kind::Tree)).chain(parents) {
+                require_object(&repo, id, kind, staged)
+                    .map_err(|error| refuse_commit(&error.message))?;
+            }
+            Ok(())
         }
-        other => {
-            return Err(HttpError::new(
-                400,
-                format!("unsupported object type: {other} (expected blob, tree, or commit)"),
-            ))
-        }
-    };
-    Ok(format!("{id}\n").into_bytes())
+    }
 }
 
 /// Store one object, durably, as a loose object (see [`crate::loose`]).
@@ -92,84 +155,35 @@ fn write(config: &Config, kind: gix::object::Kind, data: &[u8]) -> std::io::Resu
     )
 }
 
-/// Check a posted commit as `git index-pack --strict` would, before publishing
-/// its bytes: its form ([`crate::commit_check`]), and that its tree and parents
-/// are stored with the right types. Not their history: startup and checked
-/// ingestion certify that stored objects already have their full closure.
-fn validate_commit(
-    repo: &gix::Repository,
-    commit: &gix::objs::CommitRef<'_>,
-    content: &[u8],
-) -> Result<(), HttpError> {
-    let refuse = |why: &str| {
-        HttpError::new(
-            400,
-            format!(
-                "invalid or incomplete commit history; upload its tree and parents first ({why})"
-            ),
-        )
-    };
-    crate::commit_check::check(content).map_err(refuse)?;
-    // What is stored under the id itself, not what a `refs/replace/` ref puts
-    // in its place.
-    let mut repo = repo.clone();
-    repo.objects.ignore_replacements = true;
-    let tree = (commit.tree(), gix::object::Kind::Tree);
-    let parents = commit
-        .parents()
-        .map(|parent| (parent, gix::object::Kind::Commit));
-    for (id, kind) in std::iter::once(tree).chain(parents) {
-        require_object(&repo, id, kind).map_err(|error| refuse(&error.message))?;
-    }
-    Ok(())
-}
-
-/// Dependencies must precede their owner. Startup checks the existing store,
-/// and Git transfers validate packs before publishing them, so checking direct
-/// edges here preserves complete history without walking it on every write.
 fn require_object(
     repo: &gix::Repository,
     id: gix::ObjectId,
-    expected: gix::object::Kind,
+    expected: Kind,
+    staged: &dyn Fn(&gix::ObjectId) -> Option<Kind>,
 ) -> Result<(), HttpError> {
-    let object = repo.find_header(id).map_err(|_| {
+    let stored = || repo.find_header(id).ok().map(|header| header.kind());
+    let kind = staged(&id).or_else(stored).ok_or_else(|| {
         HttpError::new(
             400,
             format!("missing {expected} dependency {id}; upload dependencies first"),
         )
     })?;
-    if object.kind() != expected {
+    if kind != expected {
         return Err(HttpError::new(
             400,
-            format!("dependency {id} is {}, expected {expected}", object.kind()),
+            format!("dependency {id} is {kind}, expected {expected}"),
         ));
     }
     Ok(())
 }
 
-fn validate_tree_dependencies(
-    repo: &gix::Repository,
-    tree: &gix::objs::TreeRef<'_>,
-) -> Result<(), HttpError> {
-    for entry in &tree.entries {
-        // A gitlink names a commit in a separate history; Git does not include
-        // that history in the containing tree's closure.
-        if entry.mode.is_commit() {
-            continue;
-        }
-        let kind = if entry.mode.is_tree() {
-            gix::object::Kind::Tree
-        } else {
-            gix::object::Kind::Blob
-        };
-        require_object(repo, entry.oid.to_owned(), kind)?;
-    }
-    Ok(())
-}
-
 /// Split a posted serialized object into its type and content, validating the
-/// header (`<type> <size>\0`).
-fn parse_posted_object(body: &[u8]) -> Result<(gix::object::Kind, &[u8]), HttpError> {
+/// header (`<type> <size>\0`), and what follows it, which is refused if it is
+/// the `last` one.
+pub(crate) fn parse_posted_object(
+    body: &[u8],
+    last: bool,
+) -> Result<(Kind, &[u8], &[u8]), HttpError> {
     let nul = body
         .iter()
         .position(|&b| b == 0)
@@ -183,7 +197,7 @@ fn parse_posted_object(body: &[u8]) -> Result<(gix::object::Kind, &[u8]), HttpEr
     let size: usize = size
         .parse()
         .map_err(|_| HttpError::new(400, format!("malformed object size: {size:?}")))?;
-    if size != content.len() {
+    if size > content.len() || (last && size != content.len()) {
         return Err(HttpError::new(
             400,
             format!("object size {size} != content length {}", content.len()),
@@ -191,7 +205,8 @@ fn parse_posted_object(body: &[u8]) -> Result<(gix::object::Kind, &[u8]), HttpEr
     }
     let kind = gix::object::Kind::from_bytes(kind.as_bytes())
         .map_err(|_| HttpError::new(400, format!("unknown object type: {kind:?}")))?;
-    Ok((kind, content))
+    let (content, rest) = content.split_at(size);
+    Ok((kind, content, rest))
 }
 
 /// Store a blob in the object database, returning its id. Compute uses this to
@@ -217,7 +232,7 @@ pub(crate) fn store_git_tree(
             } else {
                 gix::object::Kind::Blob
             };
-            require_object(&repo, entry.oid, kind).map_err(|error| error.message)?;
+            require_object(&repo, entry.oid, kind, &|_| None).map_err(|error| error.message)?;
         }
     }
     let tree = gix::objs::Tree { entries };

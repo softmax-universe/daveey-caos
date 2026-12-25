@@ -5,6 +5,8 @@
 //! * `GET  /object/<hash>` — return the serialized object (`<type> <size>\0…`).
 //! * `HEAD /object/<hash>` — 200/404, no body: is it stored? (`put` prunes on it.)
 //! * `POST /object/` — store the serialized object in the body, return its hash.
+//! * `POST /objects`, `POST /read` — several objects and refs in one request
+//!   ([`mod batch`]).
 //!
 //! Compute:
 //!
@@ -59,6 +61,7 @@
 //! and the request router.
 
 mod approved;
+mod batch;
 mod blacklist;
 mod commit_check;
 mod compute;
@@ -1076,6 +1079,8 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
             request.as_reader().read_to_end(&mut body)?;
             storage::post_object(config, &body)
         }
+        Method::Post if path == "/objects" => batch::store_endpoint(config, request),
+        Method::Post if path == "/read" => batch::read_endpoint(config, request),
         Method::Post if path == "/ref" => {
             let mut body = String::new();
             request.as_reader().read_to_string(&mut body)?;
