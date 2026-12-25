@@ -3747,7 +3747,8 @@ pub(crate) fn wait_ticket(config: &Config, ticket: &str) -> Result<Vec<u8>, Http
 /// stack shared the redis, so never on a laptop. So `pending` names the server
 /// that owns it ([`server_instance`]), and every server that owns tickets holds
 /// a lease in redis ([`hold_lease`]): a pending ticket is dead only when its
-/// owner is neither this process nor a server whose lease is current.
+/// owner is not this process and redis answers that it holds no lease
+/// ([`Peer::Gone`]).
 fn live_tickets() -> &'static Mutex<HashSet<String>> {
     static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     LIVE.get_or_init(|| Mutex::new(HashSet::new()))
