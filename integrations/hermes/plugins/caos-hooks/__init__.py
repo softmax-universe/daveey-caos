@@ -47,15 +47,29 @@ instead of `mcp serve`, so it needs to find it the same way. See the
 _caos_bin() TODO below -- this currently assumes the MCP server has already
 been launched at least once in this session (so CAOS_BIN or
 result/bin/caos exists); it does not independently trigger a nix build.
+
+LOGGING: every hook is fail-open, so a dropped record is only visible in the
+log. Hermes imports this module as `hermes_plugins.caos_hooks` and its
+handlers sit on the root logger: WARNING reaches the profile's
+logs/agent.log and logs/errors.log, INFO only agent.log. Lines never carry
+the command line, a traceback, the hook's stdout, or (see `_stderr_tail`)
+the server URL, the secret reader keys or the turn's text.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Optional
+
+_log = logging.getLogger(__name__)
+
+_HOOK_TIMEOUT = 300  # seconds
+_STDERR_TAIL = 600  # characters
 
 _HERE = Path(__file__).resolve().parent
 # AT RUNTIME this is the INSTALLED profile's own root
@@ -134,6 +148,37 @@ def _unsubstituted(value: Optional[str]) -> bool:
     return value is not None and value.startswith("${") and value.endswith("}")
 
 
+def _reason(exc: Exception) -> str:
+    """An exception, described without `str(exc)`: TimeoutExpired's carries the
+    whole argv (server URL, reader keys), and others may quote their input."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"timed out after {exc.timeout}s"
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{type(exc).__name__}: {exc.strerror}"
+    return type(exc).__name__
+
+
+def _stderr_tail(stderr: Optional[str], private: list[Optional[str]]) -> str:
+    """The end of a child's stderr as one bounded line, with `private` values
+    removed, along with each of their lines and long words (an error may quote
+    one argument out of a prompt). Token-shaped words and URL credentials go
+    too."""
+    text = stderr or ""
+    fragments: set[str] = set()
+    for value in private:
+        if not isinstance(value, str):
+            continue
+        fragments.update(part.strip() for part in [value, *value.splitlines()] if len(part.strip()) >= 6)
+        fragments.update(word for word in value.split() if len(word) >= 12)
+    # Longest first, so a whole value goes before the words inside it. All of
+    # this runs before the cut, which could otherwise leave half a value.
+    for fragment in sorted(fragments, key=len, reverse=True):
+        text = text.replace(fragment, "<redacted>")
+    text = re.sub(r"(?<=://)[^/\s@]+@", "<redacted>@", text)
+    text = re.sub(r"\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]+", "<redacted>", text)
+    return " ".join(text.split())[-_STDERR_TAIL:]
+
+
 def _dev_sha(profile_env: dict[str, str]) -> Optional[str]:
     """Same refs/caos/dev probe `scripts/caos-mcp-launch` does, and for the
     same reason -- see that script's comment. Kept in sync by hand; if one
@@ -149,10 +194,17 @@ def _dev_sha(profile_env: dict[str, str]) -> Optional[str]:
             timeout=10,
             check=False,
         )
-    except Exception:
+    except Exception as exc:
+        _log.warning("caos: refs/caos/dev probe failed (%s); trying caos-session", _reason(exc))
         return None
     if result.returncode != 0:
+        _log.warning(
+            "caos: refs/caos/dev probe failed (git exit %s); trying caos-session: %s",
+            result.returncode,
+            _stderr_tail(result.stderr, [server]),
+        )
         return None
+    # No output is a server without the ref: normal, not logged.
     out = result.stdout.strip()
     return out.split()[0] if out else None
 
@@ -170,12 +222,21 @@ def _session_sha() -> Optional[str]:
             timeout=10,
             check=False,
         )
-    except Exception:
+    except Exception as exc:
+        _log.warning("caos: could not resolve caos-session main (%s)", _reason(exc))
         return None
     if result.returncode != 0:
+        _log.warning(
+            "caos: could not resolve caos-session main (git exit %s): %s",
+            result.returncode,
+            _stderr_tail(result.stderr, []),
+        )
         return None
     out = result.stdout.strip()
-    return out.split()[0] if out else None
+    if not out:
+        _log.warning("caos: could not resolve caos-session main (no such ref)")
+        return None
+    return out.split()[0]
 
 
 def _llm_step_arg(profile_env: dict[str, str]) -> Optional[str]:
@@ -232,18 +293,26 @@ def _run_hook(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
     success, or None on any failure -- hooks are fail-open by design here;
     losing the durable-log recording for one turn is recoverable (see
     module docstring), blocking the user's turn on it is not."""
+    event = payload.get("hook_event_name")
+
+    def dropped(reason: str, *args: Any, level: int = logging.WARNING) -> None:
+        _log.log(level, "caos: %s not recorded: " + reason, event, *args)
+
     profile_env = _read_profile_env()
     bin_path = _caos_bin(profile_env)
     if bin_path is None:
+        dropped("no caos binary (CAOS_BIN or result/bin/caos)")
         return None
     step = _llm_step_arg(profile_env)
     if step is None:
+        dropped("no --llm-step could be resolved")
         return None
     # The server is an ARGUMENT: this process (`hermes serve`) never has
     # CAOS_MCP_DEFAULT_SERVER in its own environment (see `_read_profile_env`'s
     # docstring), so it is read from the profile and passed by name.
     server = _env("CAOS_MCP_DEFAULT_SERVER", profile_env)
     if not server or _unsubstituted(server):
+        dropped("no server (CAOS_MCP_DEFAULT_SERVER)")
         return None
     # The hook runs the step that creates the session, so it presents the
     # same reader keys as the tool server, from the same place.
@@ -268,22 +337,30 @@ def _run_hook(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
             input=json.dumps(payload),
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=_HOOK_TIMEOUT,
             check=False,
         )
-    except Exception:
+    except Exception as exc:
+        dropped("%s", _reason(exc))
         return None
+    private = [server, readers, payload.get("prompt"), payload.get("last_assistant_message")]
     if result.returncode not in (0, 2):
         # Non-2 non-zero is a real crash; 2 is "blocked, reason on stderr" for
         # UserPromptSubmit/PreToolUse specifically (mod.rs's hook()) -- neither
         # should take the user's turn down over caos bookkeeping.
+        dropped("caos exit %s: %s", result.returncode, _stderr_tail(result.stderr, private))
         return None
+    if result.returncode == 2:
+        # An expected refusal, so INFO; the reason is still the only trace.
+        dropped("refused (exit 2): %s", _stderr_tail(result.stderr, private), level=logging.INFO)
     out = (result.stdout or "").strip()
     if not out:
         return None
     try:
         return json.loads(out)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        # The position only: the output can carry the session's AGENTS.md.
+        _log.warning("caos: %s answer is not JSON (%s at char %s)", event, exc.msg, exc.pos)
         return None
 
 
