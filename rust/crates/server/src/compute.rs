@@ -4158,7 +4158,14 @@ pub(crate) fn expression_result(config: &Config, ticket: &str) -> Result<Vec<u8>
         Some(owner) => {
             // Its own statement, so the lock is not held across the lease read.
             let here = live_tickets().lock().unwrap().contains(ticket);
-            if here || peer_alive(config, owner) {
+            // `pending` when the lease cannot be read: every caller asks again
+            // on it, while some end on an error.
+            let running = here
+                || match peer_of(config, owner) {
+                    Peer::Alive | Peer::Unknown => true,
+                    Peer::Gone => false,
+                };
+            if running {
                 "pending".to_string()
             } else {
                 // READ AGAIN before calling it dead: a ticket of this server's
