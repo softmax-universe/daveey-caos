@@ -1005,6 +1005,8 @@ mod imp {
         Ok(entries)
     }
 
+    // The messages are read only by `darwin`, which the Linux test build leaves out.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[derive(Debug)]
     pub(crate) enum HostAuthError {
         Fetch(String),
