@@ -86,8 +86,14 @@ let
       -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
     me=$(curl -sf -H "X-aws-ec2-metadata-token: $token" \
       http://169.254.169.254/latest/meta-data/instance-id)
-    group=$(aws autoscaling describe-auto-scaling-instances --instance-ids "$me" \
-      --query 'AutoScalingInstances[0].AutoScalingGroupName' --output text)
+    # Asked once: the group stays the same, and each call takes the coglets' CPU.
+    if [ ! -s "$gained/.group" ]; then
+      group=$(aws autoscaling describe-auto-scaling-instances --instance-ids "$me" \
+        --query 'AutoScalingInstances[0].AutoScalingGroupName' --output text)
+      if [ "$group" = None ]; then exit 1; fi
+      echo "$group" > "$gained/.group"
+    fi
+    group=$(< "$gained/.group")
 
     # The machines that are ready, in the order in which they joined.
     machines=()
@@ -153,7 +159,7 @@ in
     settleSeconds = lib.mkOption {
       type = lib.types.ints.positive;
       default = 45;
-      description = "How long a runtime must have been this machine's before it starts here. The machine that had it looks every 30 s, and its name is free 15 s after it ended.";
+      description = "How long a runtime must have been this machine's before it starts here. The machine that had it looks every 10 s, or 30 s if it is of an older version, and its name is free 15 s after it ended.";
     };
     cogora = lib.mkOption {
       type = lib.types.str;
@@ -207,7 +213,7 @@ in
       wantedBy = [ "timers.target" ];
       # Not OnUnitActiveSec: that ends for good when a unit that this one requires fails.
       timerConfig = {
-        OnCalendar = "*:*:0/30";
+        OnCalendar = "*:*:0/10";
         AccuracySec = "1s";
       };
     };
