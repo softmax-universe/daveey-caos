@@ -2569,6 +2569,7 @@ mod darwin {
             &config.server_url,
             config.token.as_deref(),
             serde_json::json!({ "base": profile.image_oid }),
+            false,
         )?
         .map(|(job, raw)| macos_job_from_poll(job, raw))
         .transpose()

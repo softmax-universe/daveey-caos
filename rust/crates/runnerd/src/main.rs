@@ -664,6 +664,9 @@ pub(crate) struct Job {
     pub(crate) nonce: String,
     pub(crate) image_ref: String,
     pub(crate) payload: String,
+    /// The server waits for our word that the job is here, and for more of them
+    /// until it is done.
+    renew: bool,
 }
 
 /// Raw SHA-1 hex digest.
@@ -737,6 +740,7 @@ pub(crate) fn parse_poll_response(body: &str) -> Result<Option<(Job, serde_json:
         nonce: field("nonce"),
         image_ref: field("image_ref"),
         payload: job.to_string(),
+        renew: job["renew"].as_bool() == Some(true),
     };
     if parsed.arg_tree.is_empty() || parsed.nonce.is_empty() || parsed.image_ref.is_empty() {
         return Err(format!(
@@ -752,11 +756,13 @@ pub(crate) fn poll_job(
     server_url: &str,
     token: Option<&str>,
     required: serde_json::Value,
+    renews: bool,
 ) -> Result<Option<(Job, serde_json::Value)>, String> {
     let body = serde_json::json!({
         "required": required,
         "lineage": [],
         "ttl_ms": POLL_TTL.as_millis() as u64,
+        "renews": renews,
     });
     let url = format!("{}/runner/poll", server_url.trim_end_matches('/'));
     let mut req = minreq::post(&url)
@@ -783,6 +789,7 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
         &config.server_url,
         config.token.as_deref(),
         serde_json::to_value(&config.required).unwrap_or_else(|_| serde_json::json!({})),
+        true,
     )?
     .map(|(job, _)| job))
 }
@@ -994,6 +1001,22 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
         "runnerd slot {slot}: arg_tree {} -> container ({})",
         job.arg_tree, job.image_ref
     );
+    // Said from here as well as from the container, whose image may have a `caos` that
+    // does not know how. The container goes on alone once it has further jobs.
+    let _heartbeat = if job.renew {
+        let url = format!("{}/runner/lease", config.server_url.trim_end_matches('/'));
+        if !caos::runner::accept_job(&url, &job.nonce, &config.token) {
+            eprintln!(
+                "runnerd slot {slot}: arg_tree {}: no longer ours, not started",
+                job.arg_tree
+            );
+            return;
+        }
+        let token = config.token.clone();
+        Some(caos::runner::Heartbeat::of_job(url, &job.nonce, token))
+    } else {
+        None
+    };
     let name = format!("caos-worker-{}", job.nonce);
     // The job rides on the container's stdin (`--interactive`, `--job=-`),
     // never in an argument. The payload carries the job's granted secrets and

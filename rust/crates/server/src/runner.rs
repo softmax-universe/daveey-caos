@@ -270,6 +270,18 @@ fn lease_ttl() -> Duration {
     }))
 }
 
+/// How long a job's runner may be silent before the job fails. It says that it is
+/// there every few seconds, so this only has to outlast a bad connection.
+fn job_silence() -> Duration {
+    static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_secs(*SECS.get_or_init(|| {
+        std::env::var("CAOS_JOB_SILENCE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120)
+    }))
+}
+
 /// The lease a NEW owner starts with: long, because the claiming poll is
 /// usually runnerd's and the container that will renew it has yet to be pulled
 /// and started. A container that dies at start posts its own failure (runnerd's
@@ -424,8 +436,8 @@ enum Phase {
     /// Handed to a runner; runs until its result arrives. No execution
     /// deadline: a deadline + forced requeue races a fresh worker against the
     /// still-running one (nothing kills the old container), and duplicate
-    /// 20-core bakes ground the machine — dead-worker detection is future
-    /// work, likely leases.
+    /// 20-core bakes ground the machine. A runner that has died is noticed by
+    /// its silence instead ([`Watch`]).
     Inflight,
 }
 
@@ -503,6 +515,16 @@ struct Owner {
     evict_after_idle: Option<Duration>,
 }
 
+/// The word of a runner that a job in flight is still with it. Only a runner that
+/// promised it in its poll (`renews`) is held to it.
+struct Watch {
+    /// When its silence means that it is gone.
+    until: Instant,
+    /// Whether it has been heard. It starts nothing before, so a job of one that
+    /// never was can go to another runner.
+    heard: bool,
+}
+
 /// The rendezvous state: parked polls and dispatched jobs, one lock.
 #[derive(Default)]
 struct State {
@@ -524,6 +546,9 @@ struct State {
     /// until when it may go on without a word from that runner ([`give_up`]).
     /// An entry outlives its job until the next [`sweep`].
     given_up: HashMap<String, (u64, Instant)>,
+    /// Jobs in flight whose runner says that it is still there, by nonce
+    /// ([`watch`]).
+    watched: HashMap<String, Watch>,
     /// How long an owner must have been idle before a waiting job may evict
     /// it ([`evict_after_idle`] in the server; zero in a `State::default()`,
     /// which unit tests use to evict at once).
@@ -1856,10 +1881,14 @@ fn lapse_owner(st: &mut State, tenure: &str) {
 fn fail_unheard(st: &mut State, id: u64, why: &str) {
     let job = remove_job(st, id);
     offer_held(st, &job.clients);
+    let retry = match job.tenure {
+        Some(_) => "the instance is released, so a retry starts a new one",
+        None => "a retry runs it again",
+    };
     let _ = job
         .events
         .send(DispatchEvent::Outcome(Outcome::Failed(format!(
-            "{why} (job {}); the instance is released, so a retry starts a new one",
+            "{why} (job {}); {retry}",
             job.arg_tree
         ))));
 }
@@ -1936,6 +1965,65 @@ fn sweep(st: &mut State, now: Instant) {
     }
 }
 
+/// A job goes to a runner whose poll promised to say that it is there. The first word
+/// is due at once: the runner starts nothing before it, and a connection that died
+/// while the poll was parked never brings one.
+fn watch(st: &mut State, nonce: &str, now: Instant) {
+    let until = now + lease_ttl();
+    st.watched.insert(
+        nonce.to_string(),
+        Watch {
+            until,
+            heard: false,
+        },
+    );
+    spawn_sweeper();
+}
+
+/// The runner of the job with this nonce says that it is there. Returns whether the
+/// job is still its own.
+fn heard(st: &mut State, nonce: &str, now: Instant) -> bool {
+    if !st.by_nonce.contains_key(nonce) {
+        return false;
+    }
+    let until = now + job_silence();
+    let watch = Watch { until, heard: true };
+    st.watched.insert(nonce.to_string(), watch);
+    true
+}
+
+/// Take the jobs back whose runners are silent. One that no runner ever accepted goes
+/// to the next runner. One that was running fails: whatever it had done outside is
+/// done, and only the caller knows whether doing it again is right.
+fn sweep_silent(st: &mut State, now: Instant) {
+    let State {
+        watched, by_nonce, ..
+    } = &mut *st;
+    watched.retain(|nonce, _| by_nonce.contains_key(nonce));
+    let silent: Vec<(String, bool)> = watched
+        .iter()
+        .filter(|(_, watch)| watch.until < now)
+        .map(|(nonce, watch)| (nonce.clone(), watch.heard))
+        .collect();
+    for (nonce, heard) in silent {
+        st.watched.remove(&nonce);
+        let id = st.by_nonce[&nonce];
+        let job = st.jobs.get_mut(&id).expect("job present under lock");
+        let arg_tree = job.arg_tree.clone();
+        if !heard {
+            eprintln!("caos-server: no runner accepted job {arg_tree}; offering it again");
+            if let Some(tenure) = job.tenure.take() {
+                release_owner(st, &tenure);
+            }
+            requeue(st, id, None);
+        } else if job.tenure.is_none() {
+            eprintln!("caos-server: no word from the runner of job {arg_tree}; failing it");
+            fail_unheard(st, id, "the runner of this job is gone");
+        }
+        // The lease watches a job of an instance.
+    }
+}
+
 /// Sweep lapsed leases, and evict owners that have now been idle long enough
 /// for a job that waited for them. One thread per process, started with the
 /// first owner; it only ever takes the rendezvous lock, so an owner's death is
@@ -1947,6 +2035,7 @@ fn spawn_sweeper() {
             std::thread::sleep(Duration::from_secs(1));
             let mut st = lock();
             sweep(&mut st, Instant::now());
+            sweep_silent(&mut st, Instant::now());
             evict_idle_owners(&mut st);
         });
     });
@@ -1956,12 +2045,21 @@ fn spawn_sweeper() {
 /// `release`, giving the key up). A runner that gave its key up with a job under
 /// way renews the same way until it has reported. 410 if the tenure is not live,
 /// which is how a runner learns it was presumed dead and must stop.
+///
+/// With a `nonce` instead, the runner of that job says that it is there ([`heard`]).
+/// 410 if the job is no longer its own.
 pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, HttpError> {
     check_auth(authorization)?;
     let v: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| HttpError::new(400, format!("invalid lease json: {e}")))?;
     let tenure = v["tenure"].as_str().unwrap_or_default();
     let mut st = lock();
+    if let Some(nonce) = v["nonce"].as_str() {
+        return match heard(&mut st, nonce, Instant::now()) {
+            true => Ok(b"{}".to_vec()),
+            false => Err(HttpError::new(410, "unknown or consumed nonce")),
+        };
+    }
     if v["release"].as_bool() == Some(true) {
         give_up(&mut st, tenure, Instant::now());
         return Ok(b"{}".to_vec());
@@ -2000,6 +2098,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
     let margin = (ttl / 5).min(MAX_POLL_MARGIN);
 
     let tenure = v["tenure"].as_str().map(str::to_string);
+    let renews = v["renews"].as_bool() == Some(true);
 
     let (reply_tx, reply_rx) = mpsc::channel();
     let poll_id = {
@@ -2072,7 +2171,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
                     Ok(PollReply::Job(payload)) => {
                         // Under the lock from above: it is not reentrant.
                         consume_repoll_grace(&mut st, &pool_name, Instant::now());
-                        reply_job(&payload)
+                        reply_job(&mut st, &payload, renews)
                     }
                     Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
                     Err(_) => Err(HttpError::new(500, "poll reply lost")),
@@ -2089,7 +2188,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             if let Some(id) = best_pending(&st, &required) {
                 claim(&mut st, id, &reply_tx);
                 match reply_rx.recv() {
-                    Ok(PollReply::Job(payload)) => return reply_job(&payload),
+                    Ok(PollReply::Job(payload)) => return reply_job(&mut st, &payload, renews),
                     _ => return Err(HttpError::new(500, "poll reply lost")),
                 }
             }
@@ -2108,7 +2207,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
     };
 
     match reply_rx.recv_timeout(ttl) {
-        Ok(PollReply::Job(payload)) => reply_job(&payload),
+        Ok(PollReply::Job(payload)) => reply_job(&mut lock(), &payload, renews),
         Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
         Err(_) => {
             // TTL expired — but a matcher may have claimed us in the race window:
@@ -2136,7 +2235,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             } else {
                 drop(st);
                 match reply_rx.recv() {
-                    Ok(PollReply::Job(payload)) => reply_job(&payload),
+                    Ok(PollReply::Job(payload)) => reply_job(&mut lock(), &payload, renews),
                     Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
                     Err(_) => Err(HttpError::new(500, "poll reply lost")),
                 }
@@ -2309,9 +2408,20 @@ fn best_pending(st: &State, required: &ArgTree) -> Option<u64> {
         .map(|(&id, _)| id)
 }
 
-/// Wrap a job payload as the poll response `{"job": {...}}`.
-fn reply_job(payload: &str) -> Result<Vec<u8>, HttpError> {
-    Ok(format!(r#"{{"job":{payload}}}"#).into_bytes())
+/// Wrap a job payload as the poll response `{"job": {...}}`. A runner that `renews`
+/// is told that this server listens, and is watched from now on.
+fn reply_job(st: &mut State, payload: &str, renews: bool) -> Result<Vec<u8>, HttpError> {
+    let mut job: serde_json::Value = serde_json::from_str(payload)
+        .map_err(|e| HttpError::new(500, format!("job payload: {e}")))?;
+    if renews {
+        watch(
+            st,
+            job["nonce"].as_str().unwrap_or_default(),
+            Instant::now(),
+        );
+        job["renew"] = serde_json::Value::Bool(true);
+    }
+    Ok(serde_json::json!({ "job": job }).to_string().into_bytes())
 }
 
 /// Parse a JSON object of string → string into an [`ArgTree`].
@@ -2698,6 +2808,7 @@ mod tests {
         let (events, rx) = mpsc::channel();
         let id = st.next_id;
         st.next_id += 1;
+        st.by_nonce.insert(format!("nonce-{id}"), id);
         st.jobs.insert(
             id,
             Job {
@@ -2963,6 +3074,80 @@ mod tests {
         assert!(!st.jobs.contains_key(&job));
         assert!(st.given_up.is_empty());
         assert!(!renew(&mut st, &tenure, heard));
+    }
+
+    /// Take the one job there is for a runner that promised to renew, as `poll` does.
+    fn take_renewing(st: &mut State, poll: &mpsc::Receiver<PollReply>, now: Instant) -> String {
+        let payload = answered_job(poll);
+        let reply = reply_job(st, &payload.to_string(), true).unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(reply["job"]["renew"], true);
+        let nonce = reply["job"]["nonce"].as_str().unwrap().to_string();
+        watch(st, &nonce, now);
+        nonce
+    }
+
+    /// A machine died with its poll parked, and the job was handed to that poll. It
+    /// goes to the next runner, and only that one may report it.
+    #[test]
+    fn a_job_that_no_runner_accepted_goes_to_the_next_one() {
+        for entries in [args(&[("base", "b")]), keyed("a")] {
+            let mut st = State::default();
+            let now = Instant::now();
+            let dead = park_generic(&mut st);
+            let (job, events) = submit(&mut st, entries, "one");
+            let old = take_renewing(&mut st, &dead, now);
+            sweep_silent(&mut st, now + lease_ttl());
+            assert!(inflight(&st, job));
+
+            let alive = park_generic(&mut st);
+            sweep_silent(&mut st, now + lease_ttl() + Duration::from_secs(1));
+            let new = take_renewing(&mut st, &alive, now);
+            assert_ne!(old, new);
+            assert!(!heard(&mut st, &old, now), "it must not start the job now");
+            assert!(heard(&mut st, &new, now));
+            assert!(inflight(&st, job));
+            assert_eq!(failure(&events), None);
+        }
+    }
+
+    /// A machine died with a job under way: the job fails, and is not run again.
+    #[test]
+    fn a_job_fails_when_its_runner_falls_silent_and_not_before() {
+        let mut st = State::default();
+        let start = Instant::now();
+        let first = park_generic(&mut st);
+        let (job, events) = submit(&mut st, args(&[("base", "b")]), "one");
+        let nonce = take_renewing(&mut st, &first, start);
+        let second = Duration::from_secs(1);
+        let mut now = start;
+        for _ in 0..10 {
+            assert!(heard(&mut st, &nonce, now));
+            now += job_silence() - second;
+            sweep_silent(&mut st, now);
+            assert!(inflight(&st, job));
+        }
+        let next = park_generic(&mut st);
+        sweep_silent(&mut st, now + second + second);
+        let message = failure(&events).expect("the job failed");
+        assert!(message.contains("a retry runs it again"), "{message}");
+        assert!(!st.jobs.contains_key(&job));
+        assert!(next.try_recv().is_err(), "nobody else got it");
+        assert!(!heard(&mut st, &nonce, now), "it must stop");
+        assert!(st.watched.is_empty());
+    }
+
+    /// A runner from before `renews` is not held to anything.
+    #[test]
+    fn a_runner_that_promised_nothing_may_be_silent() {
+        let mut st = State::default();
+        let first = park_generic(&mut st);
+        let (job, _events) = submit(&mut st, args(&[("base", "b")]), "one");
+        let payload = answered_job(&first).to_string();
+        let reply = reply_job(&mut st, &payload, false).unwrap();
+        assert!(!String::from_utf8(reply).unwrap().contains("renew"));
+        sweep_silent(&mut st, Instant::now() + job_silence() * 100);
+        assert!(inflight(&st, job));
     }
 
     /// The limit is for the job as that runner had it: not for one that was

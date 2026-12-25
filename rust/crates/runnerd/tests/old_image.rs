@@ -26,6 +26,7 @@ fn main() {
         docker(Path::new(&notes));
     } else if cfg!(target_os = "linux") {
         a_job_for_an_old_image_gets_our_runner_and_stays_out_of_every_argument();
+        a_job_starts_only_once_the_server_heard_that_it_arrived();
         match std::env::var("CAOS_TEST_OLD_IMAGE") {
             Ok(base) => a_real_old_image_runs_its_job(&base),
             Err(_) => println!("CAOS_TEST_OLD_IMAGE is not set: no test with a real container"),
@@ -39,6 +40,9 @@ struct Served {
     objects: HashMap<String, Vec<u8>>,
     jobs: Vec<Value>,
     results: Vec<Value>,
+    /// The nonces of `/runner/lease`, and those that it refuses.
+    renewed: Vec<String>,
+    gone: Vec<String>,
 }
 
 struct Server {
@@ -111,6 +115,7 @@ fn answer(stream: std::net::TcpStream, served: &Mutex<Served>) {
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
 
+    let mut gone = false;
     let found = match (method, path) {
         ("POST", "/runner/poll") => {
             let job = {
@@ -130,13 +135,23 @@ fn answer(stream: std::net::TcpStream, served: &Mutex<Served>) {
             served.lock().unwrap().results.push(result);
             Some(Vec::new())
         }
+        ("POST", "/runner/lease") => {
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let nonce = body["nonce"].as_str().unwrap().to_string();
+            let mut served = served.lock().unwrap();
+            gone = served.gone.contains(&nonce);
+            served.renewed.push(nonce);
+            Some(Vec::new())
+        }
         ("POST", "/object/") => Some(store(&mut served.lock().unwrap(), &body).into_bytes()),
         _ => {
             let hash = path.strip_prefix("/object/").unwrap_or_default();
             served.lock().unwrap().objects.get(hash).cloned()
         }
     };
-    let status = if found.is_some() {
+    let status = if gone {
+        "410 Gone"
+    } else if found.is_some() {
         "200 OK"
     } else {
         "404 Not Found"
@@ -261,6 +276,38 @@ fn a_job_for_an_old_image_gets_our_runner_and_stays_out_of_every_argument() {
     assert!(std::fs::read(dir.join("copied")).unwrap() == this);
     // Neither the refused start nor anything after it is a failed job.
     assert_eq!(server.served.lock().unwrap().results, Vec::<Value>::new());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The server offers a job again when it hears nothing from the runner that got it.
+/// So a runner that comes too late must not start it.
+fn a_job_starts_only_once_the_server_heard_that_it_arrived() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("runnerd-late-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let server = Server::start();
+    for nonce in ["late", "ours"] {
+        server.give("image@sha256:1", "aaaa", nonce);
+    }
+    {
+        let mut served = server.served.lock().unwrap();
+        served.gone.push("late".to_string());
+        for job in &mut served.jobs {
+            job["renew"] = json!(true);
+        }
+    }
+    let itself = std::env::current_exe().unwrap();
+    let mut command = Runnerd::command(&server, itself.to_str().unwrap(), "none");
+    let runnerd = Runnerd(command.env(DOCKER_NOTES, &dir).spawn().unwrap());
+    let calls = || std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+    until("the second job ran", || {
+        calls().contains("rm -f caos-worker-ours")
+    });
+    drop(runnerd);
+    assert!(!calls().contains("late"), "{}", calls());
+    let served = server.served.lock().unwrap();
+    assert_eq!(served.renewed[..2], ["late", "ours"]);
+    assert_eq!(served.results, Vec::<Value>::new());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
