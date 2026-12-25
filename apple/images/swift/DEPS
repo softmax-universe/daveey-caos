@@ -1,0 +1,4 @@
+# (format `<path> <name>`) The flake-builder, mounted at caos-core/ by the
+# root expression, and apple/'s own flake.lock.
+../../../caos-core/flake-builder flake-builder
+../../flake.lock flake.lock

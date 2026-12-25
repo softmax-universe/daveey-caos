@@ -1,0 +1,4 @@
+# (format `<path> <name>`) The image the script runs on, and the SDK it
+# builds against by default.
+../../images/swift swift
+../../sdks/macosx-26.5 sdk
