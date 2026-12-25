@@ -65,6 +65,7 @@ mod batch;
 mod blacklist;
 mod commit_check;
 mod compute;
+mod drain;
 mod eval_cache;
 mod git;
 mod grant_history;
@@ -854,7 +855,8 @@ fn answer(config: Arc<Config>, mut request: Request, status: &mut u16) -> std::i
 fn serve_run(config: &Arc<Config>, request: Request, status: &mut u16) -> std::io::Result<()> {
     let url = request.url().to_string();
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let answer = admitted_context(config, &request)
+    let answer = drain::check(&config.git_dir)
+        .and_then(|()| admitted_context(config, &request))
         .and_then(|secrets| compute::run(config, query, &secrets));
     match answer {
         Ok(run) => request.respond(run_http_response(run)),
@@ -1057,6 +1059,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         // (`POST /submit`'s body). `/wait/<ticket>` is what `/eval` does after
         // a start: it blocks for the ticket's answer.
         Method::Post if path == "/start" => {
+            drain::check(&config.git_dir)?;
             let secrets = admitted_context(config, request)?;
             let token = git_token(request)?;
             let mut body = Vec::new();
@@ -1080,6 +1083,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
             compute::expression_result(config, path.trim_start_matches("/result/"))
         }
         Method::Post if path == "/submit" => {
+            drain::check(&config.git_dir)?;
             let secrets = admitted_context(config, request)?;
             let token = git_token(request)?;
             let mut body = Vec::new();
