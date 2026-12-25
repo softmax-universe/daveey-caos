@@ -670,6 +670,7 @@ pub(crate) struct Job {
 }
 
 /// Raw SHA-1 hex digest.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn sha1_hex(raw: &[u8]) -> String {
     use sha1::{Digest, Sha1};
     let mut hasher = Sha1::new();
