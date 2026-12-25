@@ -26,14 +26,17 @@ Their short names:
 | T-trace | `redis_liveness_hung_trace_writes_do_not_delay_the_result` |
 | T-cache | `redis_liveness_hung_cache_write_delays_the_result_by_one_timeout` |
 | T-queue | `redis_liveness_full_trace_queue_does_not_block` |
+| T-walk | `redis_liveness_failed_walk_memo_is_logged_and_the_walk_answers` |
+| T-image | `redis_liveness_failed_image_memo_is_logged_and_the_image_converts` |
 
-T-queue records events directly. The other three drive one `GET /run` with a
-native worker and no trace root. So these tests do
-not reach image conversion, the receipt's image lookup, evaluation, tickets or
-session traces.
+T-queue records events directly. T-walk evaluates the root of a tree with no
+`.caos-expr`, and T-image converts an image that is only a base, each with its
+memo's reads and writes failing. The other three drive one `GET /run` with a
+native worker and no trace root. So these tests do not reach layer conversion,
+the receipt's image lookup, tickets or session traces, and none hangs a memo.
 
 Other cards cover: f891a5e480d6435c91fe2d8cd83cc6b5 (Redis connect, trace
-writes; done), 407ce22f7a8a4569ab5305bba4a58d17 (discarded `cache_set` errors)
+writes; done)
 and 815220db36a248028fdc79c13e9711cd (registry and skopeo deadlines).
 
 `module::function` below is in `rust/crates/server/src/module.rs`.
@@ -64,9 +67,9 @@ Every request that asks for work and names a reader key.
 | `child` events, recorded before the run they name | `compute::resolve_promise`, `compute::ServerEvalHost::dispatch`, `compute::start_bundle` | yes | yes | none |
 | Work request counter, in memory | `compute::run_work_request_receipt` | yes (atomic) | yes | none |
 | Result cache reads, one before and one after claiming the flight | `compute::run_prepared_request`, `compute::claim_flight_after_miss` | yes, logged | delays, twice | none |
-| Image and layer memo reads | `compute::convert_git_image`, `compute::ensure_layer` | yes, **not logged** | delays, twice each, under a per-key lock | none |
-| Image and layer memo writes | the same two | yes, not logged (407ce22f) | delays, under the lock | none |
-| Removing the layer's temporary directory | `compute::build_layer_tar` | yes, **not logged** | not verified | none |
+| Image and layer memo reads | `compute::convert_git_image`, `compute::ensure_layer` | yes, logged | delays, twice each, under a per-key lock | T-image (image, failing). Layer: none |
+| Image and layer memo writes | the same two | yes, logged | delays, under the lock | T-image (image, failing). Layer: none |
+| Removing the layer's temporary directory | `compute::build_layer_tar` | yes, logged | not verified | none |
 | Pool accounting, queue-time histogram and usage counts, in memory, under the rendezvous lock | `runner::poll`, `runner::claim` | not verified | not verified | none |
 
 The registry requests and `skopeo copy` are not optional. They have deadlines
@@ -80,7 +83,7 @@ on the commit above (815220db, `compute::registry_deadline_tests`).
 | --- | --- | --- | --- | --- |
 | `ended`, `continuation`, `out-trace` events | `compute::run_dispatch`, `compute::resolve_promise`, `runner::result` to `compute::run_dispatch_inner` | yes | yes | `ended`: T-fail, T-trace. The others: none |
 | Result cache write, while the flight is held | `compute::run_dispatch_inner` | yes, logged | delays, waiters too | T-fail; T-cache |
-| The receipt's image lookup, after the result, for non-native git images | `compute::run_with`, `compute::receipt_image` | yes, **not logged** | delays | none |
+| The receipt's image lookup, after the result, for non-native git images | `compute::run_with`, `compute::receipt_image` | yes, logged | delays | none |
 | Pool accounting, run-time histogram and usage counts, in memory, under the rendezvous lock | `runner::result` | not verified | not verified | none |
 
 `compute::pin_result` is not optional: a run succeeds only once its result is
@@ -131,7 +134,7 @@ The job's worker waits for the answer to `POST /trace/child` and
 
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
-| Walk memo read and write | `compute::evaluate` | yes, **not logged** (write: 407ce22f) | delays | none |
+| Walk memo read and write | `compute::evaluate` | yes, logged | delays | T-walk (failing) |
 | Per-expression memo read and write | `eval_cache::get`, `eval_cache::put` | yes, logged | delays, for each expression on the walk that is not in this process's memory (`eval_cache::get` looks there first) | none |
 | `child` event for each run the walk dispatches | `compute::ServerEvalHost::dispatch` | yes | yes | none |
 | Evaluation time histogram, in memory | `compute::evaluate` | yes (atomics) | yes | none |
