@@ -60,7 +60,7 @@ pub(crate) fn endpoint(
         }
         // The URL lock also owns this staging directory. A previous process
         // may have died with a partial fetch here; none of it is published.
-        let incoming = Incoming::new(&directory, &config.git_dir)?;
+        let incoming = Incoming::new(&directory, &config.git_dir, &tips)?;
         let run = |args: &[&str], stdin_path: Option<&Path>| -> Result<String, HttpError> {
             let mut command = git_locator::import::git(&input.source, token).map_err(failure)?;
             command.args(["--git-dir"]).arg(&incoming.path).args(args);
@@ -173,7 +173,8 @@ struct Incoming {
 }
 
 impl Incoming {
-    fn new(directory: &Path, git_dir: &str) -> Result<Self, HttpError> {
+    /// `complete` are commits whose closure the store is known to have.
+    fn new(directory: &Path, git_dir: &str, complete: &[String]) -> Result<Self, HttpError> {
         let incoming = Self {
             path: directory.join("incoming"),
         };
@@ -184,7 +185,17 @@ impl Incoming {
         fs::create_dir_all(incoming.path.join("objects/pack"))?;
         fs::create_dir_all(incoming.path.join("refs"))?;
         fs::write(incoming.path.join("HEAD"), b"ref: refs/heads/main\n")?;
-        fs::write(incoming.path.join("config"), b"[core]\nrepositoryformatversion = 0\nbare = true\nfsync = objects\n[fetch]\nunpackLimit = 1\nfsckObjects = true\n[transfer]\nunpackLimit = 1\n[gc]\nauto = 0\n[maintenance]\nauto = false\n")?;
+        fs::write(incoming.path.join("config"), b"[core]\nrepositoryformatversion = 0\nbare = true\nfsync = objects\nalternateRefsCommand = true\n[fetch]\nunpackLimit = 1\nfsckObjects = true\n[transfer]\nunpackLimit = 1\n[gc]\nauto = 0\n[maintenance]\nauto = false\n")?;
+        // After a fetch Git walks from the new commit until it meets a ref.
+        // With no refs here that was the whole history, read object by object
+        // from the store; the store's own refs (`alternateRefsCommand`) are one
+        // for every job and rarely an import. These name the imports instead.
+        let mut refs: Vec<String> = complete
+            .iter()
+            .map(|commit| format!("{commit} refs/complete/{commit}\n"))
+            .collect();
+        refs.sort();
+        fs::write(incoming.path.join("packed-refs"), refs.concat())?;
         let objects = fs::canonicalize(Path::new(git_dir).join("objects"))?;
         fs::write(
             incoming.path.join("objects/info/alternates"),
