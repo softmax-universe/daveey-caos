@@ -256,6 +256,11 @@ because it carries the job's secrets and bearer token: as an argument it was
 in the argv of both the `docker run` client and the container's PID 1, which
 any user on the host reads with `ps`. (`caos runner` still takes
 `--job=<json>` from an older runnerd.)
+An image whose `caos` predates `--job=-` (2026-12-25) takes the `-` for the job
+and exits at once. runnerd then creates the container with a copy of itself as
+the entrypoint, which reads stdin and is the same runner; the worker keeps the
+image's own `caos`. It remembers the image, so only the first job pays for the
+failed start.
 Not `--rm`: an attached `--rm` run waits on `condition=removed`, which podman
 services by spinning a core until the container is actually gone (and it
 sometimes never is). Containers carry a `caos.runnerd.owner` label so a

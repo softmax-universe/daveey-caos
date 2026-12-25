@@ -3555,6 +3555,7 @@ dependencies = [
 name = "runnerd"
 version = "0.1.0"
 dependencies = [
+ "caos",
  "caos-iroh",
  "caos-world",
  "minreq",

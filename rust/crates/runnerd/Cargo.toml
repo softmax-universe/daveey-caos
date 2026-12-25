@@ -14,5 +14,8 @@ sha1 = "0.10"
 caos-iroh = { path = "../caos-iroh" }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
 
+# The container runner, for images whose own is too old (`run_with_our_runner`).
+caos = { path = "../caos" }
+
 [dependencies.caos-world]
 path = "../caos-world"
