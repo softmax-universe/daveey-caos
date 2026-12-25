@@ -1014,6 +1014,8 @@ mod imp {
     }
 
     impl HostAuthError {
+        // Called only by `darwin`, which the Linux test build leaves out.
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
         pub(crate) fn message(&self) -> &str {
             match self {
                 Self::Fetch(m) | Self::Rejected(m) => m,
