@@ -532,9 +532,9 @@ func verdictStage(s *State) {
 		// Only one page of each list is read. A list GitHub cut off is a check
 		// of its own standing, so that it can never read as passing.
 		for _, list := range []struct {
-			body      map[string]any
-			n         int
-			what      string
+			body map[string]any
+			n    int
+			what string
 		}{{obj(rs[2*k]["body"]), len(runs), "check runs"}, {obj(rs[2*k+1]["body"]), len(statuses), "commit statuses"}} {
 			if total := int(num(list.body["total_count"])); total > list.n {
 				checks = append(checks, Check{fmt.Sprintf("GitHub returned %d of %d %s", list.n, total, list.what), "incomplete", "incomplete", ""})
