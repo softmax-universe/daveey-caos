@@ -29,7 +29,7 @@ Different from production: the groups follow the work. The container group:
   that is removed with a job makes the server wait for that job forever**.
 
 To remove one by hand, let it finish first: on the machine, `touch
-/run/caos-shrink/leaving` and `docker kill --signal USR1 caos-runner`. It removes
+/run/caos-shrink/leaving` and `docker kill --signal USR1 caos-runner caos-nix-runner`. It removes
 itself once its jobs are done, or stays if jobs wait. Workers that stay for later jobs
 (`../../../design/daemons.md`) end with their job too, if their image was built with a
 `caos` that knows the signal; older ones keep the machine until something else ends them.
