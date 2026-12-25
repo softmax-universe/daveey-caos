@@ -72,6 +72,15 @@ pub const MAX_HEAD: usize = 64 * 1024;
 /// a backend connection open for a body it declares to be enormous.
 pub const MAX_BODY: usize = 1 << 30;
 
+/// The largest `POST /git/import` body: the server's own bound for it
+/// (`server/src/remote_git.rs`). The listener holds this one in memory.
+pub const MAX_IMPORT_BODY: usize = 16 * 1024;
+
+/// Where a runner ticket may import from. The SERVER makes this fetch, from
+/// inside its network, so a ticket on someone else's machine must not choose
+/// the host.
+const IMPORT_SOURCE: &str = "https://github.com/";
+
 /// How long a stream may take to deliver a complete request head. A real head
 /// arrives in one round trip; this is what stops a slow-loris from holding a
 /// task open for ever by dribbling one.
@@ -95,7 +104,10 @@ pub const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// from, and `tests::every_entry_is_a_route_the_server_has` pins the pairs a
 /// runner and its workers use. Left out on purpose, because only a client needs
 /// them: `/mcp`, `/metrics`, `GET /runner/pools`, `/start`, `/wait/`, `/result/`,
-/// `/submit`, `/version`, `/resolve-image`, `/secrets/*` and `POST /git/import`.
+/// `/submit`, `/version`, `/resolve-image` and `/secrets/*`.
+///
+/// `POST /git/import` is what `caos import-git` calls from a job (`std/github`).
+/// Its body is checked too, by [`check_import`]: only github.com.
 ///
 /// `GET /usage` is the one entry a runner does not call. Cogora sends its jobs with
 /// this ticket and reads what each owner's key used; the server answers only about
@@ -141,6 +153,7 @@ pub fn allowed(method: &str, target: &str) -> bool {
                     | "/git-upload-pack"
                     | "/git-receive-pack"
                     | "/git/push"
+                    | "/git/import"
             ) || path.starts_with("/eval/")
         }
         _ => false,
@@ -154,6 +167,33 @@ pub struct Admitted {
     pub head: Vec<u8>,
     /// How many body bytes follow, per `Content-Length` (0 if absent).
     pub content_length: usize,
+    /// Whether [`check_import`] must pass on the body before the backend sees
+    /// anything of the request.
+    pub is_import: bool,
+}
+
+/// Is this `POST /git/import` body one a runner ticket may send? Parsed as the
+/// server parses it, which refuses a repeated or unknown key, so both read the
+/// same source.
+pub fn check_import(body: &[u8]) -> Result<(), Refusal> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        source: String,
+        #[serde(rename = "commit")]
+        _commit: String,
+    }
+    let input: Input = serde_json::from_slice(body)
+        .map_err(|_| Refusal::new(400, "Bad Request", "invalid Git import request"))?;
+    if !input.source.starts_with(IMPORT_SOURCE) {
+        // The source is not repeated: it is the peer's, and goes to the log.
+        return Err(Refusal::new(
+            403,
+            "Forbidden",
+            format!("a runner ticket may import only from {IMPORT_SOURCE}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Offset just past the blank line ending the head, if the head is complete.
@@ -293,9 +333,19 @@ pub fn admit(head: &[u8]) -> Result<Admitted, Refusal> {
         out.push_str("\r\n");
     }
     out.push_str("Connection: close\r\n\r\n");
+    let content_length = content_length.unwrap_or(0);
+    let is_import = method == "POST" && target.split(['?', '#']).next() == Some("/git/import");
+    if is_import && content_length > MAX_IMPORT_BODY {
+        return Err(Refusal::new(
+            413,
+            "Payload Too Large",
+            format!("a Git import request over {MAX_IMPORT_BODY} bytes"),
+        ));
+    }
     Ok(Admitted {
         head: out.into_bytes(),
-        content_length: content_length.unwrap_or(0),
+        content_length,
+        is_import,
     })
 }
 
@@ -344,7 +394,8 @@ mod tests {
             ("POST", "/submit"),
             ("POST", "/secrets/push"),
             ("POST", "/secrets/commits"),
-            ("POST", "/git/import"),
+            ("GET", "/git/import"),
+            ("POST", "/git/import/x"),
             ("GET", "/runner/pools"),
             ("GET", "/"),
             ("DELETE", "/object/abc"),
@@ -472,6 +523,7 @@ mod tests {
             ("POST", "/trace/child"),
             ("POST", "/trace/phase"),
             ("POST", "/git/push"),
+            ("POST", "/git/import"),
             ("GET", "/info/refs?service=git-upload-pack"),
             ("GET", "/info/refs?service=git-receive-pack"),
             ("POST", "/git-upload-pack"),
@@ -496,9 +548,57 @@ mod tests {
             ("GET", "/secrets/tool-tree"),
             ("POST", "/secrets/push"),
             ("POST", "/secrets/commits"),
-            ("POST", "/git/import"),
         ] {
             assert!(!allowed(method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn an_import_goes_only_to_github() {
+        let admitted =
+            admit_str("POST /git/import?x HTTP/1.1\r\nContent-Length: 2\r\n\r\n").unwrap();
+        assert!(admitted.is_import);
+        assert!(
+            !admit_str("POST /git/push HTTP/1.1\r\n\r\n")
+                .unwrap()
+                .is_import
+        );
+        let over = MAX_IMPORT_BODY + 1;
+        let raw = format!("POST /git/import HTTP/1.1\r\nContent-Length: {over}\r\n\r\n");
+        assert_eq!(admit_str(&raw).unwrap_err().status, 413);
+
+        assert!(check_import(br#"{"commit":"c","source":"https://github.com/o/r.git"}"#).is_ok());
+        for (source, status) in [
+            ("http://169.254.169.254/latest/meta-data", 403),
+            ("https://169.254.169.254/x", 403),
+            ("https://localhost/x", 403),
+            ("http://github.com/o/r", 403),
+            ("https://github.com.example.com/o/r", 403),
+            ("https://github.com:444/o/r", 403),
+            ("https://github.com@example.com/o/r", 403),
+            ("https://github.com", 403),
+            ("", 403),
+        ] {
+            let body = format!(r#"{{"commit":"c","source":"{source}"}}"#);
+            assert_eq!(
+                check_import(body.as_bytes()).unwrap_err().status,
+                status,
+                "{source}"
+            );
+        }
+        for body in [
+            "",
+            "[]",
+            r#"{"commit":"c"}"#,
+            // A repeated key could be read two ways.
+            r#"{"source":"https://github.com/o/r","source":"https://x/y","commit":"c"}"#,
+            r#"{"source":"https://github.com/o/r","commit":"c"} {}"#,
+        ] {
+            assert_eq!(
+                check_import(body.as_bytes()).unwrap_err().status,
+                400,
+                "{body}"
+            );
         }
     }
 

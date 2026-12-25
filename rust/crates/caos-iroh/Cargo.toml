@@ -56,6 +56,10 @@ iroh-relay = { version = "1", default-features = false, features = [
 ] }
 # The ticket encoding (endpoint id + relay/direct hints) that `caos://` carries.
 iroh-tickets = "1"
+# For the one request body the runner-only filter reads (`filter::check_import`).
+# Both are in the workspace lock already.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # iroh is async, so the two bins are the only async programs in this tree. The
 # feature list is explicit rather than "full": rt for the runtime, io-util for
 # the copies, io-std for the helper's stdio, net for the HTTP forward, process
