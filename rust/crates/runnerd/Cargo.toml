@@ -14,13 +14,21 @@ sha1 = "0.10"
 caos-iroh = { path = "../caos-iroh" }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
 
+# The container runner, for images whose own is too old (`run_with_our_runner`).
+caos = { path = "../caos" }
+
 [dependencies.caos-world]
 path = "../caos-world"
 
-# It is its own `docker`, because the image that the suite tests in has no shell.
+# Each is its own `docker`, because the image that the suite tests in has no shell.
 # `worker-cargo` puts an empty file at `path` when it compiles another crate without
 # the sources of this one.
 [[test]]
 name = "drain"
 path = "tests/drain.rs"
+harness = false
+
+[[test]]
+name = "old_image"
+path = "tests/old_image.rs"
 harness = false

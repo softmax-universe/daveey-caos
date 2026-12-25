@@ -60,9 +60,9 @@
 //! volumes into anything and is safe to run anywhere, while the jobs that need
 //! the nix store run on the nix runner.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -76,6 +76,12 @@ const CAOS_BIN: &str = "/bin/caos";
 /// `caos runner`'s flag for "read the job payload from stdin". The payload
 /// holds the job's secrets, so it is never an argument (see `run_container`).
 const JOB_FROM_STDIN: &str = "--job=-";
+
+/// Our own verb for "be `caos runner --job=-`", and the path this binary is
+/// copied to for it, in a container whose `/bin/caos` cannot read stdin (see
+/// `run_with_our_runner`).
+const CONTAINER_RUNNER: &str = "container-runner";
+const CONTAINER_RUNNER_BIN: &str = "/caos-container-runner";
 
 /// Fixed in-container path where a granted engine socket is bind-mounted
 /// (`CAOS_RUNNER_SOCKET`); advertised to the worker as `CAOS_ENGINE_SOCKET`.
@@ -228,6 +234,8 @@ struct Config {
     /// content-addressed, so a cached answer cannot go stale, and the same
     /// handful of images run over and over.
     grants: Mutex<HashMap<String, ImageGrants>>,
+    /// Images whose `/bin/caos` turned out not to read a job from stdin.
+    old_images: Mutex<HashSet<String>>,
 }
 
 /// What an image asks for in its own config env. Both are read from the IMAGE,
@@ -411,6 +419,13 @@ fn as_address(url: &str) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(CONTAINER_RUNNER) {
+        if let Err(e) = container_runner() {
+            eprintln!("{CONTAINER_RUNNER}: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let env_backend = std::env::var("CAOS_RUNNER_BACKEND").ok();
     let backend = match parse_backend_args(&args, env_backend.as_deref()) {
         Ok(b) => b,
@@ -480,6 +495,7 @@ fn main() {
             .map(str::to_string)
             .collect(),
         grants: Mutex::new(HashMap::new()),
+        old_images: Mutex::new(HashSet::new()),
         socket: std::env::var("CAOS_RUNNER_SOCKET")
             .ok()
             .filter(|s| !s.is_empty()),
@@ -765,29 +781,103 @@ fn poll(config: &Config) -> Result<Option<Job>, String> {
     .map(|(job, _)| job))
 }
 
-/// Run the job's container and wait it out. The container posts its own
-/// results; we only backstop a crash — nonzero exit means it may never have
-/// reported, so post a failure with the captured log (410 if it did report).
+/// `caos runner --job=-`, from this binary.
+fn container_runner() -> Result<(), String> {
+    caos::runner::trust_job_context_files();
+    let job = std::io::read_to_string(std::io::stdin())
+        .map_err(|e| format!("reading the job from stdin: {e}"))?;
+    caos::runner::run(&job)
+}
+
+/// Run `command` to its end with `payload` on its stdin.
+fn run_with_stdin(command: &mut Command, slot: u32, payload: &str) -> std::io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // From a thread, so a container that writes before it has read all of its
+    // stdin cannot deadlock against us; `wait_with_output` drains its stdout and
+    // stderr meanwhile. Dropping the handle when the write ends is the EOF
+    // `caos runner` reads up to.
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let payload = payload.to_string();
+    let writer = std::thread::spawn(move || stdin.write_all(payload.as_bytes()));
+    let out = child.wait_with_output();
+    // A failed write is a container that never got its job, so it exits nonzero
+    // and is reported with its log; this only says why.
+    if let Ok(Err(e)) = writer.join() {
+        eprintln!("runnerd slot {slot}: writing the job to the container's stdin: {e}");
+    }
+    out
+}
+
+/// Whether the container ended because its `/bin/caos` is from before
+/// `--job=-` and took the `-` for the job's JSON.
 ///
-/// Deliberately NOT `--rm`: an *attached* `docker run --rm` waits with
-/// `condition=removed`, i.e. `POST /containers/<id>/wait?condition=removed`,
-/// and podman's compat handler spins a core on that call for as long as the
-/// container is stopped-but-not-yet-removed. Podman also loses auto-removals
-/// outright (containers sit in `Exited` with `AutoRemove=true` forever), which
-/// turns that spin into a permanent one. So we take exit-wait only — which the
-/// engine answers from an event, not a poll — and delete the container
-/// ourselves afterwards.
-fn run_container(config: &Config, slot: u32, job: &Job) {
-    eprintln!(
-        "runnerd slot {slot}: arg_tree {} -> container ({})",
-        job.arg_tree, job.image_ref
-    );
-    let name = format!("caos-worker-{}", job.nonce);
+/// Such a runner says so in one line and exits before it has asked the server
+/// for anything, so the job can be started again. The output of a job that ran
+/// does not read like this: the runner reports a failed job itself.
+fn cannot_read_stdin(out: &Output) -> bool {
+    let log = String::from_utf8_lossy(&out.stderr);
+    !out.status.success() && log.trim().lines().count() == 1 && log.contains(": invalid job json: ")
+}
+
+/// Run the job in an image whose `/bin/caos` cannot read it from stdin: with the
+/// runner of this binary, copied into the container.
+///
+/// The alternative, `--job=<json>`, would show the job's secrets and token to
+/// every user of the host. Only PID 1 is ours. The worker still finds the
+/// image's own `/bin/caos`, which it was built with. The two meet in `/cas` and
+/// the `caos next` socket, as `design/runner-protocol.md` says.
+fn run_with_our_runner(
+    config: &Config,
+    slot: u32,
+    job: &Job,
+    name: &str,
+) -> std::io::Result<Output> {
+    let docker = || {
+        let mut command = Command::new(&config.docker_bin);
+        command.args(&config.docker_args);
+        command
+    };
+    let step = |command: &mut Command| {
+        let out = command.output()?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let log = String::from_utf8_lossy(&out.stderr);
+        Err(std::io::Error::other(log.trim().to_string()))
+    };
+    step(
+        container_command(config, slot, job, name, "create")
+            .args(["--entrypoint", CONTAINER_RUNNER_BIN])
+            .arg(&job.image_ref)
+            .arg(CONTAINER_RUNNER),
+    )?;
+    // A copy and not a mount: a mount's source is a path on the engine's host,
+    // where this binary need not be.
+    step(
+        docker()
+            .arg("cp")
+            .arg(std::env::current_exe()?)
+            .arg(format!("{name}:{CONTAINER_RUNNER_BIN}")),
+    )?;
+    run_with_stdin(
+        docker().args(["start", "--attach", "--interactive", name]),
+        slot,
+        &job.payload,
+    )
+}
+
+/// `docker <verb>` for the job's container, `run` or `create`, with every option
+/// but the entrypoint.
+fn container_command(config: &Config, slot: u32, job: &Job, name: &str, verb: &str) -> Command {
     let mut command = Command::new(&config.docker_bin);
     command
-        .args(&config.docker_args) // global flags (e.g. --remote --url …) precede `run`
-        .arg("run")
-        .args(["--name", &name])
+        .args(&config.docker_args) // global flags (e.g. --remote --url …) precede the verb
+        .arg(verb)
+        .args(["--name", name])
         // Our mark for the crash reaper — see `reap_leftovers`. Scoped to this
         // runnerd, because an INNER runnerd delegating to the outer engine
         // (`--remote --url …`) shares a container namespace with the outer one,
@@ -875,6 +965,30 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     if let Some(addr) = &config.worker_redis_addr {
         command.args(["-e", &format!("CAOS_WORKER_REDIS_ADDR={addr}")]);
     }
+    command
+        .args(["-e", &format!("CAOS_SERVER_URL={}", config.server_url)])
+        .arg("--interactive");
+    command
+}
+
+/// Run the job's container and wait it out. The container posts its own
+/// results; we only backstop a crash — nonzero exit means it may never have
+/// reported, so post a failure with the captured log (410 if it did report).
+///
+/// Deliberately NOT `--rm`: an *attached* `docker run --rm` waits with
+/// `condition=removed`, i.e. `POST /containers/<id>/wait?condition=removed`,
+/// and podman's compat handler spins a core on that call for as long as the
+/// container is stopped-but-not-yet-removed. Podman also loses auto-removals
+/// outright (containers sit in `Exited` with `AutoRemove=true` forever), which
+/// turns that spin into a permanent one. So we take exit-wait only — which the
+/// engine answers from an event, not a poll — and delete the container
+/// ourselves afterwards.
+fn run_container(config: &Config, slot: u32, job: &Job) {
+    eprintln!(
+        "runnerd slot {slot}: arg_tree {} -> container ({})",
+        job.arg_tree, job.image_ref
+    );
+    let name = format!("caos-worker-{}", job.nonce);
     // The job rides on the container's stdin (`--interactive`, `--job=-`),
     // never in an argument. The payload carries the job's granted secrets and
     // its bearer token, and an argument is world-readable twice over: in the
@@ -882,34 +996,32 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
     // which the host's `ps` lists like any other process. Nor in `-e`: an
     // environment variable shows in `docker inspect`, and the unprivileged
     // `/worker` would inherit it.
-    let out = command
-        .args(["-e", &format!("CAOS_SERVER_URL={}", config.server_url)])
-        .arg("--interactive")
-        .args(["--entrypoint", CAOS_BIN])
-        .arg(&job.image_ref)
-        .arg("runner")
-        .arg(JOB_FROM_STDIN)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            // From a thread, so a container that writes before it has read
-            // all of its stdin cannot deadlock against us; `wait_with_output`
-            // drains its stdout and stderr meanwhile. Dropping the handle when
-            // the write ends is the EOF `caos runner` reads up to.
-            let mut stdin = child.stdin.take().expect("stdin is piped");
-            let payload = job.payload.clone();
-            let writer = std::thread::spawn(move || stdin.write_all(payload.as_bytes()));
-            let out = child.wait_with_output();
-            // A failed write is a container that never got its job, so it
-            // exits nonzero and is reported below with its log; this only
-            // says why.
-            if let Ok(Err(e)) = writer.join() {
-                eprintln!("runnerd slot {slot}: writing the job to the container's stdin: {e}");
-            }
-            out
-        });
+    let old = (config.old_images.lock().expect("old images")).contains(&job.image_ref);
+    let mut out = None;
+    if !old {
+        let ran = run_with_stdin(
+            container_command(config, slot, job, &name, "run")
+                .args(["--entrypoint", CAOS_BIN])
+                .arg(&job.image_ref)
+                .arg("runner")
+                .arg(JOB_FROM_STDIN),
+            slot,
+            &job.payload,
+        );
+        if ran.as_ref().is_ok_and(cannot_read_stdin) {
+            eprintln!(
+                "runnerd slot {slot}: {CAOS_BIN} of {} cannot read a job from stdin; \
+                 using this runnerd's runner in its containers",
+                job.image_ref
+            );
+            remove_container(config, &name);
+            let mut images = config.old_images.lock().expect("old images");
+            images.insert(job.image_ref.clone());
+        } else {
+            out = Some(ran);
+        }
+    }
+    let out = out.unwrap_or_else(|| run_with_our_runner(config, slot, job, &name));
     // Delete it ourselves, now that we hold its exit status and its log. A
     // plain `rm -f` is one DELETE the engine answers synchronously — none of
     // the auto-remove machinery, and nothing polls.
