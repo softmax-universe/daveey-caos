@@ -81,6 +81,13 @@ fn redis_liveness_full_trace_queue_does_not_block() {
 fn redis_liveness_connect_to_a_swallowing_address_is_bounded() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    // std asks for a long queue; a second `listen` shortens it.
+    extern "C" {
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&listener);
+    // SAFETY: `fd` is the listening socket `listener` owns.
+    assert_eq!(unsafe { listen(fd, 1) }, 0);
     let mut queued = Vec::new();
     loop {
         match TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
