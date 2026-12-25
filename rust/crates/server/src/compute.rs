@@ -4085,9 +4085,14 @@ fn start_work(
             // start joins one running here. Overwriting its `pending` with ours
             // is check-then-act across processes: if the peer finishes in
             // between, its answer is replaced by a pending one its own waiters
-            // cannot account for.
-            if pending_owner(&state).is_some_and(|owner| peer_alive(config, owner)) {
-                return Ok(());
+            // cannot account for. An owner whose lease cannot be read may be
+            // that peer, so it is joined too; if it is dead, `/result` says so
+            // once the lease can be read.
+            if let Some(owner) = pending_owner(&state) {
+                match peer_of(config, owner) {
+                    Peer::Alive | Peer::Unknown => return Ok(()),
+                    Peer::Gone => {}
+                }
             }
         }
         hold_lease(config);
