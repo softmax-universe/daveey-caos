@@ -3247,6 +3247,7 @@ fn push_blob(config: &Config, digest: &str, data: &[u8]) -> Result<(), String> {
     let base = config.registry_push_url.trim_end_matches('/');
     let start = format!("{base}/v2/{REGISTRY_REPO}/blobs/uploads/");
     let response = minreq::post(&start)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
         .map_err(|e| format!("POST {start}: {e}"))?;
     if response.status_code != 202 {
