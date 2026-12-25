@@ -53,6 +53,12 @@ var reserved = regexp.MustCompile(strings.Join([]string{
 	`rm\s+(-\w+\s+)*/data/caos/stack`, `\bchown\s+-R\b`,
 	`\bcaosd\s+down\b`,
 	`\bdocker\s+(system\s+prune\s+(-a|--all|--volumes)|volume\s+prune|rm\b|rmi\b)`,
+	// rm of the stack, or of a directory that holds it, after any flags or
+	// other operands, quoted or not. Not `docker run --rm`.
+	`(?:^|[^-\w])rm` + words + `["']?(?:/data/caos/stack|/data(?:/caos)?/?\*?["']?(?:$|[\s;&|)<>]))`,
+	`\bdocker\s+(container|image|volume)\s+(rm|remove)\b`,
+	`\bdocker\s+(image|system)\s+prune` + words + `(-[a-z]*a[a-z]*|--all|--volumes)\b`,
+	`\bdocker(-|\s+)compose(` + words + `[^\s;&|]+)?` + words + `down` + words + `(-[a-z]*v[a-z]*|--volumes)\b`,
 }, "|"))
 
 // run executes a shell command on the prod host through SSM RunShellScript
