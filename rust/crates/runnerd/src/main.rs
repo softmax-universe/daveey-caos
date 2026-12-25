@@ -1433,9 +1433,10 @@ mod tests {
     /// while a `down` file exists, and does nothing in an ordinary test run.
     #[test]
     fn fake_engine() {
-        let Some(dir) = std::env::args()
-            .find_map(|a| a.strip_prefix(FAKE_ENGINE_DIR).map(std::path::PathBuf::from))
-        else {
+        let Some(dir) = std::env::args().find_map(|a| {
+            a.strip_prefix(FAKE_ENGINE_DIR)
+                .map(std::path::PathBuf::from)
+        }) else {
             return;
         };
         if dir.join("down").exists() {
