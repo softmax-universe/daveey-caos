@@ -1066,6 +1066,7 @@ fn run_dispatch_inner(
             crate::runner::RequestMeta {
                 probe: secrets.probe(),
                 priority: secrets.priority(),
+                reader_digests: secrets.reader_digests().to_vec(),
             },
             |sub_request| start_sub_run(config, sub_request, &child_stack, secrets),
             |note| match note {
