@@ -9,6 +9,9 @@
 // that names no layer or an undescribed one, a stack with no descriptions, no
 // such directory, an unknown argument) must come before that. The selection,
 // the commit title and the CI verdict are tested by tests/stack-merge-stages.
+//
+// The stub model is reached through std/model-http, with the mock key the test
+// stack grants it (tests/mock-key-readers).
 package main
 
 import (
@@ -213,8 +216,12 @@ func main() {
 		conv := fmt.Sprintf("%d-%d-stack-merge-to-master", time.Now().UnixNano(), rand.Int())
 		w.Must(os.WriteFile("/tmp/system.txt", []byte("You are a coding agent."), 0o644))
 		caos("put", "/tmp/system.txt", "/cas/system")
+		// The step is given its model as a request: std/model-http with the
+		// model's name and the stub's address bound on it.
+		model := caos("curry", "--base:hash="+caos("hash", "/cas/args/model-http"),
+			"--model=test-model", fmt.Sprintf("--base-url=http://%s:%d", stubHost(), port))
 		llm := caos("curry", "--base:hash="+caos("hash", "/cas/args/llm-step"), "--system:@=/cas/system",
-			"--model=test-model", fmt.Sprintf("--base-url=http://%s:%d", stubHost(), port), "--session="+conv)
+			"--model-request:hash="+model, "--session="+conv)
 
 		respond(1,
 			write("tu_sh", "tools/sh/.caos-expr", "curry --base:hash="+caos("hash", "/cas/args/bash-tool")),

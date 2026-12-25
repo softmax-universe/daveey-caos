@@ -102,9 +102,10 @@ new caosd starts with no claims.
    ```
 
 3. **Each runner**, over SSM, on every instance of the `caos-runner`
-   autoscaling group (a host that booted since the last rollout started at
-   whatever `main` was then), and on `nix-prod` with `#nix-prod` in place of
-   `#runner-prod`:
+   autoscaling group, and on `nix-prod` with `#nix-prod` in place of
+   `#runner-prod`. A host that booted since the last rollout runs that
+   rollout's revision: first boot switches to the `/caos/deployed-revision`
+   SSM parameter, which step 4 writes.
 
    ```sh
    systemd-run --wait --collect --setenv=HOME=/root \
@@ -127,7 +128,10 @@ new caosd starts with no claims.
      nix run "github:softmax-universe/caos/$REV#deploy-caosd-prod" --refresh
    ```
 
-   About 45 s. If `systemctl is-active caosd` is not `active` afterwards,
+   About 45 s. After the switch the driver writes `REV` to the
+   `/caos/deployed-revision` SSM parameter, through the instance role. It
+   refuses a flake with no git revision, since no runner could boot that.
+   If `systemctl is-active caosd` is not `active` afterwards,
    `systemctl start caosd`. Then check that the three `iroh-vhost` lines in
    each runner's `journalctl -u caos-runner` are current.
 
@@ -174,6 +178,16 @@ new caosd starts with no claims.
    for commits before #496). Only a warning that names a branch's newest
    commit means a tool is broken.
 
+   **If the holder is not at hand, do not wait on step 7.** Run its `drive`
+   from the previous rollout's worktree (`../rollout-<previous REV>`), with the
+   client built at `REV`. That tree's `drive` was granted by the last push and
+   stays granted, and `env-show`, `env-update`, `start`, `conv` and `archive`
+   are calls to the Claude Code API, the same from either tree. On 2026-12-18
+   `drive` at `REV` failed as above while the same command from the previous
+   tree ran, and the pin, the bump and the fresh-session check were done that
+   way. The push is still owed: a tool at `REV` is granted no secret
+   until it happens, and `drive` at `REV` running is the check that it did.
+
    `drive` answering `OAuth access token has expired` is a different fault:
    the token lasts 30 days. Mint one with `integrations/claude-code/drive/authorize.go`,
    put it in `claude-oauth-token` and no other secret, and push again.
@@ -189,7 +203,8 @@ new caosd starts with no claims.
    only that line. `drive env-show` and `env-update` print the setup line, which
    holds the server ticket and the reader key: redact the output.
 
-   Run `drive` from a scratch worktree of `REV` that can reach the server,
+   Run `drive` from a scratch worktree of `REV` that can reach the server
+   (or of the previous `REV`, when step 6 has not been done: see there),
    with a locally built client. Do not mint a ticket for this (`caosd ticket`
    over SSM writes a bearer credential into SSM command history):
 
@@ -248,8 +263,8 @@ script"). Read the reply at the session's `view:` URL, or without a browser:
 `.caos/transcript/` in that ref's tree, fetched into a scratch bare repository.
 Archive it after (`drive archive`).
 
-Run on one runner, and on 2026-12-08 and 2026-12-17 on two runners and
-`nix-prod`. A revision whose runner protocol changed has not been tried.
+Run on one runner, and on 2026-12-08, 2026-12-17 and 2026-12-18 on two runners
+and `nix-prod`. A revision whose runner protocol changed has not been tried.
 
 ### Do not use `nixos-rebuild` directly
 
@@ -341,6 +356,38 @@ sudo systemctl restart caosd
 The file overrides the default for the `caosd` unit; delete it to go back to
 2gb. Check with `docker exec caos-stack redis-cli info memory` (`maxmemory_human`,
 `evicted_keys`).
+
+## Blocking a worker or a reader key
+
+The server refuses work named in `/data/caos/stack/blacklist` (set
+`CAOS_BLACKLIST` to move it). It reads the file again whenever it changes, so
+a block or its removal takes effect on the next request, with no restart.
+One entry per line; text after the value is a reason, quoted in the refusal:
+
+```text
+# a tool's worker, by the oid of its script arg
+oid 00bf3d1669124c36f6d513cb5560ef91c4254a85 beta-test burns every core; talk to malcolm
+# everything presenting this SecretReaderKey, by the key's sha256
+reader-key <64 hex>
+# a docker image, by digest
+image sha256:<64 hex>
+```
+
+- `oid` matches a job's arg tree or any top-level arg of it. To name a tool,
+  take its `worker1` from `git ls-tree <arg tree>` in `/data/caos/stack/git`
+  (the arg tree is the `req` of a worker's `--job=`). Do not block a `base`:
+  every tool written on that image shares it.
+- `reader-key` is `printf %s "$KEY" | sha256sum`, the digest the
+  `caos:secret-readers:active` set in redis already holds. A blocked key is
+  refused at admission and at every later dispatch, so a session already
+  running stops at its next job.
+- A refused job fails with 403 and is not cached: delete the line and the same
+  work runs.
+- A line that does not parse fails every request with 500 until it is fixed.
+  Write the new file beside it and `mv` it into place.
+
+A block refuses new jobs. It does not stop one already running: kill its
+worker container for that (`docker ps` on the runner, then `docker stop`).
 
 ## Migrating a machine that already ran caos by hand
 
