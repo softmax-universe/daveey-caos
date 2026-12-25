@@ -16,7 +16,13 @@ run_tool(path="caos-std/caos-test",
 - `root` is the source tree you edited. It is required: nothing is implied by
   where the tool sits.
 - `only` takes bare `tests/` directory names, space-separated, no `tests/`
-  prefix. Use it while iterating; run the whole suite before you finish.
+  prefix. **Always pass it, also before you finish, unless a person asked you
+  for the whole suite; a card or a comment that says "the suite" is no such
+  request.** Name `lint unit-fmt unit-clippy unit-test` and every `tests/<name>`
+  that covers what you changed, and list in the PR what ran and what did not.
+  In this repository no whole-suite run from an agent job is recorded as
+  finishing (16 tries, December 2026). Six died after 24 to 29 minutes, cause
+  unknown, and a run holds a full stack on a build machine that others share.
 - `test-salt=<fresh value>` re-runs cached tests. Use it for anything on a push
   path (see below).
 - `caos-std/caos-test-result` with a hash from the report prints one test's
