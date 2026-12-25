@@ -134,6 +134,12 @@ resource "aws_secretsmanager_secret" "coglet_runner" {
   description = each.value
 }
 
+# Cogora's way to the server: the client ticket.
+resource "aws_secretsmanager_secret" "cogora_ticket" {
+  name        = "daveey-caos/cogora-hub/ticket"
+  description = "Client ticket (caos://...) to daveey-caos's server. cogora-hub only."
+}
+
 resource "aws_secretsmanager_secret" "nix_cache_signing_key" {
   name        = "daveey-caos/nix-cache-signing-key"
   description = "Signs what is put into the nix cache. The public half is in prod/runner-fork/cache.nix."
@@ -245,8 +251,12 @@ data "aws_iam_policy_document" "server" {
     }
   }
   statement {
-    actions   = ["secretsmanager:PutSecretValue"]
-    resources = concat([for s in aws_secretsmanager_secret.runner_ticket : s.arn], [for k in ["ticket", "token"] : aws_secretsmanager_secret.coglet_runner[k].arn])
+    actions = ["secretsmanager:PutSecretValue"]
+    resources = concat(
+      [for s in aws_secretsmanager_secret.runner_ticket : s.arn],
+      [for k in ["ticket", "token"] : aws_secretsmanager_secret.coglet_runner[k].arn],
+      [aws_secretsmanager_secret.cogora_ticket.arn],
+    )
   }
 }
 
@@ -254,6 +264,35 @@ resource "aws_iam_role_policy" "server" {
   name   = "daveey-caos-runners"
   role   = var.server_role
   policy = data.aws_iam_policy_document.server.json
+}
+
+# cogora-hub is not made here: its role only gets to read its own ticket.
+data "aws_instance" "cogora_hub" {
+  filter {
+    name   = "tag:Name"
+    values = ["cogora-hub"]
+  }
+  filter {
+    name   = "instance-state-name"
+    values = ["running", "stopped"]
+  }
+}
+
+data "aws_iam_instance_profile" "cogora_hub" {
+  name = data.aws_instance.cogora_hub.iam_instance_profile
+}
+
+data "aws_iam_policy_document" "cogora_hub" {
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.cogora_ticket.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "cogora_hub" {
+  name   = "daveey-caos-ticket"
+  role   = data.aws_iam_instance_profile.cogora_hub.role_name
+  policy = data.aws_iam_policy_document.cogora_hub.json
 }
 
 # --- machines ---------------------------------------------------------------------
