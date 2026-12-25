@@ -7,8 +7,9 @@
 #
 #  - no Datadog: the tags in base.nix would put it under production's monitors;
 #  - no binary cache of the production account, which this host cannot read;
-#  - no runner tickets: it runs its jobs itself, and no other machine's runner
-#    reaches its registry or its redis.
+#  - it also runs jobs itself, beside the runners that hold its tickets
+#    (stack/serve, CAOS_STACK_RUNNER_TICKETS). The redis ticket has no password
+#    behind it: only hosts that run containers get it.
 #
 # The server's own ticket is made on this host. A data volume copied from
 # another server must lose that server's `iroh`, `iroh-runner` directories
@@ -39,12 +40,8 @@ in
 
   nix.settings.substituters = lib.mkForce [ "https://cache.nixos.org" ];
 
-  # Clients and the relay only.
-  networking.firewall.allowedUDPPorts = lib.mkForce [ config.caos.irohPort ];
-
   systemd.services.caosd = {
     environment = {
-      CAOS_RUNNER_TICKETS = lib.mkForce "no";
       CAOS_RUNNER_SLOTS = lib.mkForce "6";
       CAOS_STACK_NIX_SLOTS = lib.mkForce "2";
       # Docker publishes ports past the host's firewall. Neither has any

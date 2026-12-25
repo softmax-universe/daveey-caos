@@ -90,7 +90,8 @@ Where the code differs from, or settles, what the sections below say:
   and leases are the HOST's `server`, `runnerd` and `caos`, so a change to those
   needs `nix build && caosd up`. The stack inside still builds them from the tree.
 - **`std/llm-step` is resident.** A session's steps carry the session's id as
-  `affinity` (the client and the test harness add it beside `--session`, and
+  `affinity` (the client, the server's MCP endpoint and the test harness add it
+  beside `--session`, and
   llm-step refuses a job whose `affinity` is not its session), and
   llm-step ends a step with `caos next` when it has one, so the legs of a tool
   call and the calls of a session are answered by one process. It keeps the
@@ -102,16 +103,20 @@ Where the code differs from, or settles, what the sections below say:
   `worker1`. One consequence: a session's steps now run one at a time, so a
   step that arrives while another is calling the model waits for it.
 - **`std/model-http` is resident.** It is the model worker `llm-step` runs for
-  each round (design/agent-harness.md, "The model is a worker"). The step
-  passes its own `affinity`, the session, so one process answers every round
-  of a session and a round starts no container after the first. It shares
-  `std/llm-step-runtime` with the step and has its binary baked in the same
+  each round when a caller gives it one as `model-request`
+  (design/agent-harness.md, "The model is a worker"). The step adds its own
+  `affinity`, the session, to whatever model request it is given, so one
+  process answers every round of a session and a round starts no container
+  after the first. It shares
+  `std/git-runtime` with the step and has its binary baked in the same
   way; the baked program makes it a different `base`, so the two are
   different keys. It keeps nothing between jobs: each reads its own arguments
   and its own secret. A session that is talking to its model therefore holds
   two resident containers, the step's and the model's, until they are
-  evicted. A caller's own `model-request` is run as given, with no `affinity`
-  added.
+  evicted. A model request that binds an `affinity` of its own keeps it (an
+  actor's is the branch its state lives on), `std/model-anthropic` and
+  `std/model-openai` are resident the same way: Go programs compiled by
+  `std/go-build`, baked onto `std/resident-runtime`, serving with `w.Serve`.
 - **Tests:** `tests/resident` (a resident image under `dev/resident-test`: one
   process for three concurrent messages, serialized, `/cas` content kept; an
   explicit stop; a new container after it; a killed worker fails only its job;
@@ -244,10 +249,9 @@ daemon is busy or gone. The server can know.
   to nobody else, whether the owner is parked or busy. When the owner next
   parks, with `required` naming the same key, the head of the queue is answered
   immediately. A daemon therefore processes one job at a time and is never idle
-  while work waits. The queue is ordered by job priority (design/runner-protocol.md,
-  "Priority"), highest first, and in arrival order among equals: a new job is
-  inserted ahead of the first queued job that is less urgent, and a deduped
-  request that raises a queued job's priority re-slots it.
+  while work waits. The job it is answered with is the queue's most urgent at
+  that moment (design/runner-protocol.md, "Priority"), and the oldest among
+  equals, so with every job at the default priority it is arrival order.
 - **Lease.** The poll names its runner. While a job runs, the runner renews a
   lease every few seconds from its own thread (a new `/runner/lease` call). A
   lapse, for example three missed renewals, ends ownership: the queue returns to
@@ -371,10 +375,18 @@ attributed to the current job for a failure report.
 
 A resident container still occupies a runner slot. Eviction is what keeps it
 from holding the slot against demand. Eviction applies only to a parked owner
-whose queue is empty. It is decided when a job is enqueued (an owner already
-parked leaves) and again when an owner parks (an owner that was busy at enqueue
-leaves for the job still waiting). A waiting job evicts one owner, not one per
-owner that parks.
+whose queue is empty and that has been idle for `CAOS_EVICT_AFTER_IDLE_SECS`
+(default 5). It is decided when a job is enqueued (an owner already parked
+leaves), when an owner parks (an owner that was busy at enqueue leaves for the
+job still waiting), and by the server's one-second sweep (an owner skipped at
+either point because it had only just become idle leaves once it has been idle
+long enough). A waiting job evicts one owner, not one per owner that parks.
+
+The idle period exists because eviction under pressure feeds itself: an owner
+evicted the moment it parks makes its instance's next message pay a cold start,
+which adds load, which keeps jobs waiting, which evicts more owners. It is the
+same trade as a warm runner's idle TTL (keep it about as long as a restart
+costs). A waiting job still gets its slot, at most that much later.
 
 ## Opt-in and limits
 

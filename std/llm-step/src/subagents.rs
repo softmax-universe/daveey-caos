@@ -23,7 +23,8 @@ pub fn declarations() -> [Value; 3] {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string", "description": "A self-contained task with the desired output and constraints."},
-                    "paths": {"type":"array", "items":{"type":"string"}, "description":"Optional session-relative paths to copy. Omit for all content. Select gitlinks as whole source trees. Protocol metadata is always excluded."}
+                    "paths": {"type":"array", "items":{"type":"string"}, "description":"Optional session-relative paths to copy. Omit for all content. Select gitlinks as whole source trees. Protocol metadata is always excluded."},
+                    "model-request": {"type": "string", "description": "Optional model for the child: the hash eval_path gives for a model worker with its `model` bound: a ready one such as caos-std/model-api-anthropic-opus-4-8, or a directory whose .caos-expr is `curry --base:hash=<worker> --model=<name>`, <worker> being the hash eval_path gives for caos-std/model-anthropic. Omit to use this session's."}
                 },
                 "required": ["prompt"]
             }
@@ -63,6 +64,20 @@ pub fn required_string<'a>(call: &'a Value, name: &str, tool: &str) -> Result<&'
         .ok_or_else(|| format!("{tool} needs a non-empty string `{name}`"))
 }
 
+/// An argument a call may leave out. One that is there must be a non-empty
+/// string: `7` or `""` is a mistake to report, not a default.
+pub fn optional_string(call: &Value, name: &str, tool: &str) -> Result<Option<String>, String> {
+    match call.get("input").and_then(|input| input.get(name)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Some(value.to_string()))
+            .ok_or_else(|| format!("{tool}: `{name}` must be a non-empty string")),
+    }
+}
+
 pub fn agent_title(prompt: &str) -> String {
     const MAX_CHARS: usize = 60;
     let compact = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -84,10 +99,22 @@ pub fn child_request(
     child: &str,
     prompt_head: &Oid,
     parent_system: &str,
+    model_request: Option<&Oid>,
 ) -> Result<(Oid, Oid), String> {
+    // The parent's session is bound under either name (`Config::read`): a
+    // client binds `session`, the server's MCP endpoint `conversation`. Both
+    // go, or the child's own binding below is a rebind curry refuses. And a
+    // parent that ran this spawn as a tools-only call (`caos mcp`) must not
+    // hand that mode down: the child answers a model, it does not replay the
+    // parent's call.
     const DROP: &[&str] = &[
         "affinity",
         "session",
+        "conversation",
+        "tools-only",
+        "tool",
+        "arguments",
+        "max-result-chars",
         "head",
         "system",
         "subagent",
@@ -106,12 +133,22 @@ pub fn child_request(
         "result",
         "error",
     ];
+    // The model request the call chose replaces the parent's.
+    const MODEL: &[&str] = &["model-request"];
+    let replaced = match model_request {
+        Some(_) => MODEL,
+        None => &[],
+    };
     let unbind = DROP
         .iter()
+        .chain(replaced)
         .copied()
         .filter(|name| Path::new(&arg(name)).exists())
         .collect::<Vec<_>>();
-    let child_system = format!("{parent_system}\n\n{FOCUSED_SYSTEM}");
+    let child_system = match parent_system.trim().is_empty() {
+        true => FOCUSED_SYSTEM.to_string(),
+        false => format!("{parent_system}\n\n{FOCUSED_SYSTEM}"),
+    };
     // `head` must be a commit-kinded arg (the worker reads it with `cas_hash`
     // and the server refuses a bare hash that is not a tree or blob), so the
     // prompt commit is materialized at a /cas path first, as the client does.
@@ -129,6 +166,9 @@ pub fn child_request(
     ];
     if Path::new(&arg("affinity")).exists() {
         bindings.push(("affinity", Arg::Lit(child)));
+    }
+    if let Some(request) = model_request {
+        bindings.push(("model-request", Arg::Hash(request.as_str())));
     }
     let configuration = caos_recurry(Arg::Hash(&own_args_tree()?), &unbind, &bindings)?;
     let request = prepare_request(Arg::Hash(&configuration), &[])?;

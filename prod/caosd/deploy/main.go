@@ -14,6 +14,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -31,11 +32,20 @@ const (
 	dataLabel = "caos-data"
 	imds      = "http://169.254.169.254"
 	irohPort  = 11204
+	revisionRegion = "us-east-1"
 )
 
 // hostAttr is the nixosConfigurations role this driver applies. The flake
 // injects another one for a server that is not production (prod/caosd-fork).
 var hostAttr = "caosd-prod"
+
+// revisionParam is the SSM parameter a new runner host reads at first boot to
+// switch to the revision this server runs (metta devops/tf/caos, runner.tf). A
+// runner at another revision may not speak the server's protocol: on
+// 2026-12-25 one that booted main failed every job it claimed. Production's
+// runners follow this one, so the driver of any other server is linked with
+// its own, or with "" to record nothing.
+var revisionParam = "/caos/deployed-revision"
 
 // defaultFlake is the flake this binary was BUILT from, injected by the flake
 // itself (-X main.defaultFlake=path:${self}). Without it the default was a
@@ -146,6 +156,18 @@ func publicAddress() string {
 	return addr
 }
 
+// flakeRevision is the git revision flakeRef resolves to. A flake with none (a
+// dirty `path:` checkout) cannot be deployed: no runner could boot it.
+func flakeRevision(flakeRef string) string {
+	var meta struct {
+		Revision string `json:"revision"`
+	}
+	w.Must(json.Unmarshal([]byte(run("nix", "flake", "metadata", "--json", flakeRef)), &meta))
+	w.True(meta.Revision != "", "%s has no git revision, so runner hosts could not boot it.\n"+
+		"  Deploy a pushed commit: nix run github:softmax-universe/caos/<rev>#deploy-caosd-prod", flakeRef)
+	return meta.Revision
+}
+
 // buildSystem layers this machine's facts onto the shared role. extendModules
 // is what keeps the committed flake pure: the role declares
 // caos.advertiseAddress as a required option with no default, and the only
@@ -193,6 +215,8 @@ func main() {
 		addr := publicAddress()
 		fmt.Fprintf(os.Stderr, "advertising  %s:%d\n", addr, irohPort)
 		fmt.Fprintf(os.Stderr, "flake        %s\n", flakeRef)
+		rev := flakeRevision(flakeRef)
+		fmt.Fprintf(os.Stderr, "revision     %s\n", rev)
 
 		w.Step(since() + " building " + hostAttr)
 		system := buildSystem(flakeRef, addr)
@@ -201,6 +225,14 @@ func main() {
 		w.Step(since() + " switching")
 		stream("sudo", "nix-env", "-p", "/nix/var/nix/profiles/system", "--set", system)
 		stream("sudo", system+"/bin/switch-to-configuration", "switch")
+
+		// After the switch, so the parameter names what runs. Through the
+		// instance role, which may write only this parameter.
+		if revisionParam != "" {
+			w.Step(since() + " recording " + revisionParam)
+			run("aws", "ssm", "put-parameter", "--region", revisionRegion,
+				"--name", revisionParam, "--value", rev, "--overwrite")
+		}
 
 		fmt.Fprintf(os.Stderr, "\ndone in %.1fs. 'systemctl status caosd' for the stack.\n",
 			time.Since(started).Seconds())

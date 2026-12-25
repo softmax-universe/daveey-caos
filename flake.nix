@@ -1910,6 +1910,7 @@ sandbox = false''
             pname = "deploy-caosd-fork";
             ldflags = [
               "-X main.hostAttr=caosd-fork"
+              "-X main.revisionParam="
               "-X main.defaultFlake=${
                 if self ? rev then "github:softmax-universe/daveey-caos/${self.rev}" else "path:${self}"
               }"
