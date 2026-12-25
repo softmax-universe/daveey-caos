@@ -1,7 +1,7 @@
 # For the fork's own server: how many container jobs wait for a runner, once a
 # minute, as CloudWatch metric `daveey-caos WaitingJobs`. The runner group grows by it.
 #
-# Only the pool `linux`: a job that needs a Mac or the nix store cannot run on the
+# Only the pools `linux` and `linux-nix`: a job that needs a Mac cannot run on the
 # machines of that group, however many there are. A job that waits while a slot is
 # free waits for one busy worker, which another machine would not help either.
 { config, pkgs, ... }:
@@ -45,7 +45,7 @@
         echo "asking for the queue failed (curl $status)" >&2
         exit "$status"
       }
-      waiting=$(jq '[.pools[] | select(.pool == "linux" and .idle_slots == 0) | .queued_jobs] | add // 0' <<<"$pools")
+      waiting=$(jq '[.pools[] | select((.pool == "linux" or .pool == "linux-nix") and .idle_slots == 0) | .queued_jobs] | add // 0' <<<"$pools")
       aws cloudwatch put-metric-data --region us-west-2 --namespace daveey-caos \
         --metric-name WaitingJobs --unit Count --value "$waiting"
     '';

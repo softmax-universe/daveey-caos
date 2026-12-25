@@ -12,6 +12,10 @@
 #    one and the server waits for it forever, and so does every caller. So the group
 #    protects its machines, and one that leaves first takes no more jobs and finishes
 #    those it has. If jobs wait before that is done, it stays.
+#
+# Each machine takes nix jobs too, where production has one machine for them with a disk
+# that outlives it. Here the store lives as long as the machine, so the first build on a
+# new one is slow.
 {
   config,
   lib,
@@ -20,6 +24,9 @@
 }:
 let
   cfg = config.caos.runnerFork;
+  # Once it has finished its jobs, runnerd ends. Without this its unit would start it
+  # again. Not ConditionPathExists: systemd does not look at that when it restarts a unit.
+  staysEnded.serviceConfig.ExecCondition = "${pkgs.coreutils}/bin/test ! -e /run/caos-shrink/leaving";
 in
 {
   imports = [
@@ -44,6 +51,7 @@ in
     caos.datadog.enable = false;
     caos.runner.ticketPrefix = "daveey-caos/runner-ticket";
     caos.runner.token = true;
+    caos.runner.nixSlots = 3;
 
     systemd.timers.caos-shrink = {
       wantedBy = [ "timers.target" ];
@@ -53,8 +61,8 @@ in
         AccuracySec = "5s";
       };
     };
-    # Once it has finished its jobs, runnerd ends. Without this its unit would start it again.
-    systemd.services.caos-runner.unitConfig.ConditionPathExists = "!/run/caos-shrink/leaving";
+    systemd.services.caos-runner = staysEnded;
+    systemd.services.caos-nix-runner = staysEnded;
     systemd.services.caos-shrink = {
       description = "Leave the auto-scaling group when the other machines can do the work";
       path = [
@@ -84,41 +92,56 @@ in
             -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
           curl -sf -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1"
         }
-        runs() { systemctl is-active --quiet caos-runner; }
-        drain() { docker kill --signal USR1 caos-runner >/dev/null; }
+        runners=(caos-runner caos-nix-runner)
+        runs() { systemctl is-active --quiet "$1"; }
+        # Whether one of them still runs.
+        any_runs() { runs caos-runner || runs caos-nix-runner; }
+        drain() {
+          for runner in "''${runners[@]}"; do
+            if runs "$runner"; then docker kill --signal USR1 "$runner" >/dev/null; fi
+          done
+        }
         stay() {
           aws ec2 delete-tags --resources "$1" --tags Key=caos-leaving
           touch "$needed"
           rm -f "$leaving"
-          if runs; then
-            docker kill --signal USR2 caos-runner >/dev/null
-          else
-            systemctl start --no-block caos-runner
-          fi
+          for runner in "''${runners[@]}"; do
+            if runs "$runner"; then
+              docker kill --signal USR2 "$runner" >/dev/null
+            else
+              systemctl start --no-block "$runner"
+            fi
+          done
         }
 
-        # The container slots of the whole server, "<free> <busy> <jobs that wait>".
-        # Nothing if the server cannot be asked, or this machine's runner does not run.
+        # The slots of the whole server, a line "<free> <busy> <jobs that wait> <slots
+        # here>" for each kind of job that runs here. Nothing if the server cannot be
+        # asked, or no runner runs here.
         slots=
-        if runs; then
-          gateway=$(docker inspect --format '{{(index .NetworkSettings.Networks "caos-net").IPAddress}}' caos-runner)
+        for runner in "''${runners[@]}"; do
+          if ! runs "$runner"; then continue; fi
+          gateway=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$runner")
           if pools=$(curl -sf --max-time 20 -H @- "http://$gateway/runner/pools" -H 'Host: caos-server' \
             <<<"Authorization: Bearer $(cat /run/caos-runner-token)"); then
-            slots=$(jq -r '[.pools[] | select(.pool == "linux")]
-              | "\(map(.idle_slots) | add // 0) \(map(.busy_slots) | add // 0) \(map(.queued_jobs) | add // 0)"' <<<"$pools")
+            slots=$(jq -r '.pools as $pools
+              | ["linux", ${toString config.caos.runner.slots}], ["linux-nix", ${toString config.caos.runner.nixSlots}]
+              | . as [$name, $here] | [$pools[] | select(.pool == $name)]
+              | "\(map(.idle_slots) | add // 0) \(map(.busy_slots) | add // 0) \(map(.queued_jobs) | add // 0) \($here)"' <<<"$pools")
           fi
-        fi
-        read -r free busy waiting <<<"''${slots:-0 0 0}"
+          break
+        done
 
         if [ -e "$leaving" ]; then
           me=$(metadata instance-id)
-          if runs; then
-            if [ "$waiting" -gt 0 ] && [ "$free" -eq 0 ]; then
-              echo "$waiting job(s) wait: staying"
-              stay "$me"
-            else
-              drain
-            fi
+          if any_runs; then
+            while read -r free _ waiting _; do
+              if [ "$waiting" -gt 0 ] && [ "$free" -eq 0 ]; then
+                echo "$waiting job(s) wait: staying"
+                stay "$me"
+                exit 0
+              fi
+            done <<<"''${slots:-0 0 0 0}"
+            drain
             exit 0
           fi
           echo "all jobs done: leaving"
@@ -132,10 +155,12 @@ in
 
         workers=$(docker ps -q --filter label=caos.runnerd.owner | wc -l)
         if [ -n "$slots" ]; then
-          others=$((free + busy - ${toString config.caos.runner.slots}))
-          if [ $(((busy + waiting) * 100)) -gt $((others * ${toString cfg.fullPercent})) ]; then
-            touch "$needed"
-          fi
+          while read -r free busy waiting here; do
+            others=$((free + busy > here ? free + busy - here : 0))
+            if [ $(((busy + waiting) * 100)) -gt $((others * ${toString cfg.fullPercent})) ]; then
+              touch "$needed"
+            fi
+          done <<<"$slots"
         elif [ "$workers" -gt 0 ]; then
           touch "$needed"
         fi
@@ -172,7 +197,7 @@ in
         fi
         echo "the others have had room for $spare minutes: taking no more jobs, $workers still run"
         touch "$leaving"
-        if runs; then drain; fi
+        drain
       '';
     };
   };
