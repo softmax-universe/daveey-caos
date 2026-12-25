@@ -92,7 +92,7 @@ locals {
         timerConfig.OnActiveSec = "30s";
       };
       systemd.services.caos-cache = {
-        path = [ pkgs.git config.nix.package pkgs.awscli2 ];
+        path = [ pkgs.git config.nix.package pkgs.awscli2 pkgs.jq ];
         environment.HOME = "/root";
         serviceConfig = {
           Type = "oneshot";
@@ -141,6 +141,10 @@ locals {
               nix-store --query --requisites --include-outputs "$drv"
             fi
           done < "$RUNTIME_DIRECTORY/built" > "$RUNTIME_DIRECTORY/all"
+          # And the sources that flake.lock names: GitHub makes a machine that asks for
+          # them wait for minutes when it has had too many requests.
+          sources() { nix flake archive --json "$1" | jq -r '.. | .path? // empty' | sort -u; }
+          sources "github:softmax-universe/daveey-caos/$rev" >> "$RUNTIME_DIRECTORY/all"
           grep -v '\.drv$' "$RUNTIME_DIRECTORY/all" | sort -u > "$RUNTIME_DIRECTORY/paths"
           # Asked once for the sign-in: under load the machine does not answer each of
           # nix's own requests for it in time, and the upload breaks off.
@@ -164,6 +168,7 @@ locals {
               "$packages.caos-core-parts" "$packages.caos-worker-cargo-docker" \
               "$packages.caos-worker-runner-docker" "$packages.caos-worker-flake-builder-docker" \
               > "$RUNTIME_DIRECTORY/core"
+            sources "github:softmax-universe/daveey-caos/$core" >> "$RUNTIME_DIRECTORY/core"
             workspace=$(nix path-info --derivation "$packages.worker-cargo")
             nix-store --query --references "$workspace" > "$RUNTIME_DIRECTORY/inputs"
             grep -v '\.drv$' "$RUNTIME_DIRECTORY/inputs" >> "$RUNTIME_DIRECTORY/core"
