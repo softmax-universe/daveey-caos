@@ -165,11 +165,13 @@ pub(crate) fn tool_tree_endpoint(
         }
     };
     if secrets.is_empty() {
-        git(
+        // Only a memo: a failed write costs the next caller the walk again.
+        if let Err(error) = git(
             git_dir,
             &["update-ref", &memo, tree.as_deref().unwrap_or(absent)],
-        )
-        .map_err(|e| HttpError::new(500, e))?;
+        ) {
+            eprintln!("cannot remember the approved tool at {memo}: {error}");
+        }
     }
     Ok(answer(tree.as_deref()))
 }
