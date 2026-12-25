@@ -34,7 +34,7 @@ variable "server_instance_id" {
 }
 
 variable "server_role" {
-  description = "Its instance role, which reports the queue, fills the nix cache and writes the tickets."
+  description = "Its instance role, which reports the queue and writes the tickets."
   type        = string
   default     = "caosd-fork"
 }
@@ -130,7 +130,7 @@ resource "aws_secretsmanager_secret" "coglet_runner" {
 
 resource "aws_secretsmanager_secret" "nix_cache_signing_key" {
   name        = "daveey-caos/nix-cache-signing-key"
-  description = "Signs what the server puts into the nix cache. The public half is in prod/runner-fork/cache.nix."
+  description = "Signs what is put into the nix cache. The public half is in prod/runner-fork/cache.nix."
 }
 
 # The revisions that a new machine boots. A runner of another revision than the server
@@ -226,6 +226,8 @@ resource "aws_iam_role_policy" "machine" {
   policy   = data.aws_iam_policy_document.machine[each.key].json
 }
 
+# As in production, the server writes tickets but has no access to the cache: it runs
+# other people's jobs, and what is in the cache runs as root on every machine.
 data "aws_iam_policy_document" "server" {
   statement {
     actions   = ["cloudwatch:PutMetricData"]
@@ -239,14 +241,6 @@ data "aws_iam_policy_document" "server" {
   statement {
     actions   = ["secretsmanager:PutSecretValue"]
     resources = concat([for s in aws_secretsmanager_secret.runner_ticket : s.arn], [aws_secretsmanager_secret.coglet_runner["ticket"].arn])
-  }
-  statement {
-    actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_secretsmanager_secret.nix_cache_signing_key.arn]
-  }
-  statement {
-    actions   = ["s3:GetObject", "s3:PutObject", "s3:ListBucket", "s3:GetBucketLocation"]
-    resources = [aws_s3_bucket.store.arn, "${aws_s3_bucket.store.arn}/*"]
   }
 }
 
@@ -281,7 +275,7 @@ locals {
   # waits for it would deadlock. The role has none of this, so it runs once.
   #
   # Production's has no `caos-give-up`. With it a container runner that cannot join is not
-  # paid for longer than half an hour; while jobs wait, the alarm asks for another. The
+  # paid for longer than an hour; while jobs wait, the alarm asks for another. The
   # coglet runner is replaced instead, because its group must have one.
   boot = { for kind, role in { runner = "runner-fork", coglet-runner = "coglet-runner-fork" } : kind => <<-EOT
     { config, modulesPath, pkgs, ... }:
@@ -312,7 +306,7 @@ locals {
       };
       systemd.timers.caos-give-up = {
         wantedBy = [ "timers.target" ];
-        timerConfig.OnActiveSec = "30min";
+        timerConfig.OnActiveSec = "1h";
       };
       systemd.services.caos-give-up = {
         path = [ pkgs.awscli2 pkgs.curl ];

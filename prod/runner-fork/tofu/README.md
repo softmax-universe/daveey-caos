@@ -35,19 +35,11 @@ Different from production: the container group follows the work.
 
 2. `tofu init -backend-config=bucket=daveey-caos-tofu-767406518141 -backend-config=region=us-west-2`,
    then `tofu apply -var runner_max=0`. This makes everything except machines.
-3. On the server, make the cache key, and commit the public half as
-   `prod/runner-fork/nix-cache.pub`:
-
-   ```sh
-   umask 077
-   nix key generate-secret --key-name daveey-caos-1 > /root/nix-cache.key
-   nix key convert-secret-to-public < /root/nix-cache.key
-   aws secretsmanager put-secret-value --region us-west-2 \
-     --secret-id daveey-caos/nix-cache-signing-key --secret-string file:///root/nix-cache.key
-   ```
-
-   The role on the server may read that secret but not write it, so give it
-   `PutSecretValue` for this step or run the last command with another role.
+3. The Nix cache is optional. Without it each new machine builds its system itself,
+   many minutes long. To use it, an administrator makes a key pair
+   (`nix key generate-secret --key-name daveey-caos-1`), stores the secret half in
+   `daveey-caos/nix-cache-signing-key`, and commits the public half as
+   `prod/runner-fork/nix-cache.pub`.
 4. On the server, with runner tickets on, write the tickets without printing them:
 
    ```sh
@@ -66,11 +58,12 @@ Different from production: the container group follows the work.
 
 The server and the container runners must run the same one.
 
-1. On the server, build the runner's system and put it into the cache:
+1. If the cache is used, build the runner's system on a Linux machine with an
+   administrator's sign-in and put it there. The server's role cannot, as in production:
 
    ```sh
    nix build github:softmax-universe/daveey-caos/$REV#nixosConfigurations.runner-fork.config.system.build.toplevel
-   nix copy --to "s3://daveey-caos-767406518141?region=us-west-2&secret-key=/root/nix-cache.key" ./result
+   nix copy --to "s3://daveey-caos-767406518141?region=us-west-2&secret-key=<key file>" ./result
    ```
 
 2. Stop `caosd`, so that no runner can claim a job, and remove each container runner
@@ -90,14 +83,16 @@ caosd-prod, and take the `host://daveey/darwin-arm64/...` jobs that Athena sends
 there. A runner asks one server for jobs, so they move **together with Athena**: a
 Mac that moves alone gets nothing, and Athena's Mac jobs then wait forever.
 
-1. Athena's workers can reach this server, and a container job and a Mac job from
-   there have passed.
+1. A container job has passed on a Linux runner here. Athena has a worker for this
+   server beside the one for caosd-prod, with the client ticket and the profile
+   prefix, protocol and signing keys that the Macs use today.
 2. On each Mac, start a second runner beside the present one, with the ticket file of
    this server and its own `CAOS_MACOS_WORK_ROOT`, `CAOS_MACOS_CACHE_ROOT` and
    `CAOS_MACOS_CONTROL_SOCKET`. The lock file lies beside the cache root, so two can
    run. Give it one slot, and run one job of each kind: xcode, gui, macbook and
    iphone-paired. Not tried yet.
-3. Point Athena at this server. New jobs come here.
+3. Everything in Athena that sends Mac jobs uses this server: the worker fleet, the
+   hub's `caos://` hosts and the host gateway. New jobs come here.
 4. When the old runner has no job, drain it from the app, stop it, and give the new
    one all slots (mini: 6 xcode and 1 gui; MacBook: 1 macbook and 1 iphone-paired).
 
