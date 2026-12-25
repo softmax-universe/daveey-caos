@@ -2957,6 +2957,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // types/digests/sizes.
     let resp = minreq::get(&man_url)
         .with_header("Accept", accept)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
         .map_err(|e| format!("GET {man_url}: {e}"))?;
     if !(200..300).contains(&resp.status_code) {
