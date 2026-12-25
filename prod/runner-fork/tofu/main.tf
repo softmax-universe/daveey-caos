@@ -140,6 +140,41 @@ resource "aws_secretsmanager_secret" "cogora_ticket" {
   description = "Client ticket (caos://...) to daveey-caos's server. cogora-hub only."
 }
 
+# Athena's, for its worker on the machine `caos-runner`. Each machine of Athena has the
+# role, so the secret itself says who may read it, and only while Athena fetches it.
+resource "aws_secretsmanager_secret" "athena_ticket" {
+  name        = "daveey-caos/athena/ticket"
+  description = "Client ticket (caos://...) to daveey-caos's server. Athena's caos-runner only."
+}
+
+variable "athena_reads_ticket" {
+  description = "The instance that may read Athena's ticket now, i-..., or nothing."
+  type        = string
+  default     = ""
+}
+
+resource "aws_secretsmanager_secret_policy" "athena_ticket" {
+  count      = var.athena_reads_ticket == "" ? 0 : 1
+  secret_arn = aws_secretsmanager_secret.athena_ticket.arn
+  policy     = data.aws_iam_policy_document.athena_ticket.json
+}
+
+data "aws_iam_policy_document" "athena_ticket" {
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = ["*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::${local.account}:role/athena-prod-worker"]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "aws:userid"
+      values   = ["*:${var.athena_reads_ticket}"]
+    }
+  }
+}
+
 resource "aws_secretsmanager_secret" "nix_cache_signing_key" {
   name        = "daveey-caos/nix-cache-signing-key"
   description = "Signs what is put into the nix cache. The public half is in prod/runner-fork/cache.nix."
@@ -277,7 +312,7 @@ data "aws_iam_policy_document" "server" {
     resources = concat(
       [for s in aws_secretsmanager_secret.runner_ticket : s.arn],
       [for k in ["ticket", "token"] : aws_secretsmanager_secret.coglet_runner[k].arn],
-      [aws_secretsmanager_secret.cogora_ticket.arn],
+      [aws_secretsmanager_secret.cogora_ticket.arn, aws_secretsmanager_secret.athena_ticket.arn],
     )
   }
 }
