@@ -19,6 +19,8 @@
 //	       with force, on the caller's `expected`), then open the missing
 //	       pull requests and update the stale ones; the batch stops at the
 //	       first operation that does not succeed
+//	again  try the pull request changes once more that GitHub refused
+//	       because it does not know a branch yet that was just pushed
 //	link   link them as a GitHub stack
 //	done   render the receipt
 //
@@ -37,6 +39,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"caos/w"
 )
@@ -127,9 +130,11 @@ type State struct {
 	Lines        []string `json:"lines"`
 	Notes        []string `json:"notes"` // per layer: what is done to its open PR, or ""
 	PRs          []PR     `json:"prs"`
-	Creates      []int    `json:"creates"` // the layers whose PR the `push` batch opens, in op order
-	Patches      int      `json:"patches"` // how many of its ops follow the creates
-	StackLine    string   `json:"stack_line"`
+	Creates      []int    `json:"creates"` // the layers whose PR the last batch opens, in op order
+	// The last batch's changes to pull requests: the creates, then the updates.
+	Changes   []map[string]any `json:"changes"`
+	Again     int              `json:"again"` // how often they were sent again
+	StackLine string           `json:"stack_line"`
 }
 
 // next hands std/github a batch and names `stage` of this worker as its
@@ -141,8 +146,13 @@ func next(stage string, ops []map[string]any, s *State) {
 	w.Must(os.WriteFile("/tmp/batch.json", w.Check(json.Marshal(ops)), 0o644))
 	w.Put("/tmp/batch.json", "/cas/batch")
 	id := arg("request-id")
+	key := id + "-" + stage
+	if s.Again > 0 {
+		// The same batch under the same key is answered with the same refusal.
+		key += fmt.Sprintf("-%d", s.Again)
+	}
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch:@=/cas/batch",
-		"--request-id="+id+"-"+stage)
+		"--request-id="+key)
 	then := w.Caos("curry", "--base:@=/cas/args/base",
 		"--github:@=/cas/args/github", "--stage="+stage, "--request-id="+id, "--state:@=/cas/state")
 	w.Caos("run-request-then", request, "--then:hash="+then)
@@ -189,6 +199,8 @@ func why(r map[string]any) string {
 			for _, e := range errs {
 				if m, ok := e.(map[string]any); ok && str(m["message"]) != "" {
 					message += ": " + str(m["message"])
+				} else if ok && str(m["field"]) != "" {
+					message += ": " + str(m["field"]) + " " + str(m["code"])
 				}
 			}
 		}
@@ -595,7 +607,8 @@ func push(s *State) {
 		})
 	}
 	if s.Owner != "" {
-		ops = append(ops, planPRs(s, remote.open)...)
+		planPRs(s, remote.open)
+		ops = append(ops, s.Changes...)
 	}
 	next("link", ops, s)
 }
@@ -659,7 +672,7 @@ func stackOf(pr map[string]any) *StackRef {
 // open the missing ones on the branch below, bring the text and base of the
 // rest in line with the plan. A base change for a PR in a GitHub stack waits
 // for the link stage, which has to unstack it first.
-func planPRs(s *State, open []map[string]any) []map[string]any {
+func planPRs(s *State, open []map[string]any) {
 	repo := fmt.Sprintf("/repos/%s/%s", s.Owner, s.Repo)
 	var creates, patches []map[string]any
 	s.PRs = make([]PR, len(s.Layers))
@@ -703,8 +716,7 @@ func planPRs(s *State, open []map[string]any) []map[string]any {
 			s.Notes[i] = fmt.Sprintf("  PR #%d: %s", number, strings.Join(notes, ", "))
 		}
 	}
-	s.Patches = len(patches)
-	return append(creates, patches...)
+	s.Changes = append(creates, patches...)
 }
 
 // StackPlan is what the link stage does, from where each PR is now.
@@ -762,11 +774,10 @@ func stacks(prs []PR) []int64 {
 	return out
 }
 
-// link reads the pushes and the PR changes, and links the PRs as a GitHub
-// stack, or brings the one they are in up to date.
+// link reads the pushes and the PR changes.
 func link(s *State) {
 	n := len(s.Layers)
-	rs := results(n + len(s.Creates) + s.Patches)
+	rs := results(n + len(s.Changes))
 	if problem := pushed(s, rs[:n]); problem != "" {
 		done(s, problem)
 		return
@@ -776,14 +787,47 @@ func link(s *State) {
 		done(s, "")
 		return
 	}
+	changed(s, rs[n:])
+}
+
+// How long to wait before each new try of what branchUnknown describes.
+var pauses = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
+
+// branchUnknown says GitHub refused a pull request because its head or base is
+// a branch it does not know. Right after a push that can be true for a moment:
+// the API learns of a new branch later than git does. Nothing was changed, so
+// the same call can be sent again.
+func branchUnknown(r map[string]any) bool {
+	body, _ := r["body"].(map[string]any)
+	errs, _ := body["errors"].([]any)
+	for _, e := range errs {
+		e, _ := e.(map[string]any)
+		if field := str(e["field"]); num(r["status"]) == 422 && str(e["code"]) == "invalid" && (field == "head" || field == "base") {
+			return true
+		}
+	}
+	return false
+}
+
+// changed reads the changes to the pull requests, sends those again that came
+// too early, and goes on to the stack.
+func changed(s *State, rs []map[string]any) {
 	problem := ""
-	for k, r := range rs[n:] {
+	creates := s.Creates
+	for k, r := range rs {
 		if r["ok"] != true {
+			if branchUnknown(r) && s.Again < len(pauses) {
+				time.Sleep(pauses[s.Again])
+				s.Again++
+				s.Creates, s.Changes = creates[min(k, len(creates)):], s.Changes[k:]
+				next("again", s.Changes, s)
+				return
+			}
 			problem = "the branches are pushed, but GitHub refused while handling the pull requests: " + why(r)
 			break
 		}
-		if k < len(s.Creates) {
-			i := s.Creates[k]
+		if k < len(creates) {
+			i := creates[k]
 			body, _ := r["body"].(map[string]any)
 			s.PRs[i] = PR{Number: num(body["number"])}
 			s.Notes[i] = fmt.Sprintf("  PR #%d created, base %s", s.PRs[i].Number, s.Layers[i].Base)
@@ -796,6 +840,12 @@ func link(s *State) {
 		done(s, problem)
 		return
 	}
+	linkPRs(s)
+}
+
+// linkPRs links the PRs as a GitHub stack, or brings the one they are in up to
+// date.
+func linkPRs(s *State) {
 	var numbers []int64
 	var deferred []int
 	for i, pr := range s.PRs {
@@ -918,6 +968,9 @@ func main() {
 			push(load())
 		case "link":
 			link(load())
+		case "again":
+			s := load()
+			changed(s, results(len(s.Changes)))
 		case "done":
 			linked(load())
 		default:

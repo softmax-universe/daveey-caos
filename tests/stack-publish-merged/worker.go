@@ -13,6 +13,9 @@
 //   - link: the one answer to the pushes and the PR changes becomes a line per
 //     layer, and after a push that did not land the PR changes, which were
 //     never tried, are not reported.
+//   - again: a pull request GitHub refused because it does not know the pushed
+//     branch yet is sent once more, alone. This worker stands in for std/github
+//     there (`answerAsGitHub`).
 //
 // Staged: each case is checked in the `then` of its own run.
 package main
@@ -72,7 +75,23 @@ func linkStage(i int, answer []any) {
 	run(i, "link", map[string]any{"link": false,
 		"expected": []string{strings.Repeat("1", 40), "absent"},
 		"prs":      []any{map[string]any{"number": 9}, map[string]any{}},
-		"notes":    []string{"  PR #9 unchanged", ""}, "creates": []int{1}}, answer)
+		"notes":    []string{"  PR #9 unchanged", ""}, "creates": []int{1}, "changes": []any{create}}, answer)
+}
+
+// create is the change that opens the second layer's pull request.
+var create = map[string]any{"op": "api", "method": "POST", "path": "/repos/o/r/pulls",
+	"body": map[string]any{"title": "B", "head": "b", "base": "a", "body": "", "draft": false}}
+
+// answerAsGitHub is this worker as std/github: the batch must be the one
+// refused change, which now succeeds.
+func answerAsGitHub() {
+	var got any
+	w.Must(json.Unmarshal([]byte(w.Read("/cas/args/batch")), &got))
+	sent, want := w.Check(json.Marshal(got)), w.Check(json.Marshal([]any{create}))
+	w.True(string(sent) == string(want), "sent again:\n%s\nnot only the refused change:\n%s", sent, want)
+	w.Report(string(w.Check(json.Marshal([]any{
+		map[string]any{"op": "api", "ok": true, "status": 201, "body": pr{"number": 12}},
+	}))))
 }
 
 // run runs `stage` on a two-layer state with these fields, and `answer`.
@@ -88,7 +107,8 @@ func run(i int, stage string, state map[string]any, answer []any) {
 	w.Put("/tmp/state", "/cas/state")
 	w.Must(os.WriteFile("/tmp/answer", w.Check(json.Marshal(answer)), 0o644))
 	w.Put("/tmp/answer", "/cas/answer")
-	request := w.Caos("prepare-request", "--base:@=/cas/args/stack-publish", "--stage="+stage,
+	github := w.Caos("curry", "--base:@=/cas/args/base", "--as-github=1")
+	request := w.Caos("prepare-request", "--base:@=/cas/args/stack-publish", "--stage="+stage, "--github:hash="+github,
 		"--state:@=/cas/state", "--result:@=/cas/answer",
 		"--request-id=stack-publish-merged-"+salt()+"-"+strconv.Itoa(i))
 	w.Caos("run-request-then", request, "--then:hash="+next(i))
@@ -96,6 +116,10 @@ func run(i int, stage string, state map[string]any, answer []any) {
 
 func main() {
 	w.Main(func() {
+		if w.Exists("/cas/args/as-github") {
+			answerAsGitHub()
+			return
+		}
 		if !w.Exists("/cas/args/stage") {
 			launch(0, "dry", []pr{merged}, []pr{opened})
 			return
@@ -143,6 +167,16 @@ func main() {
 			w.True(failed, "a push that did not land was not a failure:\n%s", out)
 			contains("case 4", "pushed (fast-forward)", "REJECTED (lease-rejected)", "FAILED: the push of 02-b to b was rejected")
 			w.True(!strings.Contains(out, "PR #"), "pull requests were reported after a failed push:\n%s", out)
+			linkStage(5, []any{
+				map[string]any{"op": "push", "ok": true, "status": "complete"},
+				map[string]any{"op": "push", "ok": true, "status": "complete"},
+				map[string]any{"op": "api", "ok": false, "status": 422, "body": pr{"message": "Validation Failed",
+					"errors": []any{pr{"resource": "PullRequest", "field": "head", "code": "invalid"}}}},
+			})
+		case "5":
+			w.True(!failed, "a pull request refused once was not opened:\n%s", out)
+			contains("case 5", "01-a  a  aaaaaaaaaaaa  pushed (fast-forward)  PR #9 unchanged",
+				"02-b  b  bbbbbbbbbbbb  created  PR #12 created, base a")
 			w.Report("stack-publish-merged: ALL PASS\n")
 		default:
 			w.True(false, "unknown stage %q", stage)
