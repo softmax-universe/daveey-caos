@@ -111,8 +111,13 @@ func launch() {
 func listed(name, out string, want []session, phrases ...string) {
 	var got, expect []string
 	for _, line := range strings.Split(out, "\n") {
-		// A session's line: time, id, tip, title. Only those start with a year.
-		if fields := strings.Fields(line); len(fields) > 2 && strings.HasPrefix(fields[0], "20") {
+		// A session's line: time, id, tip, title. Only those start with a whole
+		// timestamp; the header starts with a count, which can be any number.
+		fields := strings.Fields(line)
+		if len(fields) <= 2 {
+			continue
+		}
+		if _, err := time.Parse("2006-01-02T15:04:05Z", fields[0]); err == nil {
 			got = append(got, fields[1])
 		}
 	}
