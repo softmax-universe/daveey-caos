@@ -407,6 +407,44 @@ async fn runner_only_refuses_a_client_path_without_reaching_the_backend() {
     assert!(seen.lock().unwrap().is_empty(), "the backend was reached");
 }
 
+/// `--runner-only`: a Git import reaches the backend whole, and only when it
+/// names github.com. The body is sent apart from the head, as a client may.
+#[tokio::test]
+async fn runner_only_imports_from_github_only() {
+    let (to, seen) = recording_http_server().await;
+    let fixture = listener_with(Server::runner_only(to)).await;
+    let client = client_for(&fixture.ticket).await;
+
+    for (source, status) in [
+        ("https://169.254.169.254/x", "403"),
+        ("https://github.com/o/r.git", "200"),
+    ] {
+        let body = format!(r#"{{"commit":"c","source":"{source}"}}"#);
+        let (mut send, mut recv) = client.open().await.expect("open a stream");
+        let head = format!(
+            "POST /git/import HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        send.write_all(head.as_bytes()).await.expect("the head");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        send.write_all(body.as_bytes()).await.expect("the body");
+        let _ = send.finish();
+        let answer = recv.read_to_end(1 << 20).await.expect("read the answer");
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            "{source}: {answer}"
+        );
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].ends_with("\"source\":\"https://github.com/o/r.git\"}"),
+        "{}",
+        seen[0]
+    );
+}
+
 /// `--runner-only`: a second request pipelined behind an allowed one is not
 /// forwarded -- it is the smuggling shape the single-request rule exists for.
 #[tokio::test]

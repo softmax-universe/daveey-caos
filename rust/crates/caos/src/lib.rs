@@ -621,7 +621,12 @@ pub fn check_server_reachable(url: &str) -> Result<(), String> {
         },
     )
     .map(|_| ())
-    .map_err(|error| format!("cannot reach the CAOS server at {url}: {error}"))
+    .map_err(|error| {
+        format!(
+            "cannot reach the CAOS server at {}: {error}",
+            shown_server(url)
+        )
+    })
 }
 /// The remote name a `caos-cli` working tree gives the server (`git remote add
 /// caos <url>`). Push/fetch use it.
@@ -913,7 +918,8 @@ impl Transport for GitTransport {
         let stored = self.put_object(kind, content)?;
         if stored != oid {
             return Err(format!(
-                "{server} returned an object hashing to {stored}, not {hash}"
+                "{} returned an object hashing to {stored}, not {hash}",
+                shown_server(&server)
             ));
         }
         Ok((kind.to_string(), content.to_vec()))
@@ -1654,6 +1660,16 @@ pub fn server_url() -> Result<String, String> {
 /// named this way is reached by TICKET rather than by address.
 pub const TICKET_SCHEME: &str = "caos://";
 
+/// A server's address as an error may print it. A ticket is the whole credential,
+/// and error texts end up in logs and transcripts, so only its beginning is shown.
+fn shown_server(base: &str) -> String {
+    if !base.starts_with(TICKET_SCHEME) {
+        return base.to_string();
+    }
+    let shown: String = base.chars().take(24).collect();
+    format!("{shown}…<ticket redacted>")
+}
+
 /// One request to the caos server, independent of how it travels.
 pub struct ServerRequest<'a> {
     pub method: &'a str,
@@ -1824,8 +1840,12 @@ fn server_call(base: &str, request: &ServerRequest) -> Result<Vec<u8>, String> {
             format!(":\n{body}")
         };
         return Err(format!(
-            "{} {base}{}: server returned {} {}{detail}",
-            request.method, request.path, response.status, response.reason
+            "{} {}{}: server returned {} {}{detail}",
+            request.method,
+            shown_server(base),
+            request.path,
+            response.status,
+            response.reason
         ));
     }
     Ok(response.body)
@@ -5853,7 +5873,8 @@ pub fn mcp_post(
     }
     if !(200..300).contains(&response.status) {
         return Err(format!(
-            "POST {base}/mcp: server returned {} {}: {}",
+            "POST {}/mcp: server returned {} {}: {}",
+            shown_server(base),
             response.status,
             response.reason,
             String::from_utf8_lossy(&response.body).trim()
@@ -6292,6 +6313,13 @@ gpgsig -----BEGIN PGP SIGNATURE-----
 
     impl TicketTransport for Recorder {
         fn request(&self, base: &str, request: &ServerRequest) -> Result<ServerResponse, String> {
+            if request.path == "/broken" {
+                return Ok(ServerResponse {
+                    status: 502,
+                    reason: "Bad Gateway".to_string(),
+                    body: Vec::new(),
+                });
+            }
             RECORDED.lock().unwrap().push((
                 base.to_string(),
                 request.method.to_string(),
@@ -6324,6 +6352,19 @@ gpgsig -----BEGIN PGP SIGNATURE-----
         assert_eq!(method, "GET");
         assert_eq!(path, "/object/abc");
         let _ = headers;
+    }
+
+    #[test]
+    fn an_error_does_not_print_the_ticket() {
+        install_ticket_transport(Box::new(Recorder));
+        let base = format!("{TICKET_SCHEME}{}.0011", "ab".repeat(32));
+        let error = server_get(&base, "/broken").expect_err("a 502");
+        assert!(!error.contains(&base), "{error}");
+        assert!(error.contains("<ticket redacted>/broken"), "{error}");
+        assert_eq!(
+            shown_server("http://localhost:9090"),
+            "http://localhost:9090"
+        );
     }
 
     #[test]

@@ -309,6 +309,8 @@ dependencies = [
  "iroh",
  "iroh-relay",
  "iroh-tickets",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

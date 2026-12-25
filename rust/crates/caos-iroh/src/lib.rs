@@ -791,6 +791,27 @@ impl Server {
                 return refuse(&mut send, &refusal).await;
             }
         };
+        if admitted.is_import {
+            // The body names the host the server will contact, so it is checked
+            // whole before the backend is asked anything. It is small.
+            while raw.len() < end + admitted.content_length {
+                let read = tokio::time::timeout(
+                    filter::BODY_IDLE_TIMEOUT,
+                    AsyncReadExt::read(&mut recv, &mut buf),
+                )
+                .await
+                .map_err(|_| "the request body went idle".to_string())?
+                .map_err(|e| format!("reading the request body: {e}"))?;
+                if read == 0 {
+                    return Err("the stream ended inside a request body".to_string());
+                }
+                raw.extend_from_slice(&buf[..read]);
+            }
+            if let Err(refusal) = filter::check_import(&raw[end..end + admitted.content_length]) {
+                eprintln!("caos-iroh: refused: {}", refusal.message);
+                return refuse(&mut send, &refusal).await;
+            }
+        }
         let mut stream = match TcpStream::connect(&self.to).await {
             Ok(stream) => stream,
             Err(error) => {

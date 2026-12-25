@@ -374,6 +374,17 @@ where
             transfer_encoding = None;
         }
 
+        // CAOS PATCH: the connection ends after this answer when the request asked for that,
+        // so say it. A proxy may have asked on behalf of a client that did not, and
+        // that client would send its next request into a closed connection.
+        let closing = request_headers.iter().any(|h| {
+            h.field.equiv("Connection") && h.value.as_str().to_ascii_lowercase().contains("close")
+        });
+        if closing && upgrade.is_none() && self.status_code.0 >= 200 {
+            self.headers
+                .push(Header::from_bytes(&b"Connection"[..], &b"close"[..]).unwrap());
+        }
+
         // if the transfer encoding is identity, the content length must be known ; therefore if
         // we don't know it, we buffer the entire response first here
         // while this is an expensive operation, it is only ever needed for clients using HTTP 1.0
@@ -570,5 +581,25 @@ impl Clone for Response<io::Empty> {
             data_length: self.data_length,
             chunked_threshold: self.chunked_threshold,
         }
+    }
+}
+
+#[cfg(test)]
+mod caos_tests {
+    use super::*;
+
+    fn printed(request_headers: &[Header]) -> String {
+        let mut out = Vec::new();
+        Response::from_string("hi")
+            .raw_print(&mut out, HTTPVersion(1, 1), request_headers, false, None)
+            .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn an_answer_that_ends_the_connection_says_so() {
+        let close = Header::from_bytes(&b"Connection"[..], &b"close"[..]).unwrap();
+        assert!(printed(&[close]).contains("\r\nConnection: close\r\n"));
+        assert!(!printed(&[]).contains("Connection:"));
     }
 }
