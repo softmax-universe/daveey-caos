@@ -102,5 +102,7 @@ Nothing enforces these today. Reviewers check them by hand.
   `apps/macos-runner`.
 - **Ownership and change kinds.** No check covers the ownership rules or a PR's
   declared kind.
-- **Fault injection.** There is no list of liveness paths, and existing optional
-  work has not been audited against the rule above.
+- **Fault injection.** [design/liveness-paths.md](design/liveness-paths.md)
+  lists the liveness paths of `rust/crates/server` and audits the optional work
+  on them. Most of that work has no test that injects either fault, nothing
+  checks that the list is current, and other code is not listed.
