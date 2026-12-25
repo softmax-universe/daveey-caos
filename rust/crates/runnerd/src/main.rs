@@ -538,72 +538,23 @@ fn main() {
 /// image is content-addressed.
 ///
 /// `image inspect` needs the image present, and `run` is what normally pulls
-/// it, so a miss pulls first. Both answers are memoized per ref: a wrong
-/// answer here is a silent loss of containment, so the failure mode is chosen
-/// deliberately — anything that goes wrong reads as "no grant".
+/// it, so a miss pulls first. A wrong answer here is a silent loss of
+/// containment, so the failure mode is chosen deliberately — anything that
+/// goes wrong grants this job nothing. Only a successful inspect is memoized
+/// per ref: a failure says nothing about the image, so the next job retries.
 fn image_grants(config: &Config, image_ref: &str) -> ImageGrants {
     if let Some(known) = config.grants.lock().expect("grant memo").get(image_ref) {
         return known.clone();
     }
-    let inspect = |args: &[&str]| {
-        Command::new(&config.docker_bin)
-            .args(&config.docker_args)
-            .args(args)
-            .output()
-    };
-    let mut out = inspect(&[
-        "image",
-        "inspect",
-        "--format",
-        "{{range .Config.Env}}{{println .}}{{end}}",
-        image_ref,
-    ]);
-    if !matches!(&out, Ok(o) if o.status.success()) {
-        // Not pulled yet: `run` would have fetched it, so fetch it here.
-        let _ = inspect(&["pull", image_ref]);
-        out = inspect(&[
-            "image",
-            "inspect",
-            "--format",
-            "{{range .Config.Env}}{{println .}}{{end}}",
-            image_ref,
-        ]);
-    }
-    let mut grants = ImageGrants::default();
-    match &out {
-        Ok(o) if o.status.success() => {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
-                let line = line.trim();
-                if line == format!("{SOCKET_GRANT_ENV}=1") {
-                    grants.socket = true;
-                } else if line == format!("{SYS_ADMIN_GRANT_ENV}=1") {
-                    grants.sys_admin = true;
-                } else if let Some(list) = line.strip_prefix(&format!("{DEVICE_GRANT_ENV}=")) {
-                    for path in list.split_whitespace() {
-                        if valid_mountpoint(path) {
-                            grants.devices.push(path.to_string());
-                        } else {
-                            eprintln!("caos-runnerd: {image_ref} asks for device {path:?}, which is not an absolute traversal-free path; ignoring it");
-                        }
-                    }
-                } else if let Some(list) = line.strip_prefix(&format!("{VOLUME_GRANT_ENV}=")) {
-                    for path in list.split_whitespace() {
-                        if valid_mountpoint(path) {
-                            grants.volumes.push(path.to_string());
-                        } else {
-                            eprintln!(
-                                "caos-runnerd: {image_ref} asks for mountpoint {path:?}, \
-                                 which is not an absolute traversal-free path; ignoring it"
-                            );
-                        }
-                    }
-                }
-            }
+    let grants = match inspect_image(config, image_ref) {
+        Inspection::Inspected(grants) => grants,
+        Inspection::CouldNotInspect(why) => {
+            eprintln!(
+                "caos-runnerd: cannot inspect {image_ref}; granting it nothing for this job: {why}"
+            );
+            return ImageGrants::default();
         }
-        // The wrong answer here is a silent loss of containment, so anything
-        // that goes wrong reads as "nothing granted".
-        _ => eprintln!("caos-runnerd: cannot inspect {image_ref}; granting it nothing"),
-    }
+    };
     if grants.socket {
         eprintln!("caos-runnerd: {image_ref} declares {SOCKET_GRANT_ENV}; granting engine socket");
     }
