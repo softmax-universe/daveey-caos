@@ -21,14 +21,6 @@ struct Runner {
 fn start(name: &str) -> Runner {
     let dir = std::env::temp_dir().join(format!("runnerd-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let (docker, finished) = (dir.join("docker"), dir.join("finished"));
-    // The job is a container that takes two seconds.
-    let script = format!(
-        "#!/bin/sh\ncase \"$1\" in run) sleep 2; echo done >> {} ;; esac\n",
-        finished.display()
-    );
-    std::fs::write(&docker, script).unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // Answers every poll with a job at once, and says that it did.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -52,13 +44,16 @@ fn start(name: &str) -> Runner {
                 body.len()
             );
             stream.get_mut().write_all(reply.as_bytes()).unwrap();
-            polled.send(()).unwrap();
+            if polled.send(()).is_err() {
+                return;
+            }
         }
     });
 
     let process = Command::new(env!("CARGO_BIN_EXE_runnerd"))
         .env("CAOS_SERVER_URL", &url)
-        .env("CAOS_DOCKER_BIN", &docker)
+        .env("CAOS_DOCKER_BIN", std::env::current_exe().unwrap())
+        .env(FINISHED, dir.join("finished"))
         .env("CAOS_RUNNER_SLOTS", "1")
         .env_remove("CAOS_RUNNER_BACKEND")
         .spawn()
