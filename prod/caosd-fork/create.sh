@@ -22,7 +22,9 @@ TYPE="${TYPE:-m7i.2xlarge}" ROOT_GB=100 DATA_GB="${DATA_GB:-300}"
 DLM_ROLE="${DLM_ROLE:-AWSDataLifecycleManagerDefaultRole}"
 
 q() { aws "$@" --output text; }
-tags() { echo "ResourceType=$1,Tags=[{Key=Name,Value=$NAME}]"; }
+# `Project`: a policy in this account lets another machine run commands as root on
+# every instance that has no such tag.
+tags() { echo "ResourceType=$1,Tags=[{Key=Name,Value=$NAME},{Key=Project,Value=daveey-caos}]"; }
 instance() {
   q ec2 describe-instances --filters "Name=tag:Name,Values=$NAME,daveey-caos" \
     Name=instance-state-name,Values=pending,running --query 'Reservations[].Instances[].InstanceId'
