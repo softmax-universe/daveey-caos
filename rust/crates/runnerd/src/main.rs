@@ -1427,6 +1427,64 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_failed_inspect_is_retried_and_a_successful_one_memoized() {
+        let dir = std::env::temp_dir().join(format!("runnerd-grants-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A fake engine, run as `sh <script>` so no fresh file is exec'd. It
+        // fails every verb while `down` exists.
+        let down = dir.join("down");
+        let script = dir.join("engine");
+        std::fs::write(
+            &script,
+            format!(
+                "if [ -e '{}' ]; then echo 'engine unavailable' >&2; exit 1; fi\n\
+                 echo {SOCKET_GRANT_ENV}=1\n\
+                 echo {SYS_ADMIN_GRANT_ENV}=1\n\
+                 echo {DEVICE_GRANT_ENV}=/dev/fuse\n\
+                 echo {VOLUME_GRANT_ENV}=/nix\n",
+                down.display()
+            ),
+        )
+        .unwrap();
+        let config = Config {
+            server_url: String::new(),
+            worker_redis_addr: None,
+            token: None,
+            required: Default::default(),
+            volumes: false,
+            slots: 1,
+            network: String::new(),
+            docker_bin: "sh".to_string(),
+            docker_args: vec![script.to_str().unwrap().to_string()],
+            socket: None,
+            grants: Mutex::new(HashMap::new()),
+            old_images: Mutex::new(HashSet::new()),
+        };
+        let granted = || {
+            let g = image_grants(&config, "image");
+            (g.socket, g.sys_admin, g.devices, g.volumes)
+        };
+        let nothing = (false, false, Vec::new(), Vec::new());
+        let declared = (
+            true,
+            true,
+            vec!["/dev/fuse".to_string()],
+            vec!["/nix".to_string()],
+        );
+
+        std::fs::write(&down, "").unwrap();
+        assert_eq!(granted(), nothing);
+        std::fs::remove_file(&down).unwrap();
+        assert_eq!(granted(), declared);
+        std::fs::write(&down, "").unwrap();
+        assert_eq!(granted(), declared);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn read_secret_file_enforces_0600_no_symlink_and_bounds() {
         use std::os::unix::fs::PermissionsExt;
 
