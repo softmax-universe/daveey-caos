@@ -51,6 +51,9 @@ type conf struct {
 	helloRev   string // caos revision whose std/hello the run probe executes
 
 	sessionLimit time.Duration // how long a responder session may run
+	notifyLimit  time.Duration // how long one post to Slack may take
+	poll         time.Duration // between two looks at Datadog
+	settle       time.Duration // from a new alert to its session
 }
 
 func env(name, fallback string) string {
@@ -74,6 +77,9 @@ func loadConf() conf {
 		helloRev:   env("CAOS_WATCHDOG_HELLO_REV", ""),
 
 		sessionLimit: sessionTimeout,
+		notifyLimit:  notifyTimeout,
+		poll:         poll,
+		settle:       settle,
 	}
 }
 
@@ -107,7 +113,7 @@ func main() {
 		case "probe":
 			probe(c)
 		case "respond":
-			respond(c)
+			respond(c, alerting, session)
 		case "ssh":
 			sshMain(c, args)
 		case "notify":
