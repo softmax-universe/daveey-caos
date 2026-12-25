@@ -1,5 +1,6 @@
 # For the fork's own server: how many container jobs wait for a runner, once a
-# minute, as CloudWatch metric `daveey-caos WaitingJobs`. The runner group grows by it.
+# minute, as CloudWatch metric `daveey-caos WaitingJobs`. The runner group grows by it,
+# and sooner by `WaitingWithoutMachine` when it has no machine at all.
 #
 # Only the pools `linux` and `linux-nix`: a job that needs a Mac cannot run on the
 # machines of that group, however many there are. A job that waits while a slot is
@@ -46,8 +47,13 @@
         exit "$status"
       }
       waiting=$(jq '[.pools[] | select((.pool == "linux" or .pool == "linux-nix") and .idle_slots == 0) | .queued_jobs] | add // 0' <<<"$pools")
+      # The same, but 0 as soon as any machine of the group has slots here: with none,
+      # a job waits for a whole machine to start, so the alarm for this one acts sooner.
+      alone=$(jq '[.pools[] | select(.pool == "linux" or .pool == "linux-nix")]
+        | if (map(.total_slots) | add // 0) == 0 then (map(.queued_jobs) | add // 0) else 0 end' <<<"$pools")
       aws cloudwatch put-metric-data --region us-west-2 --namespace daveey-caos \
-        --metric-name WaitingJobs --unit Count --value "$waiting"
+        --metric-data "MetricName=WaitingJobs,Unit=Count,Value=$waiting" \
+        "MetricName=WaitingWithoutMachine,Unit=Count,Value=$alone"
     '';
   };
 }
