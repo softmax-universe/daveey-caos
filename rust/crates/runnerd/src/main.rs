@@ -1425,28 +1425,35 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    /// Marks the argument that tells `fake_engine` where its state is.
+    const FAKE_ENGINE_DIR: &str = "fake-engine-dir=";
+
+    /// Stands in for the container engine, as the unit-test sandbox has no
+    /// shell: the test below runs this test binary as `docker_bin`. It fails
+    /// while a `down` file exists, and does nothing in an ordinary test run.
+    #[test]
+    fn fake_engine() {
+        let Some(dir) = std::env::args()
+            .find_map(|a| a.strip_prefix(FAKE_ENGINE_DIR).map(std::path::PathBuf::from))
+        else {
+            return;
+        };
+        if dir.join("down").exists() {
+            eprintln!("engine unavailable");
+            std::process::exit(1);
+        }
+        println!("\n{SOCKET_GRANT_ENV}=1");
+        println!("{SYS_ADMIN_GRANT_ENV}=1");
+        println!("{DEVICE_GRANT_ENV}=/dev/fuse");
+        println!("{VOLUME_GRANT_ENV}=/nix");
+    }
+
     #[test]
     fn a_failed_inspect_is_retried_and_a_successful_one_memoized() {
         let dir = std::env::temp_dir().join(format!("runnerd-grants-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // A fake engine, run as `/bin/sh <script>` so no fresh file is exec'd. It
-        // fails every verb while `down` exists.
         let down = dir.join("down");
-        let script = dir.join("engine");
-        std::fs::write(
-            &script,
-            format!(
-                "if [ -e '{}' ]; then echo 'engine unavailable' >&2; exit 1; fi\n\
-                 echo {SOCKET_GRANT_ENV}=1\n\
-                 echo {SYS_ADMIN_GRANT_ENV}=1\n\
-                 echo {DEVICE_GRANT_ENV}=/dev/fuse\n\
-                 echo {VOLUME_GRANT_ENV}=/nix\n",
-                down.display()
-            ),
-        )
-        .unwrap();
         let config = Config {
             server_url: String::new(),
             worker_redis_addr: None,
@@ -1455,8 +1462,19 @@ mod tests {
             volumes: false,
             slots: 1,
             network: String::new(),
-            docker_bin: "/bin/sh".to_string(),
-            docker_args: vec![script.to_str().unwrap().to_string()],
+            docker_bin: std::env::current_exe()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string(),
+            // The engine verbs that follow `--` are filters matching no test.
+            docker_args: vec![
+                "--exact".to_string(),
+                "tests::fake_engine".to_string(),
+                "--nocapture".to_string(),
+                "--".to_string(),
+                format!("{FAKE_ENGINE_DIR}{}", dir.display()),
+            ],
             socket: None,
             grants: Mutex::new(HashMap::new()),
             old_images: Mutex::new(HashSet::new()),
@@ -1474,6 +1492,10 @@ mod tests {
         );
 
         std::fs::write(&down, "").unwrap();
+        assert!(matches!(
+            inspect_image(&config, "image"),
+            Inspection::CouldNotInspect(why) if why.contains("engine unavailable")
+        ));
         assert_eq!(granted(), nothing);
         std::fs::remove_file(&down).unwrap();
         assert_eq!(granted(), declared);
