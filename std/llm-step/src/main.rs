@@ -3116,6 +3116,13 @@ fn wait_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Result<b
             return Ok(true);
         }
     };
+    // Retried here when the head has moved, which the child's own report does.
+    // Going back to `resume` instead would evaluate the tool's path again, and
+    // in the callback of that evaluation the server refuses it as a run cycle.
+    loop {
+    if state.session()?.tool(&call.id)?.is_some() {
+        return Ok(true);
+    }
     let Some(child) = state.session()?.child(&child_id)? else {
         site.fail(state, &format!("unknown subagent {child_id}"))?;
         return Ok(true);
@@ -3142,10 +3149,11 @@ fn wait_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Result<b
             record: started.clone(),
         },
     )? {
-        progress::TryAppend::HeadChanged(_) => Ok(true),
+        progress::TryAppend::HeadChanged(_) => continue,
         progress::TryAppend::Appended(_) => {
-            dispatch_wait_started(state, site.request, call, &started)
+            return dispatch_wait_started(state, site.request, call, &started);
         }
+    }
     }
 }
 
