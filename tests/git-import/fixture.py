@@ -278,6 +278,25 @@ def main():
                     raw = response.read()
                 assert hashlib.sha1(raw).hexdigest() == oid
         try:
+            # Servers of different builds share one repository, so starting on
+            # one that exists must write neither its config nor its hooks.
+            existing = root / "existing.git"
+            run("git", "init", "--bare", "-q", str(existing))
+            for key, value in [("caos.custom", "kept"), ("gc.auto", "17"), ("receive.unpackLimit", "1")]:
+                run("git", "--git-dir", str(existing), "config", key, value)
+            (existing / "hooks").mkdir(exist_ok=True)
+            existing_hook = existing / "hooks/pre-receive"
+            existing_hook.write_text("#!/bin/sh\nexit 0\n")
+            existing_hook.chmod(0o750)
+            stored = run("git", "--git-dir", str(existing), "hash-object", "-w", "--stdin", input=b"stored\n")
+            before = config_and_hooks(existing)
+            server = start(existing)
+            assert object_request(stored) == b"blob 7\0stored\n"
+            stop(server); server = None
+            after = config_and_hooks(existing)
+            changed = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
+            assert not changed, f"server start-up changed an existing repository: {changed}"
+
             server = start()
             # Warm the live ODB before fetching a newly packed closure.
             try:
