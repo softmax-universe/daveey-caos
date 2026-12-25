@@ -3818,15 +3818,33 @@ fn pending_owner(state: &str) -> Option<&str> {
     state.strip_prefix("pending ")
 }
 
-/// Whether `owner` is ANOTHER server that is alive now. This process's own
-/// tickets are [`live_tickets`]'s business, not the lease's.
-fn peer_alive(config: &Config, owner: &str) -> bool {
-    !owner.is_empty()
-        && owner != server_instance()
-        && matches!(
-            cache_get(&config.redis_addr, &lease_key(owner)),
-            Ok(Some(_))
-        )
+/// What a pending ticket's owner is, as ANOTHER server.
+#[derive(Debug, PartialEq, Eq)]
+enum Peer {
+    /// Its lease is current.
+    Alive,
+    /// No peer holds the ticket: redis answered that there is no lease, or the
+    /// owner is nobody or this process.
+    Gone,
+    /// The lease could not be read, which says nothing about the owner: it may
+    /// be running the work, so nothing may report or replace its ticket.
+    Unknown,
+}
+
+/// This process's own tickets are [`live_tickets`]'s business, not the lease's.
+fn peer_of(config: &Config, owner: &str) -> Peer {
+    if owner.is_empty() || owner == server_instance() {
+        return Peer::Gone;
+    }
+    let key = lease_key(owner);
+    match cache_get(&config.redis_addr, &key) {
+        Ok(Some(_)) => Peer::Alive,
+        Ok(None) => Peer::Gone,
+        Err(e) => {
+            eprintln!("ticket lease {key}: cannot read it: {e}");
+            Peer::Unknown
+        }
+    }
 }
 
 fn ticket_key(config: &Config, ticket: &str) -> String {
