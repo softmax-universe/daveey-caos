@@ -116,7 +116,7 @@ func read(repository, reference string, deadline int64, n int) {
 	base := fmt.Sprintf("/repos/%s/%s/commits/%s", owner, repo, reference)
 	batch := w.Check(json.Marshal([]map[string]any{
 		{"op": "api", "method": "GET", "path": base + "/check-runs?per_page=100"},
-		{"op": "api", "method": "GET", "path": base + "/status"},
+		{"op": "api", "method": "GET", "path": base + "/status?per_page=100"},
 	}))
 	id := arg("request-id")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch="+string(batch),
@@ -200,11 +200,23 @@ func checkStage() {
 		s, _ := raw.(map[string]any)
 		checks = append(checks, check{str(s["context"]), str(s["state"]), statusStanding(str(s["state"])), str(s["target_url"])})
 	}
+	// Only one page of each list is read. A list GitHub cut off is a check of
+	// its own standing, so that it can never read as passing.
+	for _, list := range []struct {
+		body      map[string]any
+		key, what string
+	}{{runs, "check_runs", "check runs"}, {status, "statuses", "commit statuses"}} {
+		total, _ := list.body["total_count"].(float64)
+		if n := len(asList(list.body[list.key])); int(total) > n {
+			checks = append(checks, check{fmt.Sprintf("GitHub returned %d of %d %s", n, int(total), list.what), "incomplete", "incomplete", ""})
+		}
+	}
 	named := map[string][]string{}
 	for _, c := range checks {
 		named[c.standing] = append(named[c.standing], c.name)
 	}
-	settled := len(named["failing"]) > 0 || len(named["pending"]) == 0
+	// Reading again does not shorten a list, so a cut-off one ends a wait.
+	settled := len(named["failing"]) > 0 || len(named["incomplete"]) > 0 || len(named["pending"]) == 0
 	deadline := w.Check(strconv.ParseInt(arg("deadline"), 10, 64))
 	if !settled && time.Now().Unix() < deadline {
 		time.Sleep(min(poll, time.Until(time.Unix(deadline, 0))))
@@ -222,6 +234,14 @@ func checkStage() {
 		if len(named["pending"]) > 0 {
 			summary += "; pending: " + strings.Join(named["pending"], ", ")
 		}
+		if len(named["incomplete"]) > 0 {
+			summary += "; incomplete: " + strings.Join(named["incomplete"], ", ")
+		}
+	case len(named["incomplete"]) > 0:
+		summary = "INCOMPLETE, not a pass: " + strings.Join(named["incomplete"], ", ")
+		if len(named["pending"]) > 0 {
+			summary += "; pending: " + strings.Join(named["pending"], ", ")
+		}
 	case len(named["pending"]) > 0:
 		summary = fmt.Sprintf("pending: %s (%d passing)", strings.Join(named["pending"], ", "), len(named["passing"]))
 	default:
@@ -233,7 +253,7 @@ func checkStage() {
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "checks: %s\nrepository %s  branch %s  head %s\n", summary, arg("repository"), arg("reference"), head)
-	order := map[string]int{"failing": 0, "pending": 1, "passing": 2}
+	order := map[string]int{"failing": 0, "incomplete": 1, "pending": 2, "passing": 3}
 	sort.SliceStable(checks, func(i, j int) bool { return order[checks[i].standing] < order[checks[j].standing] })
 	for _, c := range checks {
 		fmt.Fprintf(&out, "%-16s %s", c.state, c.name)

@@ -43,6 +43,13 @@ const (
 	fail = `{"name":"build","status":"completed","conclusion":"failure","html_url":"https://ci.example/1"}`
 )
 
+// cut is ci(pass, ...) where the second layer's lists claim more entries than
+// they hold.
+func cut(runs string, runTotal, statusTotal int) string {
+	one := `{"op":"api","ok":true,"status":200,"body":{"total_count":%d,"check_runs":[%s]}},{"op":"api","ok":true,"status":200,"body":{"total_count":%d,"statuses":[]}}`
+	return "[" + fmt.Sprintf(one, 1, pass, 0) + "," + fmt.Sprintf(one, runTotal, runs, statusTotal) + "]"
+}
+
 type testCase struct {
 	name   string
 	stage  string
@@ -67,6 +74,19 @@ var cases = []testCase{
 		says: []string{"01-a  a  PR #7  checks: 1 passing", "02-b  b  PR #8  checks: FAILING: build",
 			"refused; nothing was merged: CI is not passing on 02-b (PR #8): FAILING: build",
 			"\n02-b  PR #8\n", "failure          build  https://ci.example/1"},
+	},
+	{
+		name: "cut-off check runs refuse everything", stage: "verdict", state: state(nil), answer: cut(pass, 101, 0), failed: true,
+		says: []string{"refused; nothing was merged: CI is not passing on 02-b (PR #8): INCOMPLETE, not a pass: GitHub returned 1 of 101 check runs",
+			"\n02-b  PR #8\n"},
+	},
+	{
+		name: "cut-off commit statuses refuse everything", stage: "verdict", state: state(nil), answer: cut(pass, 1, 31), failed: true,
+		says: []string{"refused; nothing was merged: CI is not passing on 02-b (PR #8): INCOMPLETE, not a pass: GitHub returned 0 of 31 commit statuses"},
+	},
+	{
+		name: "a failure in a cut-off list is still failing", stage: "verdict", state: state(nil), answer: cut(fail, 2, 0), failed: true,
+		says: []string{"CI is not passing on 02-b (PR #8): FAILING: build; incomplete: GitHub returned 1 of 2 check runs"},
 	},
 	{
 		name: "a dry run titles each squash", stage: "verdict", state: state(map[string]any{"dry_run": true}), answer: ci(pass, pass),

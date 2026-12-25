@@ -428,11 +428,12 @@ run_tool(path="caos-std/stack-sync", arguments={"root": "sources/<repo>"})
 - Before anything merges it refuses unless every selected layer has an open
   PR whose head is the layer's commit (run `stack-sync` and `stack-publish`
   first) and CI on each of those heads is passing. A failing or unfinished
-  check refuses the whole merge, and the refusal lists every check of the
+  check, or a list of checks GitHub cut off at one page of 100
+  (`INCOMPLETE`), refuses the whole merge, and the refusal lists every check of the
   layers that are not passing; `force=true` merges anyway. `dry-run=true`
   reads the PRs and checks and says what it would do. `wait-for-ci-min=20`
   first waits up to 20 minutes for unfinished CI, ending as soon as a check
-  fails or none is pending.
+  fails, a list is cut off or none is pending.
 - Each PR is merged with GitHub's asynchronous merge, after GitHub has
   pointed it at the trunk, which it does itself for a linked stack once the
   PR below merges. A failure stops it there: the layers below are merged, the
@@ -445,7 +446,7 @@ run_tool(path="caos-std/stack-sync", arguments={"root": "sources/<repo>"})
 
 GitHub has no long poll for checks, so waiting is polling, and the tools do
 it for you. `wait-min=<minutes>` makes `ci-status` read again
-every 15 seconds until a check fails or none is pending, then print as usual;
+every 15 seconds until a check fails, a list is cut off or none is pending, then print as usual;
 if the time runs out first it says it is still pending. Run it with `start`
 and pick it up with `result`, so the wait does not hold up other work:
 
