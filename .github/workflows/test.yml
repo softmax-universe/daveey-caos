@@ -115,7 +115,7 @@ jobs:
           git ls-files '*.go' | while read -r f; do
             case "$f" in
               # The modules, vetted above.
-              std/go/prelude/* | prod/* | integrations/delta/connector/*) continue ;;
+              std/go/prelude/* | prod/watchdog/* | prod/caosd/deploy/* | integrations/delta/connector/*) continue ;;
               # A multi-package fixture of tests/go-build, not a lone file.
               tests/go-build/multi/*) continue ;;
               # Fails `go vet` (non-constant format strings).
