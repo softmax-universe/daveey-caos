@@ -397,6 +397,11 @@ owner in place of `CAOS_EVICT_AFTER_IDLE_SECS`, cut to
 `CAOS_EVICT_AFTER_IDLE_MAX_SECS` (default 3600): the image knows its restart
 cost, and the server decides how long a waiting job may be kept from a slot.
 
+With `CAOS_OWNER_IDLE_MAX_SECS` set, the sweep also evicts an owner that has been idle
+that long, or for its image's own idle period if that is longer, though no job waits.
+Unset or 0 is never. It is for runner machines that come and go: a worker whose image
+has a `caos` from before the leave signal would otherwise keep its machine for good.
+
 ## Opt-in and limits
 
 Declared by the image, read by the runner from its own environment:

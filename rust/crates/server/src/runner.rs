@@ -165,6 +165,12 @@ fn empty_host_pool_expired(st: &State, job: &Job, now: Instant, grace: Duration)
 
 const MAX_RUNNING_VAR: &str = "CAOS_MAX_RUNNING_PER_KEY";
 const MAX_WAITING_VAR: &str = "CAOS_MAX_WAITING_PER_KEY";
+/// After how many idle seconds an owner is told to leave though no job waits for
+/// its slot; unset or 0 is never. For runner machines that come and go: a machine
+/// that wants to leave tells its workers to end, but the `caos` in an older image does
+/// not know that signal, and such a worker would hold its machine for good. Only the
+/// server can end an idle one without the risk that a job is just on its way to it.
+const OWNER_IDLE_MAX_VAR: &str = "CAOS_OWNER_IDLE_MAX_SECS";
 
 /// A limit from the environment; unset or 0 is no limit. Anything else that is
 /// not a number is an error: a mistyped limit must not read as "none".
@@ -176,6 +182,7 @@ fn limit_from_env(name: &str) -> Result<Option<usize>, String> {
 /// Read the limits per key once at startup, so that a mistyped one stops the
 /// server there instead of failing every request that needs [`state`].
 pub(crate) fn check_limits() -> Result<(), String> {
+    limit_from_env(OWNER_IDLE_MAX_VAR)?;
     limit_from_env(MAX_RUNNING_VAR)?;
     limit_from_env(MAX_WAITING_VAR)?;
     Ok(())
@@ -553,6 +560,8 @@ struct State {
     /// it ([`evict_after_idle`] in the server; zero in a `State::default()`,
     /// which unit tests use to evict at once).
     evict_after_idle: Duration,
+    /// [`OWNER_IDLE_MAX_VAR`].
+    owner_idle_max: Option<Duration>,
     /// Dynamically observed `pool_oid("host://<profile>")` → `"host://<profile>"`.
     known_host_oids: HashMap<String, String>,
     /// Short 1-for-1 turnaround tokens `(pool, expires_at)` bridging 0.5–2.5s
@@ -826,6 +835,9 @@ fn state() -> &'static Mutex<State> {
             evict_after_idle: evict_after_idle(),
             max_running: limit_from_env(MAX_RUNNING_VAR).expect("checked at startup"),
             max_waiting: limit_from_env(MAX_WAITING_VAR).expect("checked at startup"),
+            owner_idle_max: limit_from_env(OWNER_IDLE_MAX_VAR)
+                .expect("checked at startup")
+                .map(|secs| Duration::from_secs(secs as u64)),
             ..State::default()
         })
     })
@@ -2037,6 +2049,7 @@ fn spawn_sweeper() {
             sweep(&mut st, Instant::now());
             sweep_silent(&mut st, Instant::now());
             evict_idle_owners(&mut st);
+            evict_long_idle_owners(&mut st, Instant::now());
         });
     });
 }
@@ -2377,6 +2390,39 @@ fn evict_idle_owners(st: &mut State) {
             "caos-server: evicting idle owner {tenure} (key {}) for waiting job {}",
             owner_key(st, &tenure),
             st.jobs[&id].arg_tree
+        );
+        release_owner(st, &tenure);
+        let _ = poll.reply.send(PollReply::Exit);
+    }
+}
+
+/// Evict every parked owner that has been idle for [`State::owner_idle_max`], or for its
+/// image's own idle period if that is longer. No job is needed for it.
+fn evict_long_idle_owners(st: &mut State, now: Instant) {
+    let Some(max) = st.owner_idle_max else {
+        return;
+    };
+    let long_idle = |tenure: &String| {
+        st.owners.get(tenure).is_some_and(|owner| {
+            let max = owner.evict_after_idle.map_or(max, |own| own.max(max));
+            owner
+                .idle_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= max)
+        })
+    };
+    let found: Vec<u64> = st
+        .parked
+        .iter()
+        .filter(|p| now < p.matchable_until && p.tenure.as_ref().is_some_and(long_idle))
+        .map(|p| p.id)
+        .collect();
+    for id in found {
+        let position = st.parked.iter().position(|p| p.id == id);
+        let poll = (st.parked).remove(position.expect("poll present under lock"));
+        let tenure = poll.tenure.expect("an owner's poll");
+        eprintln!(
+            "caos-server: evicting owner {tenure} (key {}), idle for too long",
+            owner_key(st, &tenure)
         );
         release_owner(st, &tenure);
         let _ = poll.reply.send(PollReply::Exit);
@@ -4266,6 +4312,37 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
         assert!(st.owners.is_empty() && st.by_key.is_empty());
         assert!(st.jobs[&other].kicked);
+    }
+
+    /// With a longest idle time an owner leaves though nothing waits, later if its
+    /// image asks for longer; without one, never.
+    #[test]
+    fn a_long_idle_owner_leaves_though_nothing_waits() {
+        for (max, own, kept, gone) in [
+            (Some(600), None, 599, Some(601)),
+            (Some(600), Some(900), 899, Some(901)),
+            (Some(600), Some(30), 599, Some(601)),
+            (None, None, 1_000_000, None),
+        ] {
+            let mut st = keeping_state();
+            st.owner_idle_max = max.map(Duration::from_secs);
+            let first = park_generic(&mut st);
+            let (j1, _r1) = submit(&mut st, keyed("a"), "one");
+            let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+            st.jobs.remove(&j1);
+            settle_owner_idle(&mut st, &tenure, true, own.map(Duration::from_secs));
+            let (parked, rx) = owner_polls(&mut st, &tenure);
+            assert!(parked);
+            idle_for(&mut st, &tenure, Duration::from_secs(kept));
+            evict_long_idle_owners(&mut st, Instant::now());
+            assert!(rx.try_recv().is_err(), "left after {kept} s");
+            if let Some(gone) = gone {
+                idle_for(&mut st, &tenure, Duration::from_secs(gone));
+                evict_long_idle_owners(&mut st, Instant::now());
+                assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+                assert!(st.owners.is_empty() && st.by_key.is_empty() && st.parked.is_empty());
+            }
+        }
     }
 
     /// An image's own idle period replaces the server's for its owner: here
