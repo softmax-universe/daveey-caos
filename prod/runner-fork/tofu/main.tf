@@ -1,5 +1,5 @@
 # The runner machines of the fork's own server, daveey-caos: an auto-scaling group of
-# container runners and one of a single Wasm coglet runner. The server itself is made
+# container runners and one of Wasm coglet runners. The server itself is made
 # by prod/caosd-fork/create.sh and only looked up here. README.md says how to use this.
 #
 # Modelled on production's, metta devops/tf/caos/runner.tf.
@@ -57,13 +57,13 @@ variable "runner_instance_type" {
   default     = "m7i.4xlarge"
 }
 
-variable "coglet_runner_count" {
-  description = "0 or 1. One name and secret id is one runtime, so never more (prod/coglet-runner)."
+variable "coglet_runner_max" {
+  description = "0 for none. Otherwise there is always one, and up to this many. Fewer than runtimes (prod/coglet-runner)."
   type        = number
   default     = 0
   validation {
-    condition     = contains([0, 1], var.coglet_runner_count)
-    error_message = "A second coglet runner needs a name, a secret id and a group of its own."
+    condition     = contains([0, 1, 2, 3, 4], var.coglet_runner_max)
+    error_message = "At most 4 coglet runners."
   }
 }
 
@@ -127,8 +127,8 @@ resource "aws_secretsmanager_secret" "coglet_runner" {
   for_each = {
     ticket       = "Iroh ticket (caos://...) to daveey-caos's server."
     token        = "What daveey-caos's server asks its runners for (CAOS_RUNNER_TOKEN)."
-    runtime-id   = "The runtime's secret id. Who has it can read and change its coglets."
-    cogora-token = "COGORA_TOKEN of the runtime."
+    runtime-ids  = "A line '<name> <secret id>' for each runtime. Who has an id can read and change its coglets."
+    cogora-login = "Lines COGORA_TOKEN=, CF_ACCESS_CLIENT_ID= and CF_ACCESS_CLIENT_SECRET= of the runtimes."
   }
   name        = "daveey-caos/coglet-runner/${each.key}"
   description = each.value
@@ -157,7 +157,7 @@ resource "aws_ssm_parameter" "deployed_revision" {
 
 resource "aws_ssm_parameter" "cogorad_release" {
   name        = "/daveey-caos/cogorad-release"
-  description = "'<cogora commit> <sha256 of the binary>' that the coglet runner runs."
+  description = "'<cogora commit> <sha256 of the binary>' that the coglet runners run."
   type        = "String"
   value       = "unset"
   lifecycle { ignore_changes = [value] }
@@ -180,10 +180,12 @@ locals {
     runner = {
       secrets    = [for s in aws_secretsmanager_secret.runner_ticket : s.arn]
       parameters = [aws_ssm_parameter.deployed_revision.arn]
+      tag        = "caos-leaving"
     }
     coglet-runner = {
       secrets    = [for s in aws_secretsmanager_secret.coglet_runner : s.arn]
       parameters = [aws_ssm_parameter.deployed_revision.arn, aws_ssm_parameter.cogorad_release.arn]
+      tag        = "caos-coglets"
     }
   }
 }
@@ -229,29 +231,24 @@ data "aws_iam_policy_document" "machine" {
     actions   = ["autoscaling:TerminateInstanceInAutoScalingGroup"]
     resources = ["arn:aws:autoscaling:${local.region}:${local.account}:autoScalingGroup:*:autoScalingGroupName/daveey-caos-${each.key}"]
   }
-  # The mark of a runner that finishes its jobs before it leaves (prod/runner-fork).
-  dynamic "statement" {
-    for_each = each.key == "runner" ? [1] : []
-    content {
-      actions   = ["ec2:DescribeInstances"]
-      resources = ["*"]
-    }
+  # The machines of a group see each other, and mark themselves: a container runner that
+  # is about to leave (prod/runner-fork), a coglet runner that is ready (prod/coglet-runner).
+  statement {
+    actions   = ["ec2:DescribeInstances"]
+    resources = ["*"]
   }
-  dynamic "statement" {
-    for_each = each.key == "runner" ? [1] : []
-    content {
-      actions   = ["ec2:CreateTags", "ec2:DeleteTags"]
-      resources = ["arn:aws:ec2:${local.region}:${local.account}:instance/*"]
-      condition {
-        test     = "StringEquals"
-        variable = "aws:ResourceTag/aws:autoscaling:groupName"
-        values   = ["daveey-caos-runner"]
-      }
-      condition {
-        test     = "ForAllValues:StringEquals"
-        variable = "aws:TagKeys"
-        values   = ["caos-leaving"]
-      }
+  statement {
+    actions   = ["ec2:CreateTags", "ec2:DeleteTags"]
+    resources = ["arn:aws:ec2:${local.region}:${local.account}:instance/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/aws:autoscaling:groupName"
+      values   = ["daveey-caos-${each.key}"]
+    }
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "aws:TagKeys"
+      values   = [each.value.tag]
     }
   }
 }
@@ -345,7 +342,7 @@ locals {
   # waits for it would deadlock. The role has none of this, so it runs once.
   #
   # Production's has no `caos-give-up`. With it a container runner that cannot join is not
-  # paid for longer than an hour; while jobs wait, the alarm asks for another. The
+  # paid for longer than an hour; while jobs wait, the alarm asks for another. A
   # coglet runner is replaced instead, because its group must have one.
   boot = { for kind, role in { runner = "runner-fork", coglet-runner = "coglet-runner-fork" } : kind => <<-EOT
     { config, modulesPath, pkgs, ... }:
@@ -507,18 +504,43 @@ resource "aws_cloudwatch_metric_alarm" "waiting" {
   alarm_actions       = [aws_autoscaling_policy.more.arn]
 }
 
-# It replaces a dead machine and does nothing else. The new one has the same name and
-# secret id and finds its coglets in Chaos.
+# The machines share a fixed set of runtimes out among them (prod/coglet-runner), so one
+# more takes runtimes over from the others, and a new one in place of a dead one finds
+# their coglets in Chaos.
 resource "aws_autoscaling_group" "coglet_runner" {
   name                = "daveey-caos-coglet-runner"
-  min_size            = var.coglet_runner_count
-  max_size            = var.coglet_runner_count
-  desired_capacity    = var.coglet_runner_count
+  min_size            = min(1, var.coglet_runner_max)
+  max_size            = var.coglet_runner_max
   vpc_zone_identifier = [data.aws_subnet.server.id]
-  enabled_metrics     = ["GroupInServiceInstances"]
+
+  # The last one that joined leaves first: that moves the fewest runtimes.
+  termination_policies = ["NewestInstance"]
+  suspended_processes  = ["AZRebalance"]
+
+  # Setting itself up keeps a new machine busy, which says nothing about the coglets.
+  default_instance_warmup = 900
+
+  enabled_metrics = ["GroupInServiceInstances", "GroupDesiredCapacity"]
 
   launch_template {
     id      = aws_launch_template.machine["coglet-runner"].id
     version = "$Latest"
+  }
+
+  # The policy below changes it.
+  lifecycle { ignore_changes = [desired_capacity] }
+}
+
+# Low, because a coglet whose step takes longer than 2 s is faulted: a full machine
+# breaks coglets and does not only slow them.
+resource "aws_autoscaling_policy" "coglet_cpu" {
+  name                   = "cpu"
+  autoscaling_group_name = aws_autoscaling_group.coglet_runner.name
+  policy_type            = "TargetTrackingScaling"
+  target_tracking_configuration {
+    target_value = 50
+    predefined_metric_specification {
+      predefined_metric_type = "ASGAverageCPUUtilization"
+    }
   }
 }
