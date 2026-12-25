@@ -5,9 +5,10 @@
 //! which is the point: work runs once, so its record describes that run, and a
 //! later invocation that reuses the work reads the record the run left behind.
 //!
-//! **Nothing here may fail a run.** Every append is best-effort and warns on
-//! failure — the reliability principle ("die when unexpected things happen")
-//! is about the work, and a lost trace event is not a reason to lose the work.
+//! **Nothing here may fail or stall a run.** Every append is best-effort, is
+//! written by a thread of its own ([`writer`]) and warns on failure — the
+//! reliability principle ("die when unexpected things happen") is about the
+//! work, and a lost trace event is not a reason to lose the work.
 //!
 //! Three things follow from choosing a LIST over a rewritten blob:
 //!
