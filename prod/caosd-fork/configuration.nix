@@ -45,6 +45,18 @@ let
   '';
   # Made here once and kept with the stack's state. `CAOS_RUNNER_TOKEN=…`, one line.
   tokenFile = "/data/caos/runner-token.env";
+  # The server's endpoints reach their relay, which runs here, by the public address
+  # in the tickets. Out through the gateway and back in, all that a runner gets by
+  # way of the relay would be paid for twice more.
+  selfChain = "CAOS-SELF";
+  selfRemove = ''
+    iptables -w -t nat -D OUTPUT -j ${selfChain} 2>/dev/null || true
+    iptables -w -t nat -D PREROUTING -i docker0 -j ${selfChain} 2>/dev/null || true
+    iptables -w -t nat -D PREROUTING -i br-+ -j ${selfChain} 2>/dev/null || true
+    iptables -w -t nat -F ${selfChain} 2>/dev/null || true
+    iptables -w -t nat -X ${selfChain} 2>/dev/null || true
+  '';
+  self = "-d ${config.caos.advertiseAddress}/32";
 in
 {
   imports = [
@@ -57,6 +69,20 @@ in
   caos.datadog.enable = false;
 
   nix.settings.substituters = lib.mkForce [ "https://cache.nixos.org" ];
+
+  # What this machine and its containers send to its public address stays here.
+  networking.firewall = {
+    extraCommands = ''
+      ${selfRemove}
+      iptables -w -t nat -N ${selfChain}
+      iptables -w -t nat -A ${selfChain} ${self} -p tcp --dport ${toString config.caos.relay.port} -j REDIRECT
+      iptables -w -t nat -A ${selfChain} ${self} -p udp --dport ${toString config.caos.irohPort} -j REDIRECT
+      iptables -w -t nat -I OUTPUT 1 -j ${selfChain}
+      iptables -w -t nat -I PREROUTING 1 -i docker0 -j ${selfChain}
+      iptables -w -t nat -I PREROUTING 1 -i br-+ -j ${selfChain}
+    '';
+    extraStopCommands = selfRemove;
+  };
 
   # The `server` runner ticket reaches the job queue, and Cogora has one too. Only
   # who also has this token is handed jobs, with the secrets in them. Runners on
