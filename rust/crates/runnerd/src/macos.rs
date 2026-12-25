@@ -118,6 +118,8 @@ mod imp {
 
     pub(crate) use crate::{git_blob_oid, sha1_hex};
 
+    // Read only by `darwin`, which the Linux test build leaves out.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) const ENV_CONTROL_SOCKET: &str = "CAOS_MACOS_CONTROL_SOCKET";
     pub(crate) const ENV_PAUSED_PROFILES: &str = "CAOS_MACOS_PAUSED_PROFILES";
     pub(crate) const ENV_START_PAUSED: &str = "CAOS_MACOS_START_PAUSED";
@@ -132,6 +134,8 @@ mod imp {
     /// Both requeue variants post `requeue` to the server; only `RequeueShutdown`
     /// ends the slot thread. `RequeuePaused` keeps it alive so the slot parks on
     /// the pause `Condvar` and resumes with full capacity.
+    // Used only by `darwin`, which the Linux test build leaves out.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum RegisterOutcome {
         Registered,
@@ -602,6 +606,8 @@ mod imp {
         Ok(out)
     }
 
+    // Called only by `darwin`, which the Linux test build leaves out.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn validate_roots_disjoint(
         work_root: &Path,
         cache_root: &Path,
@@ -818,10 +824,10 @@ mod imp {
         padded.resize(padded.len() + pad_zeros, 0);
         padded.extend_from_slice(&bit_len.to_be_bytes());
 
-        for block in padded.chunks_exact(64) {
+        for block in padded.as_chunks::<64>().0 {
             let mut w = [0u32; 64];
-            for (i, word) in block.chunks_exact(4).enumerate() {
-                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+                w[i] = u32::from_be_bytes(*word);
             }
             for i in 16..64 {
                 let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -999,6 +1005,8 @@ mod imp {
         Ok(entries)
     }
 
+    // The messages are read only by `darwin`, which the Linux test build leaves out.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[derive(Debug)]
     pub(crate) enum HostAuthError {
         Fetch(String),
@@ -1006,6 +1014,8 @@ mod imp {
     }
 
     impl HostAuthError {
+        // Called only by `darwin`, which the Linux test build leaves out.
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
         pub(crate) fn message(&self) -> &str {
             match self {
                 Self::Fetch(m) | Self::Rejected(m) => m,
@@ -4741,7 +4751,7 @@ mod tests {
             ],
         );
         let mut v1_msg = Vec::new();
-        v1_msg.extend_from_slice(b"caos-host-auth-v1\0host://darwin-arm64/macbook\01800000120\0");
+        v1_msg.extend_from_slice(b"caos-host-auth-v1\0host://darwin-arm64/macbook\x001800000120\0");
         v1_msg.extend_from_slice(&unsigned_body);
         let v1_sig = hex_of(&hmac_sha256(&key, &v1_msg));
         let auth_oid = put_blob(&mut store, format!("v1:{dl}:{v1_sig}").as_bytes());
@@ -4797,7 +4807,7 @@ mod tests {
             .as_bytes(),
         );
         cmd1_msg.extend_from_slice(cmd_bytes);
-        cmd1_msg.extend_from_slice(b"\00:");
+        cmd1_msg.extend_from_slice(b"\x000:");
         let cmd1_sig = hex_of(&hmac_sha256(&iphone_key, &cmd1_msg));
         let cmd1_auth_oid = put_blob(
             &mut store,
