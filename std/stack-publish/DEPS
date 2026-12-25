@@ -1,6 +1,8 @@
-# What this entry builds from (format `<path> <name>`): the Go worker image,
-# which carries git for the ancestry check, and its neighbour std/github, the
-# one image the github-token is granted to, which every remote action goes
-# through (design/tool-contract.md, "One grant").
-../go go
+# What this entry builds from (format `<path> <name>`): the compiled Go worker
+# on std/go-runtime, which carries git for the ancestry check, and its
+# neighbour std/github, the one image the github-token is granted to, which
+# every remote action goes through (design/tool-contract.md, "One grant").
+../go-build go-build
+../image-with-worker image-with-worker
+../go-runtime go-runtime
 ../github github

@@ -1,3 +1,5 @@
-# This tool's worker image: the program runs on std/go, whose image carries the
-# CA bundle an HTTPS client needs (format `<path> <name>`).
-../go go
+# This tool's worker image: the compiled program runs on std/go-runtime, whose
+# image carries git and the CA bundle an HTTPS client needs (format `<path> <name>`).
+../go-build go-build
+../image-with-worker image-with-worker
+../go-runtime go-runtime
