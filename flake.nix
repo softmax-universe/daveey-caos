@@ -1636,6 +1636,7 @@ sandbox = false''
                 -e "CAOS_RUNNER_SOCKET=$engine_socket" \
                 -e CAOS_RUNNER_TOKEN="''${CAOS_RUNNER_TOKEN:-}" \
                 -e CAOS_PENDING_TIMEOUT_SECS="''${CAOS_PENDING_TIMEOUT_SECS:-900}" \
+                -e CAOS_KNOWN_HOST_PROFILES="''${CAOS_KNOWN_HOST_PROFILES:-}" \
                 caos-stack:latest >/dev/null
 
               # WAIT FOR THE READY FILE, not for :9090. The server answering is
@@ -2101,7 +2102,7 @@ sandbox = false''
       };
 
       # Compute for the fork's own server, in two auto-scaling groups
-      # (prod/runner-fork/tofu): container runners and one Wasm coglet runner.
+      # (prod/runner-fork/tofu): container runners and Wasm coglet runners.
       nixosConfigurations.runner-fork = nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
         modules = [
@@ -2123,7 +2124,8 @@ sandbox = false''
           {
             networking.hostName = "coglet-runner-fork";
             caos.cogletRunner = {
-              name = "ec2";
+              # Each needs a line in the secret `runtime-ids` and `cogorad add-runtime`.
+              names = map (i: "ec2-${toString i}") (nixpkgs.lib.range 1 8);
               cogora = "wss://cogora.nexus.softmax.com";
               secretPrefix = "daveey-caos/coglet-runner";
               releaseParameter = "/daveey-caos/cogorad-release";
