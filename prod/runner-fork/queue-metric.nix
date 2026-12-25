@@ -27,8 +27,20 @@
     };
     script = ''
       set -euo pipefail
-      waiting=$(curl -sf --max-time 10 http://127.0.0.1:9090/runner/pools \
-        | jq '[.pools[] | select(.pool == "linux" and .idle_slots == 0) | .queued_jobs] | add // 0')
+      # A server that is still starting is no error: a unit that fails while the host
+      # switches fails the whole deploy. Refused, timed out, empty answer, reset.
+      pools=$(curl -sf --max-time 10 http://127.0.0.1:9090/runner/pools) || {
+        status=$?
+        case "$status" in
+          7 | 28 | 52 | 56)
+            echo "the server does not answer (curl $status): nothing to report"
+            exit 0
+            ;;
+        esac
+        echo "asking for the queue failed (curl $status)" >&2
+        exit "$status"
+      }
+      waiting=$(jq '[.pools[] | select(.pool == "linux" and .idle_slots == 0) | .queued_jobs] | add // 0' <<<"$pools")
       aws cloudwatch put-metric-data --region us-west-2 --namespace daveey-caos \
         --metric-name WaitingJobs --unit Count --value "$waiting"
     '';
