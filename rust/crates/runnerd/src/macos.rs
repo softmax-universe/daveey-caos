@@ -134,6 +134,8 @@ mod imp {
     /// Both requeue variants post `requeue` to the server; only `RequeueShutdown`
     /// ends the slot thread. `RequeuePaused` keeps it alive so the slot parks on
     /// the pause `Condvar` and resumes with full capacity.
+    // Used only by `darwin`, which the Linux test build leaves out.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum RegisterOutcome {
         Registered,
