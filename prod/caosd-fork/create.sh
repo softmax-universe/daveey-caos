@@ -1,32 +1,29 @@
 #!/usr/bin/env bash
-# Creates the EC2 machine of this fork's own server (configuration.nix) and
-# copies an older server's data to it. Where that is comes from the environment:
+# Creates the EC2 machine of this fork's own server (configuration.nix).
+# Where that is comes from the environment:
 #
 #   AWS_PROFILE ACCOUNT VPC SUBNET AZ   the account and the network to use
 #   DLM_ROLE                            optional: the role that takes the daily snapshots
-#   OLD_INSTANCE                        for `copy`: the instance with the old data,
-#                                       of which only a disk snapshot is taken
 #
 #   ./create.sh check                    read-only: identity, AMI, dry run
 #   ./create.sh machine                  role, security group, instance, IP, daily snapshots
 #   ./create.sh deploy <rev>             start applying the caosd-fork role at <rev>
 #   ./create.sh deploy-status            how far that is ("exited" and "success" when done)
-#   ./create.sh copy                     copy the data, then start on it
-#   ./create.sh cleanup-copy             delete the temporary volume; delete its snapshot by hand once a daily one exists
 #
-# Every resource carries Name=caosd-fork. State is found by that tag.
+# Every resource is made with Name=caosd-fork. The instance is found by that
+# name or by daveey-caos, what it is called now. Its disks keep caosd-fork: the
+# daily snapshots pick them by it.
 set -euo pipefail
 : "${AWS_PROFILE:?}" "${ACCOUNT:?}" "${VPC:?}" "${SUBNET:?}" "${AZ:?}"
 export AWS_REGION="${AZ%?}" AWS_PAGER=""
 NAME=caosd-fork
 TYPE="${TYPE:-m7i.2xlarge}" ROOT_GB=100 DATA_GB="${DATA_GB:-300}"
 DLM_ROLE="${DLM_ROLE:-AWSDataLifecycleManagerDefaultRole}"
-OLD_DIR=var/lib/daveey-caos/stack
 
 q() { aws "$@" --output text; }
 tags() { echo "ResourceType=$1,Tags=[{Key=Name,Value=$NAME}]"; }
 instance() {
-  q ec2 describe-instances --filters "Name=tag:Name,Values=$NAME" \
+  q ec2 describe-instances --filters "Name=tag:Name,Values=$NAME,daveey-caos" \
     Name=instance-state-name,Values=pending,running --query 'Reservations[].Instances[].InstanceId'
 }
 require_account() {
@@ -117,48 +114,5 @@ deploy-status)
 systemctl show caos-deploy -p ActiveState -p SubState -p Result
 systemctl is-active caosd; journalctl -u caos-deploy -n 15 -o cat --no-pager; df -h / /data"
   ;;
-copy)
-  : "${OLD_INSTANCE:?}"
-  id=$(instance)
-  dev=$(q ec2 describe-instances --instance-ids "$OLD_INSTANCE" --query 'Reservations[0].Instances[0].RootDeviceName')
-  old=$(q ec2 describe-instances --instance-ids "$OLD_INSTANCE" \
-    --query "Reservations[0].Instances[0].BlockDeviceMappings[?DeviceName=='$dev'].Ebs.VolumeId")
-  snap=$(q ec2 create-snapshot --volume-id "$old" --description "old fork Chaos server, before the copy to $NAME" \
-    --tag-specifications "ResourceType=snapshot,Tags=[{Key=Name,Value=$NAME-old-server}]" --query SnapshotId)
-  echo "snapshot $snap of $old"
-  until aws ec2 wait snapshot-completed --snapshot-ids "$snap"; do sleep 5; done
-  vol=$(q ec2 create-volume --snapshot-id "$snap" --availability-zone "$AZ" --volume-type gp3 --iops 6000 --throughput 500 \
-    --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=$NAME-old-server}]" --query VolumeId)
-  aws ec2 wait volume-available --volume-ids "$vol"
-  aws ec2 attach-volume --volume-id "$vol" --instance-id "$id" --device /dev/sdg >/dev/null
-  aws ec2 wait volume-in-use --volume-ids "$vol"
-  sleep 10
-  # nvme serials name the volume, so the right disk is mounted. Once
-  # read-write, so that ext4 replays the journal of a disk that was in use.
-  # The new server's own identity (iroh) stays; the old one is not copied.
-  on_host 14400 "set -eu
-export PATH=/run/wrappers/bin:/run/current-system/sw/bin
-disk=\$(lsblk -dno NAME,SERIAL | grep ${vol/-/} | cut -d' ' -f1)
-part=\$(lsblk -bnro NAME,SIZE,FSTYPE /dev/\$disk | grep ext4 | sort -k2 -n | tail -n1 | cut -d' ' -f1)
-mkdir -p /mnt/old; mount /dev/\$part /mnt/old; mount -o remount,ro /mnt/old
-from=/mnt/old/$OLD_DIR; to=/data/caos/stack; test -d \$from/git
-systemctl stop caosd
-mkdir /data/caos/first-start
-for d in git redis registry secrets.git grant-history; do
-  if [ -e \$to/\$d ]; then mv \$to/\$d /data/caos/first-start/; fi
-  cp -a \$from/\$d \$to/\$d
-  find \$to/\$d -uid 1000 -exec chown -h caos:caos {} +
-  a=\$(find \$from/\$d -type f | wc -l); b=\$(find \$to/\$d -type f | wc -l)
-  echo \"\$d: \$a files there, \$b here\"; [ \$a = \$b ]
-done
-umount /mnt/old
-systemctl start caosd
-systemctl is-active caosd; df -h /data"
-  ;;
-cleanup-copy)
-  vol=$(q ec2 describe-volumes --filters "Name=tag:Name,Values=$NAME-old-server" --query 'Volumes[].VolumeId')
-  aws ec2 detach-volume --volume-id "$vol" >/dev/null; aws ec2 wait volume-available --volume-ids "$vol"
-  aws ec2 delete-volume --volume-id "$vol"
-  ;;
-*) echo "usage: $0 check|machine|deploy <rev>|deploy-status|copy|cleanup-copy" >&2; exit 2 ;;
+*) echo "usage: $0 check|machine|deploy <rev>|deploy-status" >&2; exit 2 ;;
 esac
