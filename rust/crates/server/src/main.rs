@@ -1390,11 +1390,9 @@ mod tests {
         assert_eq!(join_params("", ""), "");
     }
 
-    use super::{
-        git_settings, initialize_repo, run_required_git, settings_env, sweep_request_refs,
-    };
-    use std::time::Duration;
+    use super::{git_settings, initialize_repo, run_required_git, settings_env, sweep_request_refs};
     use std::process::Command;
+    use std::time::Duration;
 
     #[test]
     fn required_git_command_reports_nonzero_status() {
