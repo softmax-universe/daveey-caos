@@ -3961,6 +3961,26 @@ mod tests {
     const USER_ID: &str = "11111111111111111111111111111111";
     const ASSISTANT_ID: &str = "22222222222222222222222222222222";
 
+    #[test]
+    fn a_trace_key_adds_no_content_to_a_block_without_one() {
+        let record = CallRecord {
+            id: "call".to_string(),
+            name: "run_tool".to_string(),
+            declaration_message: "message".to_string(),
+            source_tree_name: None,
+            input_commit: None,
+            status: CallStatus::Started,
+            task: Some(Oid::parse(&"1".repeat(40), "task").unwrap()),
+            result: None,
+            source_tree_resolution: None,
+            files: Vec::new(),
+            files_outcome: None,
+        };
+        let mut block = json!({"child": "c", "status": "completed"});
+        append_trace_key(&mut block, &record);
+        assert_eq!(block, json!({"child": "c", "status": "completed"}));
+    }
+
     /// `observation_text` must agree with `caos mcp`'s `tool_outcome`, which is
     /// what a reader of the result is shown: the length the step compares to
     /// `--max-result-chars` is the length of the text that reader gets.
