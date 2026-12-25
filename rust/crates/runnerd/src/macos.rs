@@ -4807,7 +4807,7 @@ mod tests {
             .as_bytes(),
         );
         cmd1_msg.extend_from_slice(cmd_bytes);
-        cmd1_msg.extend_from_slice(b"\00:");
+        cmd1_msg.extend_from_slice(b"\x000:");
         let cmd1_sig = hex_of(&hmac_sha256(&iphone_key, &cmd1_msg));
         let cmd1_auth_oid = put_blob(
             &mut store,
