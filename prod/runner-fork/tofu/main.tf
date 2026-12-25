@@ -435,9 +435,11 @@ locals {
     }
   EOT
   }
+  # Builds, image pulls and jobs share the disk. With gp3's 125 MB/s and 3000 writes a
+  # second, one build made the start of a container take a minute.
   size = {
-    runner        = { type = var.runner_instance_type, disk = 200 }
-    coglet-runner = { type = var.coglet_runner_instance_type, disk = 30 }
+    runner        = { type = var.runner_instance_type, disk = 200, throughput = 500, iops = 6000 }
+    coglet-runner = { type = var.coglet_runner_instance_type, disk = 30, throughput = 125, iops = 3000 }
   }
 }
 
@@ -464,6 +466,8 @@ resource "aws_launch_template" "machine" {
     ebs {
       volume_size           = local.size[each.key].disk
       volume_type           = "gp3"
+      throughput            = local.size[each.key].throughput
+      iops                  = local.size[each.key].iops
       encrypted             = true
       delete_on_termination = true
     }

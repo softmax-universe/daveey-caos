@@ -4,16 +4,21 @@ Two auto-scaling groups in daveey-caos's AWS account, beside its server:
 
 | group | machines | what each runs |
 |---|---|---|
-| `daveey-caos-runner` | 0 to 3 m7i.4xlarge, 200 GB | `runner-fork`: container jobs, 8 at a time |
+| `daveey-caos-runner` | 0 to 3 m7i.4xlarge, 200 GB at 500 MB/s | `runner-fork`: container jobs, 8 at a time, and 3 nix jobs |
 | `daveey-caos-coglet-runner` | 1 to 4 m7i.large, or none, 30 GB | `coglet-runner-fork`: Wasm coglets |
 
 As in production, a machine boots a bare NixOS image and switches itself to the
 revision in an SSM parameter, takes its tickets from Secrets Manager and its system
 from a private Nix cache, has no open port, and is reached over SSM.
 
+Nix jobs (`required-nix=true`: every flake build) go to a second runner on the same
+machine, `caos-nix-runner`. Production has one machine for them, whose disk stays. Here
+their store is on the machine's own disk and goes with it, so the first build on a new
+machine starts cold.
+
 Different from production: the groups follow the work. The container group:
 
-* **More.** Each minute the server reports how many container jobs have no slot
+* **More.** Each minute the server reports how many container and nix jobs have no slot
   (`../queue-metric.nix`). After two such minutes an alarm adds a machine, or two for
   nine jobs and more. The server's own slots take the first jobs.
 * **Fewer.** Jobs are spread over all machines, so none is idle for long. Each machine
@@ -24,7 +29,7 @@ Different from production: the groups follow the work. The container group:
   that is removed with a job makes the server wait for that job forever**.
 
 To remove one by hand, let it finish first: on the machine, `touch
-/run/caos-shrink/leaving` and `docker kill --signal USR1 caos-runner`. It removes
+/run/caos-shrink/leaving` and `docker kill --signal USR1 caos-runner caos-nix-runner`. It removes
 itself once its jobs are done, or stays if jobs wait. Workers that stay for later jobs
 (`../../../design/daemons.md`) end with their job too, if their image was built with a
 `caos` that knows the signal; older ones keep the machine until something else ends them.
@@ -33,6 +38,10 @@ The coglet group keeps the average CPU near 50%. Its machines share 8 fixed runt
 among them, so the coglets stay with their runtime while machines come and go
 (`../../coglet-runner/configuration.nix`). It may have as many machines as
 `coglet_runner_max` says; 0, the default, means none.
+
+The machines are in the server's subnet and reach it at its private address, although
+the tickets name the public one (`../server-address.nix`): AWS charges for traffic to a
+public address. `iptables -t nat -L caos-server -v -n` on a machine shows whether it is used.
 
 ## First time
 

@@ -109,39 +109,87 @@ let
   };
   imageRef = "${image.imageName}:${image.imageTag}";
 
-  start = pkgs.writeShellScript "caos-runner-start" (
-    ''
-      set -euo pipefail
-      if ! docker image inspect ${imageRef} >/dev/null 2>&1; then
-        docker load < ${image}
-      fi
-      docker network inspect caos-net >/dev/null 2>&1 || docker network create caos-net >/dev/null
-      docker rm -f caos-runner >/dev/null 2>&1 || true
-      # Every worker on this engine is an orphan once the runner that started it
-      # is gone: its runnerd's owner label names a container that no longer
-      # exists, so no later runnerd reaps it. caosd up does the same, for the same
-      # reason; here the whole engine is the runner's, so all of them go.
-      mapfile -t orphans < <(docker ps -aq --filter label=caos.runnerd.owner)
-      if [ "''${#orphans[@]}" -gt 0 ]; then
-        echo "caos-runner: removing ''${#orphans[@]} orphaned worker(s)" >&2
-        docker rm -f "''${orphans[@]}" >/dev/null
-      fi
-    ''
-    + lib.optionalString cfg.token ''
-      install -m 0400 ${secretFile "token"} ${tokenFile}
-    ''
-    + ''
-      exec docker run --name caos-runner \
-        --network caos-net \
-        --network-alias caos-server \
-        --network-alias caos-registry \
-        --network-alias caos-redis \
-        -p 127.0.0.1:5000:5000 \
-        -v /var/run/docker.sock:/var/run/docker.sock \
-        ${lib.concatMapStringsSep " " (s: "-v ${secretFile s}:/tickets/${s}:ro") services} \
-        ${lib.optionalString cfg.token "-v ${tokenFile}:/tickets/token:ro "}${imageRef}
-    ''
-  );
+  # Start one runner container, on a network of its own.
+  startScript =
+    {
+      name,
+      network,
+      options ? [ ],
+    }:
+    pkgs.writeShellScript "${name}-start" (
+      ''
+        set -euo pipefail
+        if ! docker image inspect ${imageRef} >/dev/null 2>&1; then
+          docker load < ${image}
+        fi
+        docker network inspect ${network} >/dev/null 2>&1 || docker network create ${network} >/dev/null
+        docker rm -f ${name} >/dev/null 2>&1 || true
+        # Every worker on this network is an orphan once the runner that started it
+        # is gone: its runnerd's owner label names a container that no longer
+        # exists, so no later runnerd reaps it. caosd up does the same, for the same
+        # reason; here the whole network is the runner's, so all of them go.
+        mapfile -t orphans < <(docker ps -aq --filter label=caos.runnerd.owner --filter network=${network})
+        if [ "''${#orphans[@]}" -gt 0 ]; then
+          echo "${name}: removing ''${#orphans[@]} orphaned worker(s)" >&2
+          docker rm -f "''${orphans[@]}" >/dev/null
+        fi
+      ''
+      + lib.optionalString cfg.token ''
+        install -m 0400 ${secretFile "token"} ${tokenFile}
+      ''
+      + ''
+        exec docker run --name ${name} \
+          --network ${network} \
+          --network-alias caos-server \
+          --network-alias caos-registry \
+          --network-alias caos-redis \
+          ${lib.concatStringsSep " " options} \
+          -v /var/run/docker.sock:/var/run/docker.sock \
+          ${lib.concatMapStringsSep " " (s: "-v ${secretFile s}:/tickets/${s}:ro") services} \
+          ${lib.optionalString cfg.token "-v ${tokenFile}:/tickets/token:ro "}${imageRef}
+      ''
+    );
+
+  start = startScript {
+    name = "caos-runner";
+    network = "caos-net";
+    options = [ "-p 127.0.0.1:5000:5000" ];
+  };
+  # The same image: only what the jobs must carry, and how many, differ.
+  startNix = startScript {
+    name = "caos-nix-runner";
+    network = "caos-nix-net";
+    options = [
+      "-e CAOS_RUNNER_REQUIRE=required-nix=true"
+      "-e CAOS_RUNNER_SLOTS=${toString cfg.nixSlots}"
+      "-e CAOS_DOCKER_NETWORK=caos-nix-net"
+    ];
+  };
+
+  service = name: script: {
+    wantedBy = [ "multi-user.target" ];
+    after = [
+      "docker.service"
+      "caos-secrets.service"
+      "network-online.target"
+    ];
+    requires = [
+      "docker.service"
+      "caos-secrets.service"
+    ];
+    wants = [ "network-online.target" ];
+    path = [ config.virtualisation.docker.package ];
+    serviceConfig = {
+      ExecStart = script;
+      ExecStop = "${config.virtualisation.docker.package}/bin/docker stop ${name}";
+      Restart = "always";
+      RestartSec = 10;
+      # The first start loads the image.
+      TimeoutStartSec = "10min";
+    };
+    # A runner that cannot start is retried forever, as caosd is.
+    unitConfig.StartLimitIntervalSec = 0;
+  };
 in
 {
   imports = [
@@ -172,6 +220,15 @@ in
       type = lib.types.ints.positive;
       default = 8;
       description = "Concurrent workers on this host (CAOS_RUNNER_SLOTS).";
+    };
+    nixSlots = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 0;
+      description = ''
+        Concurrent nix jobs on this host, beside `slots`. A second runner takes them,
+        with the persistent volumes that only nix jobs get, on this host's own disk.
+        For a host that is not a nix runner alone (`require`, prod/nix).
+      '';
     };
     namePrefix = lib.mkOption {
       type = lib.types.str;
@@ -243,31 +300,15 @@ in
       "amazon-ssm-agent.service"
     ];
 
-    systemd.services.caos-runner = {
+    systemd.services.caos-runner = service "caos-runner" start // {
       description = "caos runner: runnerd and its gateway to caosd-prod";
-      wantedBy = [ "multi-user.target" ];
-      after = [
-        "docker.service"
-        "caos-secrets.service"
-        "network-online.target"
-      ];
-      requires = [
-        "docker.service"
-        "caos-secrets.service"
-      ];
-      wants = [ "network-online.target" ];
-      path = [ config.virtualisation.docker.package ];
-      serviceConfig = {
-        ExecStart = start;
-        ExecStop = "${config.virtualisation.docker.package}/bin/docker stop caos-runner";
-        Restart = "always";
-        RestartSec = 10;
-        # The first start loads the image.
-        TimeoutStartSec = "10min";
-      };
-      # A runner that cannot start is retried forever, as caosd is.
-      unitConfig.StartLimitIntervalSec = 0;
     };
+    systemd.services.caos-nix-runner = lib.mkIf (cfg.nixSlots > 0) (
+      service "caos-nix-runner" startNix
+      // {
+        description = "caos nix runner: takes the jobs that carry required-nix=true";
+      }
+    );
 
     users.users.ssm-user.extraGroups = [ "docker" ];
   };
