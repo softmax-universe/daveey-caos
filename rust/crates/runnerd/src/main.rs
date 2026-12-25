@@ -1455,7 +1455,7 @@ mod tests {
             volumes: false,
             slots: 1,
             network: String::new(),
-            docker_bin: "sh".to_string(),
+            docker_bin: "/bin/sh".to_string(),
             docker_args: vec![script.to_str().unwrap().to_string()],
             socket: None,
             grants: Mutex::new(HashMap::new()),
