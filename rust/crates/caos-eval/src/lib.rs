@@ -62,6 +62,14 @@
 //! token parses through [`parse_arg`], the one arg-type vocabulary this crate
 //! owns and the client shares.
 
+// A new variant of a closed enum must be handled where it is matched
+// (ENGINEERING.md, "Enforcement layers"). These lints do not reach every match;
+// see "Gaps" there.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+
 use std::collections::HashMap;
 
 use gix::objs::tree::{Entry, EntryKind, EntryMode};
