@@ -16,3 +16,11 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 
 [dependencies.caos-world]
 path = "../caos-world"
+
+# It is its own `docker`, because the image that the suite tests in has no shell.
+# `worker-cargo` puts an empty file at `path` when it compiles another crate without
+# the sources of this one.
+[[test]]
+name = "drain"
+path = "tests/drain.rs"
+harness = false

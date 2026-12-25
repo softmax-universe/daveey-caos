@@ -54,6 +54,12 @@ in
       '';
     };
 
+    secretsRegion = lib.mkOption {
+      type = lib.types.str;
+      default = "us-east-1";
+      description = "The AWS region whose Secrets Manager holds this host's secrets.";
+    };
+
     datadog.enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -206,7 +212,7 @@ in
       };
       script = lib.concatStringsSep "\n" (
         lib.mapAttrsToList (name: s: ''
-          aws secretsmanager get-secret-value --region us-east-1 \
+          aws secretsmanager get-secret-value --region ${cfg.secretsRegion} \
             --secret-id ${lib.escapeShellArg s.secretId} \
             --query SecretString --output text > ${secretsDir}/${name}.tmp
           # Secrets Manager returns the value verbatim and `--output text`

@@ -1,0 +1,105 @@
+# Runner machines of the fork's own server
+
+Two auto-scaling groups in daveey-caos's AWS account, beside its server:
+
+| group | machines | what each runs |
+|---|---|---|
+| `daveey-caos-runner` | 0 to 3 m7i.4xlarge, 200 GB | `runner-fork`: container jobs, 8 at a time |
+| `daveey-caos-coglet-runner` | 0 or 1 m7i.large, 30 GB | `coglet-runner-fork`: Wasm coglets |
+
+As in production, a machine boots a bare NixOS image and switches itself to the
+revision in an SSM parameter, takes its tickets from Secrets Manager and its system
+from a private Nix cache, has no open port, and is reached over SSM.
+
+Different from production: the container group follows the work.
+
+* **More.** Each minute the server reports how many container jobs have no slot
+  (`../queue-metric.nix`). After two such minutes an alarm adds a machine, or two for
+  nine jobs and more. The server's own slots take the first jobs.
+* **Fewer.** A machine without a job for 30 minutes stops taking jobs, waits for one
+  that arrived at that moment, and removes itself (`../configuration.nix`). AWS never
+  chooses one, because **a runner that is removed with a job makes the server wait for
+  that job forever**. The same holds when you remove one by hand: drain it first with
+  `docker kill --signal USR1 caos-runner` and wait until that container is gone.
+
+## First time
+
+1. The state bucket, once:
+
+   ```sh
+   aws s3api create-bucket --bucket daveey-caos-tofu-767406518141 --region us-west-2 \
+     --create-bucket-configuration LocationConstraint=us-west-2
+   aws s3api put-bucket-versioning --bucket daveey-caos-tofu-767406518141 \
+     --versioning-configuration Status=Enabled
+   ```
+
+2. `tofu init -backend-config=bucket=daveey-caos-tofu-767406518141 -backend-config=region=us-west-2`,
+   then `tofu apply -var runner_max=0`. This makes everything except machines.
+3. The Nix cache is optional. Without it each new machine builds its system itself,
+   many minutes long. To use it, an administrator makes a key pair
+   (`nix key generate-secret --key-name daveey-caos-1`), stores the secret half in
+   `daveey-caos/nix-cache-signing-key`, and commits the public half as
+   `prod/runner-fork/nix-cache.pub`.
+4. On the server, with runner tickets on, write the tickets without printing them:
+
+   ```sh
+   for s in server registry redis; do
+     aws secretsmanager put-secret-value --region us-west-2 \
+       --secret-id daveey-caos/runner-ticket/$s --secret-string "$(caosd runner-ticket $s)" >/dev/null
+   done
+   ```
+
+   Write the runner token to `daveey-caos/runner-ticket/token` and
+   `daveey-caos/coglet-runner/token` ([prod/README.md](../../README.md), "The fork's
+   own server").
+
+   For the coglet runner, `daveey-caos/coglet-runner/{ticket,runtime-id,cogora-token}`.
+5. Do "A new revision", then `tofu apply`. Try one machine by hand first:
+   `aws autoscaling set-desired-capacity --auto-scaling-group-name daveey-caos-runner --desired-capacity 1`.
+
+## A new revision
+
+The server and the container runners must run the same one.
+
+1. If the cache is used, build the runner's system on a Linux machine with an
+   administrator's sign-in and put it there. The server's role cannot, as in production:
+
+   ```sh
+   nix build github:softmax-universe/daveey-caos/$REV#nixosConfigurations.runner-fork.config.system.build.toplevel
+   nix copy --to "s3://daveey-caos-767406518141?region=us-west-2&secret-key=<key file>" ./result
+   ```
+
+2. Stop `caosd`, so that no runner can claim a job, and remove each container runner
+   with `aws autoscaling terminate-instance-in-auto-scaling-group --instance-id <id>
+   --should-decrement-desired-capacity`.
+3. Write `$REV` to `/daveey-caos/deployed-revision`, switch the server, start `caosd`.
+   New machines boot the new revision.
+
+The coglet runner follows cogora instead. Upload the binary as `cogorad/<commit>` to
+the bucket, write `<commit> <sha256>` to `/daveey-caos/cogorad-release`, and
+`systemctl restart coglet-runner` on the machine. Its coglets continue from Chaos.
+
+## The Macs
+
+The Mac mini and the MacBook Pro run the CAOS Runner app against the shared
+caosd-prod, and take the `host://daveey/darwin-arm64/...` jobs that Athena sends
+there. A runner asks one server for jobs, so they move **together with Athena**: a
+Mac that moves alone gets nothing, and Athena's Mac jobs then wait forever.
+
+1. A container job has passed on a Linux runner here. Athena has a worker for this
+   server beside the one for caosd-prod, with the client ticket and the profile
+   prefix, protocol and signing keys that the Macs use today.
+2. On each Mac, start a second runner beside the present one, with the ticket file of
+   this server, the runner token (`CAOS_RUNNER_TOKEN_FILE`, mode 600) and its own
+   `CAOS_MACOS_WORK_ROOT`, `CAOS_MACOS_CACHE_ROOT` and
+   `CAOS_MACOS_CONTROL_SOCKET`. The lock file lies beside the cache root, so two can
+   run. Give it one slot, and run one job of each kind: xcode, gui, macbook and
+   iphone-paired. Not tried yet.
+3. Everything in Athena that sends Mac jobs uses this server: the worker fleet, the
+   hub's `caos://` hosts and the host gateway. New jobs come here.
+4. When the old runner has no job, drain it from the app, stop it, and give the new
+   one all slots (mini: 6 xcode and 1 gui; MacBook: 1 macbook and 1 iphone-paired).
+
+Back: point Athena at caosd-prod again and start the old runner, whose settings stay
+where they are. The Macs get the server ticket and the runner token, never the redis or
+registry ticket.
