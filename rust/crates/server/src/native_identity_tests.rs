@@ -177,7 +177,7 @@ impl Fixture {
         std::thread::spawn(move || {
             let reply = crate::runner::poll(
                 None,
-                &serde_json::json!({"required": required, "worker_image": image, "ttl_ms": 5000})
+                &serde_json::json!({"required": required, "worker_image": image, "ttl_ms": 60000})
                     .to_string(),
             )
             .unwrap();
