@@ -356,9 +356,7 @@ mod imp {
     }
 
     fn is_valid_git_oid_hex(s: &str) -> bool {
-        s.len() == 40
-            && s.bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 
     fn resolve_profile_hmac_key<F, R>(
@@ -391,7 +389,10 @@ mod imp {
         Ok(None)
     }
 
-    fn resolve_profile_worker1_oid<F>(profile: &str, lookup_env: &F) -> Result<Option<String>, String>
+    fn resolve_profile_worker1_oid<F>(
+        profile: &str,
+        lookup_env: &F,
+    ) -> Result<Option<String>, String>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -502,11 +503,7 @@ mod imp {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn parse_host_profiles(raw: &str) -> Result<Vec<HostProfile>, String> {
-        parse_host_profiles_with_readers(
-            raw,
-            |k| std::env::var(k).ok(),
-            crate::read_secret_file,
-        )
+        parse_host_profiles_with_readers(raw, |k| std::env::var(k).ok(), crate::read_secret_file)
     }
 
     pub(crate) fn resolve_bin_path_from(
@@ -809,8 +806,8 @@ mod imp {
 
     pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
         let mut h: [u32; 8] = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
         ];
         let bit_len = (data.len() as u64) * 8;
         let rem = (data.len() + 9) % 64;
@@ -1031,8 +1028,8 @@ mod imp {
         }
 
         let raw_tree = fetch_obj(arg_tree_oid).map_err(HostAuthError::Fetch)?;
-        let (kind, tree_body) =
-            verify_and_unpack_git_object(arg_tree_oid, &raw_tree).map_err(HostAuthError::Rejected)?;
+        let (kind, tree_body) = verify_and_unpack_git_object(arg_tree_oid, &raw_tree)
+            .map_err(HostAuthError::Rejected)?;
         if kind != "tree" {
             return Err(HostAuthError::Rejected(format!(
                 "arg_tree {arg_tree_oid} is {kind:?}, expected \"tree\""
@@ -1120,8 +1117,9 @@ mod imp {
                 "host-auth deadline {deadline_secs} exceeds max future window from now={now_secs}"
             )));
         }
-        let provided_tag = decode_hex_32(sig_hex)
-            .ok_or_else(|| HostAuthError::Rejected("invalid host-auth signature hex".to_string()))?;
+        let provided_tag = decode_hex_32(sig_hex).ok_or_else(|| {
+            HostAuthError::Rejected("invalid host-auth signature hex".to_string())
+        })?;
 
         let expected_tag = match scheme {
             "v1" => {
@@ -1145,32 +1143,36 @@ mod imp {
                         "invalid cmd1 host-auth 32-hex nonce".to_string(),
                     ));
                 }
-                let mut fetch_non_nul_blob = |entry_name: &[u8], label: &str| -> Result<Option<Vec<u8>>, HostAuthError> {
-                    let Some(entry) = entries.iter().find(|e| e.name == entry_name) else {
-                        return Ok(None);
+                let mut fetch_non_nul_blob =
+                    |entry_name: &[u8], label: &str| -> Result<Option<Vec<u8>>, HostAuthError> {
+                        let Some(entry) = entries.iter().find(|e| e.name == entry_name) else {
+                            return Ok(None);
+                        };
+                        if !matches!(entry.mode, b"100644" | b"100755") {
+                            return Err(HostAuthError::Rejected(format!(
+                                "{label} entry in arg_tree must be a regular blob"
+                            )));
+                        }
+                        let raw = fetch_obj(&entry.oid_hex).map_err(HostAuthError::Fetch)?;
+                        let (kind, bytes) = verify_and_unpack_git_object(&entry.oid_hex, &raw)
+                            .map_err(HostAuthError::Rejected)?;
+                        if kind != "blob" || bytes.contains(&0) {
+                            return Err(HostAuthError::Rejected(format!(
+                                "{label} object in arg_tree must be a non-NUL blob"
+                            )));
+                        }
+                        Ok(Some(bytes.to_vec()))
                     };
-                    if !matches!(entry.mode, b"100644" | b"100755") {
-                        return Err(HostAuthError::Rejected(format!(
-                            "{label} entry in arg_tree must be a regular blob"
-                        )));
-                    }
-                    let raw = fetch_obj(&entry.oid_hex).map_err(HostAuthError::Fetch)?;
-                    let (kind, bytes) = verify_and_unpack_git_object(&entry.oid_hex, &raw)
-                        .map_err(HostAuthError::Rejected)?;
-                    if kind != "blob" || bytes.contains(&0) {
-                        return Err(HostAuthError::Rejected(format!(
-                            "{label} object in arg_tree must be a non-NUL blob"
-                        )));
-                    }
-                    Ok(Some(bytes.to_vec()))
-                };
                 let cmd_bytes = fetch_non_nul_blob(b"cmd", "cmd")?.ok_or_else(|| {
-                    HostAuthError::Rejected("cmd1 host-auth requires cmd blob in arg_tree".to_string())
+                    HostAuthError::Rejected(
+                        "cmd1 host-auth requires cmd blob in arg_tree".to_string(),
+                    )
                 })?;
                 let cwd_bytes = fetch_non_nul_blob(b"cwd", "cwd")?.unwrap_or_default();
 
-                let mut msg =
-                    Vec::with_capacity(128 + cmd_bytes.len() + cwd_bytes.len() + profile.name.len());
+                let mut msg = Vec::with_capacity(
+                    128 + cmd_bytes.len() + cwd_bytes.len() + profile.name.len(),
+                );
                 msg.extend_from_slice(b"caos-host-cmd-v1\0");
                 msg.extend_from_slice(profile.name.as_bytes());
                 msg.push(0);
@@ -1258,7 +1260,12 @@ mod darwin {
     fn default_bin_path(env_key: &str, sibling_names: &[&str], fallback: &str) -> String {
         let env_val = std::env::var(env_key).ok();
         let exe_path = std::env::current_exe().ok();
-        resolve_bin_path_from(env_val.as_deref(), exe_path.as_deref(), sibling_names, fallback)
+        resolve_bin_path_from(
+            env_val.as_deref(),
+            exe_path.as_deref(),
+            sibling_names,
+            fallback,
+        )
     }
 
     pub(super) fn resolve_and_init_roots(
@@ -1343,13 +1350,9 @@ mod darwin {
             resolve_and_init_roots(&raw_work_root, raw_cache_root.as_deref())?;
         let job_timeout = match nonempty_env(ENV_JOB_TIMEOUT_SECS) {
             Some(v) => {
-                let secs = v
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|&s| s > 0)
-                    .ok_or_else(|| {
-                        format!("invalid {ENV_JOB_TIMEOUT_SECS}={v:?}: expected integer > 0")
-                    })?;
+                let secs = v.parse::<u64>().ok().filter(|&s| s > 0).ok_or_else(|| {
+                    format!("invalid {ENV_JOB_TIMEOUT_SECS}={v:?}: expected integer > 0")
+                })?;
                 Duration::from_secs(secs)
             }
             None => DEFAULT_JOB_TIMEOUT,
@@ -2181,8 +2184,12 @@ mod darwin {
                     })
                 })
                 .collect();
-            let recent: Vec<serde_json::Value> =
-                st.recent.newest_first().iter().map(|r| r.to_json()).collect();
+            let recent: Vec<serde_json::Value> = st
+                .recent
+                .newest_first()
+                .iter()
+                .map(|r| r.to_json())
+                .collect();
             serde_json::json!({
                 "global_paused": st.pause.global,
                 "draining": SHUTTING_DOWN.load(Ordering::Acquire),
@@ -2494,11 +2501,8 @@ mod darwin {
         create_private_dir(&home_cargo)?;
         std::os::unix::fs::symlink(slot_dir.join("spm"), home_caches.join("org.swift.swiftpm"))
             .map_err(|e| format!("symlinking swiftpm cache: {e}"))?;
-        std::os::unix::fs::symlink(
-            slot_dir.join("cargo-registry"),
-            home_cargo.join("registry"),
-        )
-        .map_err(|e| format!("symlinking cargo registry cache: {e}"))?;
+        std::os::unix::fs::symlink(slot_dir.join("cargo-registry"), home_cargo.join("registry"))
+            .map_err(|e| format!("symlinking cargo registry cache: {e}"))?;
         std::os::unix::fs::symlink(slot_dir.join("cargo-git"), home_cargo.join("git"))
             .map_err(|e| format!("symlinking cargo git cache: {e}"))?;
         Ok(())
@@ -2816,7 +2820,8 @@ mod darwin {
         job: &MacosJob,
         registry: &SlotRegistry,
     ) -> bool {
-        let outcome = registry.register_or_requeue(slot_id, &profile.name, &job.arg_tree, &job.nonce);
+        let outcome =
+            registry.register_or_requeue(slot_id, &profile.name, &job.arg_tree, &job.nonce);
         if outcome != RegisterOutcome::Registered {
             let why = if outcome == RegisterOutcome::RequeuePaused {
                 "paused"
@@ -2887,7 +2892,10 @@ mod darwin {
         // (never requeued: that would re-dispatch the cancelled job).
         let cancelled_early = |consumed_tag: Option<[u8; 32]>| -> bool {
             unrecord_auth_tag(config, consumed_tag);
-            eprintln!("runnerd slot {slot_id}: arg_tree {}: cancelled by user", job.arg_tree);
+            eprintln!(
+                "runnerd slot {slot_id}: arg_tree {}: cancelled by user",
+                job.arg_tree
+            );
             fail_early_as("cancelled by user".to_string(), RunOutcome::Cancelled)
         };
 
@@ -2900,7 +2908,9 @@ mod darwin {
         ) {
             Ok(tag) => tag,
             Err(HostAuthError::Fetch(err)) if SHUTTING_DOWN.load(Ordering::Acquire) => {
-                eprintln!("runnerd slot {slot_id}: shutdown during auth object fetch ({err}); requeuing");
+                eprintln!(
+                    "runnerd slot {slot_id}: shutdown during auth object fetch ({err}); requeuing"
+                );
                 return requeue_for_shutdown(None);
             }
             Err(err) => {
@@ -3176,7 +3186,9 @@ mod darwin {
     pub(super) fn handle_control_request(ctx: &ControlContext, line: &str) -> serde_json::Value {
         let req: serde_json::Value = match serde_json::from_str(line) {
             Ok(v) => v,
-            Err(e) => return serde_json::json!({"ok": false, "error": format!("invalid json: {e}")}),
+            Err(e) => {
+                return serde_json::json!({"ok": false, "error": format!("invalid json: {e}")})
+            }
         };
         match req.get("cmd").and_then(|c| c.as_str()) {
             Some("snapshot") => {
@@ -3209,7 +3221,9 @@ mod darwin {
             Some("set_pause") => {
                 let paused = match req.get("paused").and_then(|p| p.as_bool()) {
                     Some(p) => p,
-                    None => return serde_json::json!({"ok": false, "error": "paused must be a bool"}),
+                    None => {
+                        return serde_json::json!({"ok": false, "error": "paused must be a bool"})
+                    }
                 };
                 let profile = match req.get("profile") {
                     None | Some(serde_json::Value::Null) => None,
@@ -3258,7 +3272,9 @@ mod darwin {
                 ctx.registry.wake_preflight();
                 serde_json::json!({"ok": true})
             }
-            Some(other) => serde_json::json!({"ok": false, "error": format!("unknown cmd {other:?}")}),
+            Some(other) => {
+                serde_json::json!({"ok": false, "error": format!("unknown cmd {other:?}")})
+            }
             None => serde_json::json!({"ok": false, "error": "missing cmd"}),
         }
     }
@@ -3317,15 +3333,13 @@ mod darwin {
         // recursive walk over large Xcode/DerivedData slot caches.
         let bg_root = ctx.config.cache_root.clone();
         let bg_cached = Arc::clone(&ctx.cached_cache_bytes);
-        std::thread::spawn(move || {
-            loop {
-                bg_cached.store(dir_size_bytes(&bg_root), Ordering::Relaxed);
-                for _ in 0..30 {
-                    if SHUTTING_DOWN.load(Ordering::Acquire) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_secs(1));
+        std::thread::spawn(move || loop {
+            bg_cached.store(dir_size_bytes(&bg_root), Ordering::Relaxed);
+            for _ in 0..30 {
+                if SHUTTING_DOWN.load(Ordering::Acquire) {
+                    return;
                 }
+                std::thread::sleep(Duration::from_secs(1));
             }
         });
         std::thread::spawn(move || {
@@ -3563,7 +3577,9 @@ mod darwin {
             let path = daemon_lock_path(&cache_root);
             assert_eq!(path, base.join("runnerd.lock"));
             let first = acquire_daemon_lock(&path).unwrap();
-            let err = acquire_daemon_lock(&path).err().expect("second lock must fail");
+            let err = acquire_daemon_lock(&path)
+                .err()
+                .expect("second lock must fail");
             assert!(err.contains("already holds"), "{err}");
             drop(first);
             // Other tests in this process fork children; a child forked between
@@ -3744,7 +3760,10 @@ mod darwin {
             let snap = registry.snapshot_json(&cfg);
             assert_eq!(snap["active_slots"].as_array().unwrap().len(), 0);
             assert_eq!(snap["recent_runs"][0]["outcome"], "cancelled");
-            assert!(!registry.request_cancel(3), "finished slot is not cancellable");
+            assert!(
+                !registry.request_cancel(3),
+                "finished slot is not cancellable"
+            );
             let _ = std::fs::remove_dir_all(&base);
         }
 
@@ -3822,7 +3841,12 @@ mod darwin {
             let registry = SlotRegistry::new();
             for i in 0..(RECENT_RUNS_CAP + 25) {
                 assert_eq!(
-                    registry.register_or_requeue(0, "host://darwin-arm64/xcode", &format!("t{i}"), "n"),
+                    registry.register_or_requeue(
+                        0,
+                        "host://darwin-arm64/xcode",
+                        &format!("t{i}"),
+                        "n"
+                    ),
                     RegisterOutcome::Registered
                 );
                 registry.finish_slot(0, Some(0), RunOutcome::Ok, "log");
@@ -3842,7 +3866,8 @@ mod darwin {
             use std::os::unix::net::UnixStream;
             let base = unique_base("ctl");
             let config = Arc::new(test_config(&base));
-            let (_w, cache_root) = resolve_and_init_roots(&config.work_root, Some(&config.cache_root)).unwrap();
+            let (_w, cache_root) =
+                resolve_and_init_roots(&config.work_root, Some(&config.cache_root)).unwrap();
             let registry = Arc::new(SlotRegistry::new());
             // `SUN_LEN` is ~104 bytes on macOS and `$TMPDIR` can be long: bind
             // under a short unique /tmp directory instead.
@@ -3881,13 +3906,28 @@ mod darwin {
             assert_eq!(snap["profiles"][0]["preflight_state"], "none");
             assert!(snap["storage"]["evict_threshold_bytes"].as_u64().unwrap() > 0);
 
-            assert_eq!(call(r#"{"cmd":"set_pause","profile":"xcode","paused":true}"#)["ok"], true);
+            assert_eq!(
+                call(r#"{"cmd":"set_pause","profile":"xcode","paused":true}"#)["ok"],
+                true
+            );
             assert_eq!(call(r#"{"cmd":"snapshot"}"#)["profiles"][0]["paused"], true);
-            assert_eq!(call(r#"{"cmd":"set_pause","profile":"nope","paused":true}"#)["ok"], false);
-            assert_eq!(call(r#"{"cmd":"set_pause","profile":null,"paused":true}"#)["ok"], true);
+            assert_eq!(
+                call(r#"{"cmd":"set_pause","profile":"nope","paused":true}"#)["ok"],
+                false
+            );
+            assert_eq!(
+                call(r#"{"cmd":"set_pause","profile":null,"paused":true}"#)["ok"],
+                true
+            );
             assert_eq!(call(r#"{"cmd":"snapshot"}"#)["global_paused"], true);
-            assert_eq!(call(r#"{"cmd":"set_pause","profile":null,"paused":false}"#)["ok"], true);
-            assert_eq!(call(r#"{"cmd":"set_pause","profile":"xcode","paused":false}"#)["ok"], true);
+            assert_eq!(
+                call(r#"{"cmd":"set_pause","profile":null,"paused":false}"#)["ok"],
+                true
+            );
+            assert_eq!(
+                call(r#"{"cmd":"set_pause","profile":"xcode","paused":false}"#)["ok"],
+                true
+            );
 
             assert_eq!(call(r#"{"cmd":"cancel_slot","slot_id":9}"#)["ok"], false);
             assert!(reg_slot(&registry, 5));
@@ -4673,7 +4713,10 @@ mod tests {
                 use sha1::{Digest, Sha1};
                 let mut h = Sha1::new();
                 h.update(&raw);
-                h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+                h.finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
             };
             store.insert(oid.clone(), raw);
             (oid, body)
@@ -4722,15 +4765,19 @@ mod tests {
             pinned_worker1_oid: None,
         };
         let used = std::sync::Mutex::new(HashMap::new());
-        assert!(verify_job_host_auth_with(&macbook_prof, &signed_tree_oid, now, &used, |o| {
-            store.get(o).cloned().ok_or_else(|| "missing".to_string())
-        })
-        .is_ok());
+        assert!(
+            verify_job_host_auth_with(&macbook_prof, &signed_tree_oid, now, &used, |o| {
+                store.get(o).cloned().ok_or_else(|| "missing".to_string())
+            })
+            .is_ok()
+        );
         // Replay of the exact same v1 token fails closed.
-        assert!(verify_job_host_auth_with(&macbook_prof, &signed_tree_oid, now, &used, |o| {
-            store.get(o).cloned().ok_or_else(|| "missing".to_string())
-        })
-        .is_err());
+        assert!(
+            verify_job_host_auth_with(&macbook_prof, &signed_tree_oid, now, &used, |o| {
+                store.get(o).cloned().ok_or_else(|| "missing".to_string())
+            })
+            .is_err()
+        );
 
         // cmd1 with executable 100755 worker1 + pinned_worker1_oid + root-swap replay protection
         let iphone_key = b"fedcba9876543210fedcba9876543210-iphone-secret-key".to_vec();
@@ -4751,7 +4798,10 @@ mod tests {
         cmd1_msg.extend_from_slice(cmd_bytes);
         cmd1_msg.extend_from_slice(b"\00:");
         let cmd1_sig = hex_of(&hmac_sha256(&iphone_key, &cmd1_msg));
-        let cmd1_auth_oid = put_blob(&mut store, format!("cmd1:{dl}:{nonce}:{cmd1_sig}").as_bytes());
+        let cmd1_auth_oid = put_blob(
+            &mut store,
+            format!("cmd1:{dl}:{nonce}:{cmd1_sig}").as_bytes(),
+        );
 
         let (iphone_tree1, _) = put_tree(
             &mut store,
@@ -4782,17 +4832,21 @@ mod tests {
             hmac_key: Some(iphone_key),
             pinned_worker1_oid: Some(worker1_oid),
         };
-        assert!(verify_job_host_auth_with(&iphone_prof, &iphone_tree1, now, &used, |o| {
-            store.get(o).cloned().ok_or_else(|| "missing".to_string())
-        })
-        .is_ok());
-        // Replay with swapped `root` commit is rejected by single-use tag tracking.
         assert!(
-            verify_job_host_auth_with(&iphone_prof, &iphone_tree2_swapped_root, now, &used, |o| {
+            verify_job_host_auth_with(&iphone_prof, &iphone_tree1, now, &used, |o| {
                 store.get(o).cloned().ok_or_else(|| "missing".to_string())
             })
-            .is_err()
+            .is_ok()
         );
+        // Replay with swapped `root` commit is rejected by single-use tag tracking.
+        assert!(verify_job_host_auth_with(
+            &iphone_prof,
+            &iphone_tree2_swapped_root,
+            now,
+            &used,
+            |o| { store.get(o).cloned().ok_or_else(|| "missing".to_string()) }
+        )
+        .is_err());
     }
 
     #[test]
@@ -4808,13 +4862,19 @@ mod tests {
         std::fs::write(&exe, b"bin").unwrap();
         std::fs::write(&helper_caos, b"bin").unwrap();
 
-        let resolved = resolve_bin_path_from(None, Some(&exe), &["caos", "../Helpers/caos"], "caos");
+        let resolved =
+            resolve_bin_path_from(None, Some(&exe), &["caos", "../Helpers/caos"], "caos");
         assert_eq!(
             PathBuf::from(resolved),
             std::fs::canonicalize(&helper_caos).unwrap()
         );
         assert_eq!(
-            resolve_bin_path_from(Some("/custom/caos"), Some(&exe), &["caos", "../Helpers/caos"], "caos"),
+            resolve_bin_path_from(
+                Some("/custom/caos"),
+                Some(&exe),
+                &["caos", "../Helpers/caos"],
+                "caos"
+            ),
             "/custom/caos"
         );
         let _ = std::fs::remove_dir_all(&base);
