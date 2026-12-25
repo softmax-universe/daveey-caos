@@ -1353,8 +1353,8 @@ fn op_call(call: &Call) -> Call {
 /// ever run a second time (design/tool-contract.md, "No automatic resume").
 ///
 /// Returns whether the step should carry on at once. The one that does not is
-/// `agent-wait`, which dispatches a join on the child's relay and waits for its
-/// callback.
+/// `agent-wait` on a child still running, which dispatches a join on the child's
+/// relay and waits for its callback.
 fn run_op(
     cfg: &Config,
     op: &str,
@@ -1368,8 +1368,7 @@ fn run_op(
         ("run-async", _) => run_async_call(cfg, state, site).map(|()| true),
         ("agent-wait", None) => wait_agent_call(state, site),
         ("agent-wait", Some(record)) => {
-            dispatch_wait_started(state, site.request, site.call, record)?;
-            Ok(false)
+            dispatch_wait_started(state, site.request, site.call, record)
         }
         (other, _) => site
             .fail(state, &format!("unknown step operation {other:?}"))
@@ -1427,8 +1426,7 @@ fn drive_call(
             // dispatches a join on the child's relay and is called back when
             // the child finishes, so finding one started is the normal case.
             if existing.name == subagents::WAIT_TOOL {
-                dispatch_wait_started(state, request, call, &existing)?;
-                return Ok(false);
+                return dispatch_wait_started(state, request, call, &existing);
             }
             if existing.name == "run_tool" {
                 let inner = op_call(call);
@@ -2200,12 +2198,14 @@ fn declared_contract(
     Ok((writer, root))
 }
 
+/// Join a started wait's child, or answer it here if the child has reported.
+/// Returns whether the call was answered, so the step carries on at once.
 fn dispatch_wait_started(
     state: &mut progress::State,
     request: &Oid,
     call: &Call,
     record: &CallRecord,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if record.source_tree_name.is_some() || record.input_commit.is_some() {
         return Err("wait_agent tool.start unexpectedly names a source tree".to_string());
     }
@@ -2226,6 +2226,14 @@ fn dispatch_wait_started(
         ));
     }
     validate_child_relay(state, &child)?;
+    // A child that has reported is answered from its record. Joining its
+    // relay again can run a FAILED child's step again (a failure is not
+    // memoized), and the head that leaves is refused as a second report.
+    if child.status != TaskStatus::Pending {
+        let (block, proposal) = wait_callback_block(state, record)?;
+        complete_compute(state, record, block, proposal)?;
+        return Ok(true);
+    }
     let mut extras = vec![("current-tool", Arg::Lit(call.name.as_str()))];
     if call.name == "run_tool" {
         extras.push(("op", Arg::Lit("agent-wait")));
@@ -2233,7 +2241,8 @@ fn dispatch_wait_started(
     let me = self_curry(None, request, &call.id, &extras)?;
     let dispatched = run_request_then_catching(relay.as_str(), Arg::Hash(&me));
     timing::phase(&format!("tool dispatch {}", call.name));
-    dispatched.map_err(|error| format!("joining subagent relay {relay}: {error}"))
+    dispatched.map_err(|error| format!("joining subagent relay {relay}: {error}"))?;
+    Ok(false)
 }
 
 fn callback_result(
@@ -3134,17 +3143,8 @@ fn wait_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Result<b
         },
     )? {
         progress::TryAppend::HeadChanged(_) => Ok(true),
-        // A child that has reported is answered from its record. Joining its
-        // relay again runs a FAILED child's step again (a failure is not
-        // memoized), and the head that leaves is refused as a second report.
-        progress::TryAppend::Appended(_) if child.status != TaskStatus::Pending => {
-            let (block, proposal) = wait_callback_block(state, &started)?;
-            complete_compute(state, &started, block, proposal)?;
-            Ok(true)
-        }
         progress::TryAppend::Appended(_) => {
-            dispatch_wait_started(state, site.request, call, &started)?;
-            Ok(false)
+            dispatch_wait_started(state, site.request, call, &started)
         }
     }
 }
