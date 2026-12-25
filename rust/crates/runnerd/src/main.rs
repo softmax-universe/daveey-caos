@@ -236,9 +236,11 @@ struct Config {
     grants: Mutex<HashMap<String, ImageGrants>>,
     /// Images whose `/bin/caos` turned out not to read a job from stdin.
     old_images: Mutex<HashSet<String>>,
-    /// How long a cleanup call to the engine may take before it is given up
-    /// ([`bounded_output`]).
-    cleanup_limit: Duration,
+    /// How long a short call to the engine may take before it is given up
+    /// ([`bounded_output`]): [`CALL_LIMIT`], less in tests.
+    call_limit: Duration,
+    /// The same for a call that may pull an image: [`PULL_LIMIT`].
+    pull_limit: Duration,
 }
 
 /// What an image asks for in its own config env. Both are read from the IMAGE,
@@ -506,7 +508,8 @@ fn main() {
             .filter(|s| !s.is_empty()),
         required,
         volumes,
-        cleanup_limit: CLEANUP_LIMIT,
+        call_limit: CALL_LIMIT,
+        pull_limit: PULL_LIMIT,
     });
     // The required set is part of this line because it is what decides which
     // jobs this process can ever see, and `stack/serve` greps this line to know
@@ -545,11 +548,10 @@ enum Inspection {
 }
 
 fn inspect_image(config: &Config, image_ref: &str) -> Inspection {
-    let engine = |args: &[&str]| -> Result<String, String> {
-        let out = Command::new(&config.docker_bin)
-            .args(&config.docker_args)
-            .args(args)
-            .output()
+    let engine = |args: &[&str], limit: Duration| -> Result<String, String> {
+        let mut command = Command::new(&config.docker_bin);
+        command.args(&config.docker_args).args(args);
+        let out = bounded_output(&mut command, limit)
             .map_err(|e| format!("running {}: {e}", config.docker_bin))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -559,17 +561,20 @@ fn inspect_image(config: &Config, image_ref: &str) -> Inspection {
         }
     };
     let inspect = || {
-        engine(&[
-            "image",
-            "inspect",
-            "--format",
-            "{{range .Config.Env}}{{println .}}{{end}}",
-            image_ref,
-        ])
+        engine(
+            &[
+                "image",
+                "inspect",
+                "--format",
+                "{{range .Config.Env}}{{println .}}{{end}}",
+                image_ref,
+            ],
+            config.call_limit,
+        )
     };
     let env = inspect().or_else(|_| {
         // Not pulled yet: `run` would have fetched it, so fetch it here.
-        let pulled = engine(&["pull", image_ref]);
+        let pulled = engine(&["pull", image_ref], config.pull_limit);
         inspect().map_err(|inspect_error| match pulled {
             Ok(_) => format!("inspect: {inspect_error}"),
             Err(pull_error) => format!("pull: {pull_error}; inspect: {inspect_error}"),
@@ -888,15 +893,19 @@ fn run_with_our_runner(
         command.args(&config.docker_args);
         command
     };
-    let step = |command: &mut Command| {
-        let out = command.output()?;
+    let step = |verb: &str, limit: Duration, command: &mut Command| {
+        let out = bounded_output(command, limit)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{verb}: {e}")))?;
         if out.status.success() {
             return Ok(());
         }
         let log = String::from_utf8_lossy(&out.stderr);
         Err(std::io::Error::other(log.trim().to_string()))
     };
+    // `create` pulls an image that is missing.
     step(
+        "create",
+        config.pull_limit,
         container_command(config, slot, job, name, "create")
             .args(["--entrypoint", CONTAINER_RUNNER_BIN])
             .arg(&job.image_ref)
@@ -905,6 +914,8 @@ fn run_with_our_runner(
     // A copy and not a mount: a mount's source is a path on the engine's host,
     // where this binary need not be.
     step(
+        "cp",
+        config.call_limit,
         docker()
             .arg("cp")
             .arg(std::env::current_exe()?)
@@ -1122,7 +1133,7 @@ fn run_container(config: &Config, slot: u32, job: &Job) {
 fn stop_job_container(config: &Config, slot: u32, name: &str) -> impl FnMut() + Send + 'static {
     let mut remove = Command::new(&config.docker_bin);
     remove.args(&config.docker_args).args(["rm", "-f", name]);
-    let limit = config.cleanup_limit;
+    let limit = config.call_limit;
     move || {
         if let Err(e) = bounded_output(&mut remove, limit) {
             eprintln!("runnerd slot {slot}: stopping the job's container: {e}");
@@ -1130,9 +1141,16 @@ fn stop_job_container(config: &Config, slot: u32, name: &str) -> impl FnMut() + 
     }
 }
 
-/// The deadline of a cleanup call to the engine (`rm`, `ps`, `kill`). Not of the
-/// job's own `run` or `start`, which take as long as the job does.
-const CLEANUP_LIMIT: Duration = Duration::from_secs(60);
+/// The deadline of a call to the engine that moves little (`rm`, `ps`, `kill`,
+/// `image inspect`, and `cp` of this binary). Not of the job's own `run` or
+/// `start`, which take as long as the job does.
+const CALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// The deadline of `pull`, and of `create`, which pulls a missing image itself.
+/// A cold pull of a multi-GB image can rightly take long, and giving up on one
+/// fails a good job, so this is far above the expected time: 30 minutes is 10 GB
+/// at under 6 MB/s.
+const PULL_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// [`Command::output`], but an engine that has not answered within `limit` has
 /// its client killed, and that is an error.
@@ -1195,7 +1213,7 @@ fn remove_container(config: &Config, name_or_id: &str) -> Removal {
         Command::new(&config.docker_bin)
             .args(&config.docker_args)
             .args(["rm", "-f", name_or_id]),
-        config.cleanup_limit,
+        config.call_limit,
     );
     match out {
         Ok(o) if o.status.success() => Removal::Removed,
@@ -1248,7 +1266,7 @@ fn own_containers(config: &Config, status: &str) -> Vec<String> {
         Command::new(&config.docker_bin)
             .args(&config.docker_args)
             .args(["ps", "-aq", "--filter", &status, "--filter", &owner]),
-        config.cleanup_limit,
+        config.call_limit,
     );
     match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
@@ -1296,7 +1314,7 @@ fn tell_to_drain(config: &Config, ids: &[String]) {
             .args(&config.docker_args)
             .args(["kill", "--signal", "USR1"])
             .args(ids),
-        config.cleanup_limit,
+        config.call_limit,
     );
     if let Err(e) = told {
         eprintln!("caos-runnerd: draining our containers: {e}");
@@ -1529,9 +1547,10 @@ mod tests {
     /// Stands in for the container engine, as the unit-test sandbox has no
     /// shell: the tests below run this test binary as `docker_bin`. It fails
     /// while a `down` file exists, and does nothing in an ordinary test run.
-    /// `run` is a worker that crashes. `ps`, `rm` and `kill` are recorded in
-    /// `calls`, and never return while a `<verb>-hangs` file exists. `rm`
-    /// otherwise fails; `ps` and `kill` fail while `<verb>-fails` exists.
+    /// `run` is a worker that crashes. Any other verb never returns while a
+    /// `<verb>-hangs` file exists. `ps`, `rm`, `kill`, `create` and `cp` are
+    /// recorded in `calls`. `rm` otherwise fails; `ps` and `kill` fail while
+    /// `<verb>-fails` exists.
     /// `ps` lists two containers, or very many while `ps-floods` exists.
     #[test]
     fn fake_engine() {
@@ -1542,21 +1561,25 @@ mod tests {
         }) else {
             return;
         };
-        match args.next().as_deref() {
+        let verb = args.next();
+        let hangs = |verb: &str| {
+            if dir.join(format!("{verb}-hangs")).exists() {
+                std::thread::sleep(Duration::from_secs(600));
+            }
+        };
+        match verb.as_deref() {
             Some("run") => {
                 eprintln!("worker crashed");
                 std::process::exit(2);
             }
-            Some(verb @ ("ps" | "rm" | "kill")) => {
+            Some(verb @ ("ps" | "rm" | "kill" | "create" | "cp")) => {
                 let mut calls = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(dir.join("calls"))
                     .unwrap();
                 writeln!(calls, "{verb}").unwrap();
-                if dir.join(format!("{verb}-hangs")).exists() {
-                    std::thread::sleep(Duration::from_secs(600));
-                }
+                hangs(verb);
                 if verb == "rm" || dir.join(format!("{verb}-fails")).exists() {
                     eprintln!("{verb} refused");
                     std::process::exit(1);
@@ -1569,7 +1592,8 @@ mod tests {
                 }
                 std::process::exit(0);
             }
-            _ => {}
+            Some(verb) => hangs(verb),
+            None => {}
         }
         if dir.join("down").exists() {
             eprintln!("engine unavailable");
@@ -1606,7 +1630,8 @@ mod tests {
             socket: None,
             grants: Mutex::new(HashMap::new()),
             old_images: Mutex::new(HashSet::new()),
-            cleanup_limit: Duration::from_secs(5),
+            call_limit: Duration::from_secs(5),
+            pull_limit: Duration::from_secs(5),
         }
     }
 
@@ -1618,7 +1643,7 @@ mod tests {
         dir
     }
 
-    /// The `ps`, `rm` and `kill` calls `fake_engine` has had, in order.
+    /// The recorded calls `fake_engine` has had, in order.
     fn calls(dir: &std::path::Path) -> Vec<String> {
         let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
         calls.lines().map(str::to_string).collect()
@@ -1633,25 +1658,31 @@ mod tests {
         });
         returns
             .recv_timeout(Duration::from_secs(60))
-            .expect("the cleanup calls return");
+            .expect("the engine calls are given up");
     }
 
-    /// Runs a job whose worker crashes on an engine that cannot remove its
-    /// container: the failure is posted before the removal is tried, and
-    /// `run_container` returns.
-    fn a_crash_is_reported_despite_removal(hangs: bool) {
+    fn a_job() -> Job {
+        Job {
+            arg_tree: "tree".to_string(),
+            nonce: "nonce".to_string(),
+            image_ref: "image".to_string(),
+            payload: String::new(),
+            renew: false,
+        }
+    }
+
+    /// Makes `config`'s server one that takes a single post, and sends on its
+    /// body and whether a removal had begun by then.
+    fn take_one_post(
+        config: &mut Config,
+        dir: &std::path::Path,
+    ) -> std::sync::mpsc::Receiver<(serde_json::Value, bool)> {
         use std::io::{BufRead, BufReader, Read};
 
-        let dir = fake_engine_dir(&format!("removal-test-{hangs}"));
-        if hangs {
-            std::fs::write(dir.join("rm-hangs"), "").unwrap();
-        }
-
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut config = fake_engine_config(&dir);
         config.server_url = format!("http://{}", listener.local_addr().unwrap());
         let (posted, posts) = std::sync::mpsc::channel();
-        let engine = dir.clone();
+        let engine = dir.to_path_buf();
         std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream);
@@ -1676,16 +1707,22 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             posted.send((body, removal_begun)).unwrap();
         });
+        posts
+    }
 
+    /// Runs a job whose worker crashes on an engine that cannot remove its
+    /// container: the failure is posted before the removal is tried, and
+    /// `run_container` returns.
+    fn a_crash_is_reported_despite_removal(hangs: bool) {
+        let dir = fake_engine_dir(&format!("removal-test-{hangs}"));
+        if hangs {
+            std::fs::write(dir.join("rm-hangs"), "").unwrap();
+        }
+
+        let mut config = fake_engine_config(&dir);
+        let posts = take_one_post(&mut config, &dir);
         returns_in_time(move || {
-            let job = Job {
-                arg_tree: "tree".to_string(),
-                nonce: "nonce".to_string(),
-                image_ref: "image".to_string(),
-                payload: String::new(),
-                renew: false,
-            };
-            run_container(&config, 0, &job);
+            run_container(&config, 0, &a_job());
             // The startup sweep meets the same engine.
             reap_leftovers(&config);
         });
@@ -1714,6 +1751,56 @@ mod tests {
     #[test]
     fn a_crash_is_reported_when_removal_never_returns() {
         a_crash_is_reported_despite_removal(true);
+    }
+
+    /// Runs a job of an image that needs this runnerd's runner, on an engine
+    /// that never answers `verb`: the job is failed.
+    fn a_job_is_failed_when_the_engine_never_answers(verb: &str) {
+        let dir = fake_engine_dir(&format!("start-test-{verb}"));
+        std::fs::write(dir.join(format!("{verb}-hangs")), "").unwrap();
+        let mut config = fake_engine_config(&dir);
+        let posts = take_one_post(&mut config, &dir);
+        config
+            .old_images
+            .lock()
+            .unwrap()
+            .insert("image".to_string());
+
+        returns_in_time(move || run_container(&config, 0, &a_job()));
+        let (body, _) = posts.try_recv().expect("the failure is posted");
+        assert_eq!(body["ok"], false);
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.contains(&format!("{verb}: no answer from the engine")),
+            "{error}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_job_is_failed_when_create_never_returns() {
+        a_job_is_failed_when_the_engine_never_answers("create");
+    }
+
+    #[test]
+    fn a_job_is_failed_when_cp_never_returns() {
+        a_job_is_failed_when_the_engine_never_answers("cp");
+    }
+
+    #[test]
+    fn an_inspect_that_never_returns_grants_nothing_and_is_retried() {
+        let dir = fake_engine_dir("inspect-test");
+        for verb in ["image", "pull"] {
+            std::fs::write(dir.join(format!("{verb}-hangs")), "").unwrap();
+        }
+        let config = fake_engine_config(&dir);
+        returns_in_time(move || {
+            assert!(!image_grants(&config, "image").socket);
+            assert!(config.grants.lock().unwrap().is_empty());
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The startup listing, the heartbeat's stop and the drain signal each
