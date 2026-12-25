@@ -3747,7 +3747,8 @@ pub(crate) fn wait_ticket(config: &Config, ticket: &str) -> Result<Vec<u8>, Http
 /// stack shared the redis, so never on a laptop. So `pending` names the server
 /// that owns it ([`server_instance`]), and every server that owns tickets holds
 /// a lease in redis ([`hold_lease`]): a pending ticket is dead only when its
-/// owner is neither this process nor a server whose lease is current.
+/// owner is not this process and redis answers that it holds no lease
+/// ([`Peer::Gone`]).
 fn live_tickets() -> &'static Mutex<HashSet<String>> {
     static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     LIVE.get_or_init(|| Mutex::new(HashSet::new()))
@@ -3818,15 +3819,32 @@ fn pending_owner(state: &str) -> Option<&str> {
     state.strip_prefix("pending ")
 }
 
-/// Whether `owner` is ANOTHER server that is alive now. This process's own
-/// tickets are [`live_tickets`]'s business, not the lease's.
-fn peer_alive(config: &Config, owner: &str) -> bool {
-    !owner.is_empty()
-        && owner != server_instance()
-        && matches!(
-            cache_get(&config.redis_addr, &lease_key(owner)),
-            Ok(Some(_))
-        )
+/// What a pending ticket's owner is, as ANOTHER server.
+enum Peer {
+    /// Its lease is current.
+    Alive,
+    /// No peer holds the ticket: redis answered that there is no lease, or the
+    /// owner is nobody or this process.
+    Gone,
+    /// The lease could not be read, which says nothing about the owner: it may
+    /// be running the work, so nothing may report or replace its ticket.
+    Unknown,
+}
+
+/// This process's own tickets are [`live_tickets`]'s business, not the lease's.
+fn peer_of(config: &Config, owner: &str) -> Peer {
+    if owner.is_empty() || owner == server_instance() {
+        return Peer::Gone;
+    }
+    let key = lease_key(owner);
+    match cache_get(&config.redis_addr, &key) {
+        Ok(Some(_)) => Peer::Alive,
+        Ok(None) => Peer::Gone,
+        Err(e) => {
+            eprintln!("ticket lease {key}: cannot read it: {e}");
+            Peer::Unknown
+        }
+    }
 }
 
 fn ticket_key(config: &Config, ticket: &str) -> String {
@@ -4067,9 +4085,14 @@ fn start_work(
             // start joins one running here. Overwriting its `pending` with ours
             // is check-then-act across processes: if the peer finishes in
             // between, its answer is replaced by a pending one its own waiters
-            // cannot account for.
-            if pending_owner(&state).is_some_and(|owner| peer_alive(config, owner)) {
-                return Ok(());
+            // cannot account for. An owner whose lease cannot be read may be
+            // that peer, so it is joined too; if it is dead, `/result` says so
+            // once the lease can be read.
+            if let Some(owner) = pending_owner(&state) {
+                match peer_of(config, owner) {
+                    Peer::Alive | Peer::Unknown => return Ok(()),
+                    Peer::Gone => {}
+                }
             }
         }
         hold_lease(config);
@@ -4135,7 +4158,14 @@ pub(crate) fn expression_result(config: &Config, ticket: &str) -> Result<Vec<u8>
         Some(owner) => {
             // Its own statement, so the lock is not held across the lease read.
             let here = live_tickets().lock().unwrap().contains(ticket);
-            if here || peer_alive(config, owner) {
+            // `pending` when the lease cannot be read: every caller asks again
+            // on it, while some end on an error.
+            let running = here
+                || match peer_of(config, owner) {
+                    Peer::Alive | Peer::Unknown => true,
+                    Peer::Gone => false,
+                };
+            if running {
                 "pending".to_string()
             } else {
                 // READ AGAIN before calling it dead: a ticket of this server's
