@@ -165,11 +165,13 @@ pub(crate) fn tool_tree_endpoint(
         }
     };
     if secrets.is_empty() {
-        git(
+        // Only a memo: a failed write costs the next caller the walk again.
+        if let Err(error) = git(
             git_dir,
             &["update-ref", &memo, tree.as_deref().unwrap_or(absent)],
-        )
-        .map_err(|e| HttpError::new(500, e))?;
+        ) {
+            eprintln!("cannot remember the approved tool at {memo}: {error}");
+        }
     }
     Ok(answer(tree.as_deref()))
 }
@@ -311,6 +313,25 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_approval_memo_write_still_answers() {
+        let fixture = crate::locator::tests::Fixture::new("approval");
+        // No `dir=`: the tool is the repository's root.
+        let digest =
+            gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"").unwrap();
+        let memo = format!("{APPROVED_REF_PREFIX}{}/{digest}", fixture.rev);
+        fixture.hold_lock(&memo);
+        let answer = tool_tree_endpoint(
+            &fixture.config,
+            &format!("locator=git+file:///unused?rev={}", fixture.rev),
+            &crate::secrets::Context::default(),
+            None,
+        );
+        let answer = answer.unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(answer, format!("{}\n", fixture.tree).into_bytes());
+        assert!(!Path::new(&fixture.config.git_dir).join(memo).exists());
+    }
 
     #[test]
     fn first_parent_back_to_since() {

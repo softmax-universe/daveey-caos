@@ -125,10 +125,11 @@ pub(crate) fn endpoint(
     }
     if !input.allow_ignored {
         let ignored = ignored_files(
-            &input.destination,
+            || git_locator::import::git(&input.destination, None),
             &config.git_dir,
             &input.commit,
             &locks.join(format!("{key}.check")),
+            |path| std::fs::remove_dir_all(path),
         )
         .map_err(|_| reject("validation-failed"))?;
         if !ignored.is_empty() {
@@ -213,11 +214,14 @@ pub(crate) fn endpoint(
 // The destination lock owns this scratch directory, including leftovers after
 // a crash. Only an index and path list are written: skip-worktree lets Git read
 // nested .gitignore blobs from the index without checking out source files.
+// `git` makes the command each step runs as. `remove` is the final cleanup,
+// passed in so a test can make it fail.
 fn ignored_files(
-    destination: &str,
+    git: impl Fn() -> Result<std::process::Command, String>,
     git_dir: &str,
     commit: &str,
     directory: &std::path::Path,
+    remove: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
 ) -> Result<Vec<Vec<u8>>, HttpError> {
     use std::fs::{self, File};
     if directory.exists() {
@@ -228,7 +232,7 @@ fn ignored_files(
     let result = (|| {
         let invalid = || HttpError::new(422, "Git ignore validation failed");
         let run = |args: &[&str], stdin: Option<File>| -> Result<Vec<u8>, HttpError> {
-            let mut command = git_locator::import::git(destination, None).map_err(|_| invalid())?;
+            let mut command = git().map_err(|_| invalid())?;
             command
                 .args(["--git-dir", git_dir, "-c", "core.bare=false"])
                 .args(["-c", "core.sparseCheckout=false", "--work-tree"])
@@ -288,7 +292,14 @@ fn ignored_files(
         .map(<[u8]>::to_vec)
         .collect())
     })();
-    fs::remove_dir_all(directory)?;
+    // The answer is known. A leftover is cleared by the next check of this
+    // destination, which fails if it cannot.
+    if let Err(error) = remove(&directory) {
+        eprintln!(
+            "cannot remove ignore-check directory {}: {error}",
+            directory.display()
+        );
+    }
     result
 }
 
@@ -345,6 +356,22 @@ fn credential_failure(stderr: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_scratch_removal_still_answers() {
+        let fixture = crate::locator::tests::Fixture::new("ignore-check");
+        let scratch = fixture.dir.join("check");
+        let ignored = ignored_files(
+            || Ok(std::process::Command::new("git")),
+            &fixture.config.git_dir,
+            &fixture.rev,
+            &scratch,
+            |_| Err(std::io::Error::other("injected removal failure")),
+        );
+        let ignored = ignored.unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(ignored, [b"x.log".to_vec()]);
+        assert!(scratch.exists());
+    }
 
     #[test]
     fn only_authentication_failures_are_certain() {

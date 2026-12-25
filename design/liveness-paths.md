@@ -140,8 +140,8 @@ The job's worker waits for the answer to `POST /trace/child` and
 | Evaluation time histogram, in memory | `compute::evaluate` | yes (atomics) | yes | none |
 | Grant record write | `secrets::record_grant` | yes, logged | delays | none |
 | Session trace of a top-level walk | `compute::evaluate` | yes | delays (`status::session_call`) | none |
-| Locator tree memo ref | `locator::resolve_root` | **no**: the request fails | **no**: no deadline on git | none |
-| Approved tool memo ref | `grant_history::tool_tree_endpoint` | **no**: the request fails | **no** | none |
+| Locator tree memo ref | `locator::resolve_root` | yes, logged | **no**: no deadline on git | `locator::tests::a_failed_tree_memo_write_still_resolves` (fails only) |
+| Approved tool memo ref | `grant_history::tool_tree_endpoint` | yes, logged | **no** | `grant_history::tests::a_failed_approval_memo_write_still_answers` (fails only) |
 | Removing fetch staging | `locator::Staging` (drop) | yes, logged | not verified | none |
 
 `secrets::records`, which reads the grant records back, is not optional. A
@@ -155,7 +155,7 @@ failed read there is remembered as "no records".
 | --- | --- | --- | --- | --- |
 | Read and write counters | `git::serve` | yes (atomics) | yes | none |
 | Removing import staging | `import::Incoming` (drop) | yes, logged | not verified | none |
-| Removing the ignore-check directory | `push::ignored_files` | **no**: the push is refused | not verified | none |
+| Removing the ignore-check directory, after the check. A leftover from an earlier check is removed before it, and that failure still refuses the push | `push::ignored_files` | yes, logged | not verified | `push::tests::a_failed_scratch_removal_still_answers` (fails only) |
 | Pruning replaced secrets, under the push lock | `secret_store::prune`, from `secret_store::push_endpoint` | yes, logged | **no**: no deadline on `git prune` | none |
 
 ## Objects and refs
