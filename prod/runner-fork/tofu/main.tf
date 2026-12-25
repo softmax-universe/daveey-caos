@@ -407,6 +407,10 @@ locals {
         script = ''
           rev=$(aws ssm get-parameter --region ${local.region} \
             --name ${aws_ssm_parameter.deployed_revision.name} --query Parameter.Value --output text)
+          # Asked once for the sign-in: under load the machine does not answer each of nix's
+          # own requests for it in time, and then what is in the cache is built again.
+          credentials=$(aws configure export-credentials --format env)
+          eval "$credentials"
           nixos-rebuild switch --refresh --flake "github:softmax-universe/daveey-caos/$rev#${role}" \
             --option extra-substituters 's3://${aws_s3_bucket.store.bucket}?region=${local.region}' \
             --option extra-trusted-public-keys "${local.cache_key}"
