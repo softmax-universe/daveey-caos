@@ -1067,6 +1067,8 @@ fn run_dispatch_inner(
                 probe: secrets.probe(),
                 priority: secrets.priority(),
                 reader_digests: secrets.reader_digests().to_vec(),
+                clients: secrets.clients().to_vec(),
+                admission: secrets.admission(),
             },
             |sub_request| start_sub_run(config, sub_request, &child_stack, secrets),
             |note| match note {
