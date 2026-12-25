@@ -99,6 +99,13 @@ if [ ! -e /dev/disk/by-label/caos-data ]; then
   [ \$(echo \"\$disks\" | wc -w) = 1 ] || { echo \"expected one data disk, found: \$disks\"; exit 1; }
   [ -z \"\$(blkid /dev/\$disks || true)\" ] || { echo 'the data disk is not empty'; exit 1; }
   mkfs.ext4 -q -L caos-data /dev/\$disks
+  udevadm settle
+fi
+# Mounted before the switch, which otherwise makes /data/caos on the root disk
+# and then hides it under this mount, and caosd finds no directory.
+if ! mountpoint -q /data; then
+  mkdir -p /data
+  mount /dev/disk/by-label/caos-data /data
 fi
 # Its own unit: the switch may restart the agent that runs this command.
 systemctl reset-failed caos-deploy 2>/dev/null || true
