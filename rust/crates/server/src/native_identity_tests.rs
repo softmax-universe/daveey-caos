@@ -7,20 +7,33 @@ use std::time::Instant;
 
 const SENTINEL: &str =
     "unforged@sha256:756e666f726765643a63616f732d72756e6e65723a76312e3100000000000000";
-fn digest(c: char) -> String {
+pub(super) fn digest(c: char) -> String {
     format!("native@sha256:{}", c.to_string().repeat(64))
 }
 
-struct Fixture {
-    config: Config,
+/// What the fake redis does with the commands a test picks out.
+#[derive(Clone, Copy)]
+pub(super) enum Fault {
+    /// Reply with an error.
+    Fails,
+    /// Keep the connection open and never reply.
+    Hangs,
+}
+pub(super) type Faults = fn(&[String]) -> Option<Fault>;
+
+pub(super) struct Fixture {
+    pub(super) config: Config,
     dir: PathBuf,
-    request: String,
+    pub(super) request: String,
     required: std::collections::BTreeMap<String, String>,
     stop: Arc<AtomicBool>,
     cache_thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_faults(|_| None)
+    }
+    pub(super) fn with_faults(faults: Faults) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "caos-native-{}-{}",
             std::process::id(),
@@ -40,6 +53,8 @@ impl Fixture {
         let done = stop.clone();
         let cache_thread = std::thread::spawn(move || {
             let mut values = HashMap::<String, String>::new();
+            let mut lists = HashMap::<String, Vec<String>>::new();
+            let mut unanswered = Vec::new();
             while !done.load(Ordering::SeqCst) {
                 let (stream, _) = match listener.accept() {
                     Ok(connection) => connection,
@@ -66,6 +81,17 @@ impl Fixture {
                     reader.read_exact(&mut bytes).unwrap();
                     args.push(String::from_utf8(bytes[..len].to_vec()).unwrap());
                 }
+                match faults(&args) {
+                    Some(Fault::Fails) => {
+                        reader.get_mut().write_all(b"-ERR injected\r\n").unwrap();
+                        continue;
+                    }
+                    Some(Fault::Hangs) => {
+                        unanswered.push(reader);
+                        continue;
+                    }
+                    None => {}
+                }
                 let reply = match args[0].as_str() {
                     "GET" => match values.get(&args[1]) {
                         Some(v) => format!("${}\r\n{v}\r\n", v.len()),
@@ -75,7 +101,19 @@ impl Fixture {
                         values.insert(args[1].clone(), args[2].clone());
                         "+OK\r\n".into()
                     }
-                    "RPUSH" | "HSET" => ":1\r\n".into(),
+                    "RPUSH" => {
+                        lists.entry(args[1].clone()).or_default().push(args[2].clone());
+                        ":1\r\n".into()
+                    }
+                    "LRANGE" => {
+                        let list = lists.get(&args[1]).cloned().unwrap_or_default();
+                        let items: String = list
+                            .iter()
+                            .map(|v| format!("${}\r\n{v}\r\n", v.len()))
+                            .collect();
+                        format!("*{}\r\n{items}", list.len())
+                    }
+                    "HSET" => ":1\r\n".into(),
                     "HGET" => "$-1\r\n".into(),
                     other => panic!("unexpected cache command {other}"),
                 };
@@ -119,14 +157,14 @@ impl Fixture {
             cache_thread: Some(cache_thread),
         }
     }
-    fn call(&self) -> Result<RunResponse, HttpError> {
+    pub(super) fn call(&self) -> Result<RunResponse, HttpError> {
         run(
             &self.config,
             &format!("req={}", self.request),
             &crate::secrets::Context::default(),
         )
     }
-    fn worker(
+    pub(super) fn worker(
         &self,
         image: Option<String>,
         release: Option<mpsc::Receiver<()>>,
@@ -155,7 +193,7 @@ impl Fixture {
             crate::runner::result(None, &serde_json::json!({"req": job["req"], "nonce": job["nonce"], "ok": true, "result": result, "worker_image": image}).to_string()).unwrap();
         })
     }
-    fn ready(&self, image: &str) {
+    pub(super) fn ready(&self, image: &str) {
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             if crate::runner::native_identity(&self.required)
