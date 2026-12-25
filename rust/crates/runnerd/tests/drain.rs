@@ -1,25 +1,48 @@
 //! `SIGUSR1`: runnerd takes no more jobs, finishes the one it has, and exits 0.
-#![cfg(target_os = "linux")]
+//!
+//! No `kill`, `sleep` or shell here: the image that the suite tests in has none. This
+//! program is runnerd's `docker` itself, which is why it has a `main` of its own.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
+use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-#[test]
-fn a_draining_runner_finishes_its_job_and_takes_no_other() {
-    let dir = std::env::temp_dir().join(format!("runnerd-drain-{}", std::process::id()));
+const SIGUSR1: std::ffi::c_int = 10;
+/// Set for the `docker` of a runner: the file that gets a line for each finished job.
+const FINISHED: &str = "DRAIN_TEST_FINISHED";
+
+fn main() {
+    if let Some(finished) = std::env::var_os(FINISHED) {
+        // The job is a container that takes two seconds.
+        if std::env::args().nth(1).as_deref() == Some("run") {
+            std::thread::sleep(Duration::from_secs(2));
+            let mut file = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(finished)
+                .unwrap();
+            writeln!(file, "done").unwrap();
+        }
+    } else if cfg!(target_os = "linux") {
+        a_draining_runner_finishes_its_job_and_takes_no_other();
+    }
+}
+
+/// A runner with one slot, on a server that has a job for every poll. It ends with the
+/// test, also with one that fails: whoever reads the test's output waits for it.
+struct Runner {
+    dir: PathBuf,
+    process: Child,
+    /// Hears of each poll.
+    polls: mpsc::Receiver<()>,
+}
+
+fn start(name: &str) -> Runner {
+    let dir = std::env::temp_dir().join(format!("runnerd-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let (docker, finished) = (dir.join("docker"), dir.join("finished"));
-    // The job is a container that takes two seconds.
-    let script = format!(
-        "#!/bin/sh\ncase \"$1\" in run) sleep 2; echo done >> {} ;; esac\n",
-        finished.display()
-    );
-    std::fs::write(&docker, script).unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // Answers every poll with a job at once, and says that it did.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -43,39 +66,66 @@ fn a_draining_runner_finishes_its_job_and_takes_no_other() {
                 body.len()
             );
             stream.get_mut().write_all(reply.as_bytes()).unwrap();
-            polled.send(()).unwrap();
+            if polled.send(()).is_err() {
+                return;
+            }
         }
     });
 
-    let mut runnerd = Command::new(env!("CARGO_BIN_EXE_runnerd"))
+    let process = Command::new(env!("CARGO_BIN_EXE_runnerd"))
         .env("CAOS_SERVER_URL", &url)
-        .env("CAOS_DOCKER_BIN", &docker)
+        .env("CAOS_DOCKER_BIN", std::env::current_exe().unwrap())
+        .env(FINISHED, dir.join("finished"))
         .env("CAOS_RUNNER_SLOTS", "1")
         .env_remove("CAOS_RUNNER_BACKEND")
         .spawn()
         .unwrap();
-    polls.recv_timeout(Duration::from_secs(10)).unwrap();
-    let pid = runnerd.id().to_string();
-    assert!(Command::new("kill")
-        .args(["-USR1", &pid])
-        .status()
-        .unwrap()
-        .success());
+    let runner = Runner {
+        dir,
+        process,
+        polls,
+    };
+    runner.polls.recv_timeout(Duration::from_secs(10)).unwrap();
+    runner
+}
 
+impl Runner {
+    fn signal(&self, signal: std::ffi::c_int) {
+        extern "C" {
+            fn kill(pid: i32, signal: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let pid = i32::try_from(self.process.id()).unwrap();
+        assert_eq!(unsafe { kill(pid, signal) }, 0);
+    }
+
+    fn jobs_done(&self) -> usize {
+        std::fs::read_to_string(self.dir.join("finished")).map_or(0, |runs| runs.lines().count())
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn a_draining_runner_finishes_its_job_and_takes_no_other() {
+    let mut runner = start("drain");
+    runner.signal(SIGUSR1);
     let started = Instant::now();
     let status = loop {
-        if let Some(status) = runnerd.try_wait().unwrap() {
+        if let Some(status) = runner.process.try_wait().unwrap() {
             break status;
         }
-        if started.elapsed() > Duration::from_secs(20) {
-            runnerd.kill().unwrap();
-            panic!("runnerd did not exit");
-        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "it did not exit"
+        );
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success(), "{status}");
-    let runs = std::fs::read_to_string(&finished).expect("the job was not finished");
-    assert_eq!(runs.lines().count(), 1);
-    assert!(polls.try_recv().is_err(), "it asked for another job");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(runner.jobs_done(), 1);
+    assert!(runner.polls.try_recv().is_err(), "it asked for another job");
 }
