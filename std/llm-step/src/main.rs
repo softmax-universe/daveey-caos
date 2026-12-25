@@ -3120,40 +3120,40 @@ fn wait_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Result<b
     // Going back to `resume` instead would evaluate the tool's path again, and
     // in the callback of that evaluation the server refuses it as a run cycle.
     loop {
-    if state.session()?.tool(&call.id)?.is_some() {
-        return Ok(true);
-    }
-    let Some(child) = state.session()?.child(&child_id)? else {
-        site.fail(state, &format!("unknown subagent {child_id}"))?;
-        return Ok(true);
-    };
-    validate_child_relay(state, &child)?;
-    let started = CallRecord {
-        id: call.id.clone(),
-        name: call.name.clone(),
-        declaration_message: site.declaration.to_string(),
-        source_tree_name: None,
-        input_commit: None,
-        status: CallStatus::Started,
-        task: Some(child.relay.clone()),
-        result: None,
-        source_tree_resolution: None,
-        files: Vec::new(),
-        files_outcome: None,
-    };
-    let expected = state.head().clone();
-    match state.try_append_at(
-        &expected,
-        Transition::ToolStart {
-            payloads: op_marker(call, "agent-wait")?,
-            record: started.clone(),
-        },
-    )? {
-        progress::TryAppend::HeadChanged(_) => continue,
-        progress::TryAppend::Appended(_) => {
-            return dispatch_wait_started(state, site.request, call, &started);
+        if state.session()?.tool(&call.id)?.is_some() {
+            return Ok(true);
         }
-    }
+        let Some(child) = state.session()?.child(&child_id)? else {
+            site.fail(state, &format!("unknown subagent {child_id}"))?;
+            return Ok(true);
+        };
+        validate_child_relay(state, &child)?;
+        let started = CallRecord {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            declaration_message: site.declaration.to_string(),
+            source_tree_name: None,
+            input_commit: None,
+            status: CallStatus::Started,
+            task: Some(child.relay.clone()),
+            result: None,
+            source_tree_resolution: None,
+            files: Vec::new(),
+            files_outcome: None,
+        };
+        let expected = state.head().clone();
+        match state.try_append_at(
+            &expected,
+            Transition::ToolStart {
+                payloads: op_marker(call, "agent-wait")?,
+                record: started.clone(),
+            },
+        )? {
+            progress::TryAppend::HeadChanged(_) => continue,
+            progress::TryAppend::Appended(_) => {
+                return dispatch_wait_started(state, site.request, call, &started);
+            }
+        }
     }
 }
 
