@@ -17,7 +17,8 @@ paths"](../ENGINEERING.md#optional-work-stays-off-liveness-paths), for
 - **not verified**: neither reading nor a test settled it.
 - **Test** is what injects the fault; **none** means nothing does.
 
-The tests named here are in `redis_liveness_tests.rs`. Their short names:
+The tests named here are in `rust/crates/server/src/redis_liveness_tests.rs`.
+Their short names:
 
 | Short | Test |
 | --- | --- |
@@ -26,13 +27,16 @@ The tests named here are in `redis_liveness_tests.rs`. Their short names:
 | T-cache | `redis_liveness_hung_cache_write_delays_the_result_by_one_timeout` |
 | T-queue | `redis_liveness_full_trace_queue_does_not_block` |
 
-They drive one `GET /run` with a native worker and no trace root. So they do
+T-queue records events directly. The other three drive one `GET /run` with a
+native worker and no trace root. So these tests do
 not reach image conversion, the receipt's image lookup, evaluation, tickets or
 session traces.
 
 Other cards cover: f891a5e480d6435c91fe2d8cd83cc6b5 (Redis connect, trace
 writes; done), 407ce22f7a8a4569ab5305bba4a58d17 (discarded `cache_set` errors)
 and 815220db36a248028fdc79c13e9711cd (registry and skopeo deadlines).
+
+`module::function` below is in `rust/crates/server/src/module.rs`.
 
 ## Every path
 
@@ -56,7 +60,7 @@ Every request that asks for work and names a reader key.
 
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
-| `requested`, `started`, `child` events | `compute::run_dispatch`, `runner::dispatch` | yes | yes | T-fail; T-trace (`child`: none) |
+| `requested`, `started`, `child` events | `compute::run_dispatch`, `compute::run_dispatch_inner`, `compute::resolve_promise` | yes | yes | T-fail; T-trace (`child`: none) |
 | Result cache reads, one before and one after claiming the flight | `compute::run_prepared_request`, `compute::claim_flight_after_miss` | yes, logged | delays, twice | none |
 | Image and layer memo reads | `compute::convert_git_image`, `compute::ensure_layer` | yes, **not logged** | delays, twice each, under a per-key lock | none |
 | Image and layer memo writes | the same two | yes, not logged (407ce22f) | delays, under the lock | none |
@@ -72,7 +76,7 @@ on the commit above (815220db).
 
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
-| `ended`, `continuation`, `out-trace` events | `compute::run_dispatch`, `compute::resolve_promise`, `runner::result` | yes | yes | `ended`: T-fail, T-trace. The others: none |
+| `ended`, `continuation`, `out-trace` events | `compute::run_dispatch`, `compute::resolve_promise`, `runner::result` to `compute::run_dispatch_inner` | yes | yes | `ended`: T-fail, T-trace. The others: none |
 | Result cache write, while the flight is held | `compute::run_dispatch_inner` | yes, logged | delays, waiters too | T-fail; T-cache |
 | The receipt's image lookup, after the result, for non-native git images | `compute::run`, `compute::receipt_image` | yes, **not logged** | delays | none |
 | Pool accounting, run-time histogram and usage counts, in memory, under the rendezvous lock | `runner::result` | not verified | not verified | none |
@@ -102,7 +106,6 @@ The ticket lease has no optional work beyond its log lines.
 | --- | --- | --- | --- | --- |
 | `requested`, `started`, `name`, `ended` events | `compute::start_work` | yes | yes | none (the same queue as above) |
 | Opening the session's trace: a **synchronous** read, once per session and server process | `status::session_call`, from `compute::start_work` and `mcp::record_call` | yes, logged | delays the run or the ticket: up to 1 s for the writers, then the read | none |
-| The server's MCP timing line | `mcp` tool call | see log lines | see log lines | none |
 
 ## A job's own trace calls
 
@@ -141,6 +144,14 @@ failed read there is remembered as "no records".
 | Removing import staging | `import::Incoming` (drop) | yes, logged | not verified | none |
 | Removing the ignore-check directory | `push::ignored_files` | **no**: the push is refused | not verified | none |
 | Pruning replaced secrets, under the push lock | `secret_store::prune`, from `secret_store::push_endpoint` | yes, logged | **no**: no deadline on `git prune` | none |
+
+## Objects and refs
+
+`/object`, `/objects`, `/read`, `/ref` and the `ref` waits (`refs::wait_for_change`).
+The only optional work found is removing temporary files (`loose::write_temp`,
+`loose::write_durable`, `loose::write_batch`; failures ignored, hang not
+verified, no test) and the reflog (`ref_files::append_reflog`), whose failure
+fails a ref move.
 
 ## Background and startup
 
