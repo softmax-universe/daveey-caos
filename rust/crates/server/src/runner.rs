@@ -1393,7 +1393,16 @@ fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
 /// Make the runner that is taking job `id` the owner of `key`, and pull every
 /// other pending job for the key into its queue. Jobs for the key that arrive
 /// from now on queue through [`offer_job`].
+///
+/// The long first lease is for a container that has yet to start. A native runner
+/// is the process that polled, so it gets the ordinary one: killed while parked, it
+/// is still handed the job, and nobody would run anything for the key until the
+/// lease lapsed.
 fn create_owner(st: &mut State, id: u64, key: String) {
+    let first_lease = match valid_native_image(&st.jobs[&id].image_ref) {
+        true => lease_ttl(),
+        false => lease_start_ttl(),
+    };
     let tenure = new_nonce(st.next_id);
     st.next_id += 1;
     let now = Instant::now();
@@ -1418,7 +1427,7 @@ fn create_owner(st: &mut State, id: u64, key: String) {
         tenure.clone(),
         Owner {
             key: key.clone(),
-            lease_until: Instant::now() + lease_start_ttl(),
+            lease_until: Instant::now() + first_lease,
             queue: waiting.into_iter().map(|(_, other)| other).collect(),
             current: Some(id),
             parked: None,
@@ -1711,9 +1720,8 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
                 // Answered from the queue at once (or evicted via Exit).
                 return match reply_rx.recv() {
                     Ok(PollReply::Job(payload)) => {
-                        let mut st = lock();
+                        // Under the lock from above: it is not reentrant.
                         consume_repoll_grace(&mut st, &pool_name, Instant::now());
-                        drop(st);
                         reply_job(&payload)
                     }
                     Ok(PollReply::Exit) => Ok(br#"{"exit":true}"#.to_vec()),
@@ -2212,6 +2220,54 @@ mod tests {
         runner.insert("affinity".into(), "instance".into());
         runner.insert(NATIVE_IDENTITY_ARG.into(), pool_oid(&other));
         assert_ne!(first, job_key(&runner));
+    }
+
+    /// An owner that asks while its queue holds a job is answered at once. This goes
+    /// through [`poll`], which takes the rendezvous lock itself: taking it again while
+    /// it holds it would stop every runner call of the server.
+    #[test]
+    fn a_poll_with_a_job_waiting_does_not_lock_twice() {
+        let key = "a-poll-with-a-job-waiting";
+        let (tenure, first, second) = {
+            let mut st = lock();
+            let _claimed = park_generic(&mut st);
+            let (first, _) = submit(&mut st, keyed(key), "first");
+            let tenure = st.jobs[&first].tenure.clone().expect("claimed");
+            let (second, _) = submit(&mut st, keyed(key), "second");
+            settle_owner(&mut st, &tenure, true);
+            (tenure, first, second)
+        };
+        let (done, answer) = mpsc::channel();
+        let body = serde_json::json!({ "tenure": tenure, "ttl_ms": 1000 }).to_string();
+        std::thread::spawn(move || done.send(poll(None, &body).map_err(|e| e.status())));
+        let answer = answer
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the poll hangs")
+            .expect("the poll fails");
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["job"]["req"], "second");
+        let mut st = lock();
+        release_owner(&mut st, &tenure);
+        remove_job(&mut st, first);
+        remove_job(&mut st, second);
+    }
+
+    /// A native runner killed while its poll was parked is still handed the next
+    /// job. Only the lease ends that, so it must not be the one for cold starts.
+    #[test]
+    fn a_native_owner_starts_with_the_ordinary_lease() {
+        let lease = |image: &str| {
+            let mut st = State::default();
+            let entries = args(&[("base", "b"), ("affinity", "a")]);
+            let (id, _events) = submit(&mut st, entries, "first-lease");
+            st.jobs.get_mut(&id).unwrap().image_ref = image.to_string();
+            let (reply, _answer) = mpsc::channel();
+            claim(&mut st, id, &reply);
+            let owner = st.owners.values().next().expect("the job is keyed");
+            owner.lease_until.duration_since(Instant::now())
+        };
+        assert!(lease(&format!("native@sha256:{}", "d".repeat(64))) <= lease_ttl());
+        assert!(lease("localhost:5000/image") > lease_ttl());
     }
 
     /// `/metrics` is what the Datadog agent's openmetrics check parses: a gauge
