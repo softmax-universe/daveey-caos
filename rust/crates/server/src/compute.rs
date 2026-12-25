@@ -5192,10 +5192,7 @@ mod registry_deadline_tests {
 
     #[test]
     fn a_large_upload_is_allowed_longer() {
-        assert_eq!(
-            upload_timeout_secs(4 << 30),
-            REGISTRY_TIMEOUT_SECS + 4096
-        );
+        assert_eq!(upload_timeout_secs(4 << 30), REGISTRY_TIMEOUT_SECS + 4096);
     }
 
     /// Not a test by itself: the child the deadline test below kills. The test
