@@ -23,8 +23,8 @@
 set -euo pipefail
 
 git=${1:?the git directory}
-minutes=${PACK_AGE_MINUTES:-120} # younger files stay as they are: they are read most
-least=${PACK_LEAST:-50000}       # fewer files are not worth a pack
+minutes=${PACK_AGE_MINUTES:-60} # younger files stay as they are: they are read most
+least=${PACK_LEAST:-300000}      # fewer files are not worth a pack: a reader looks into each
 objects=$git/objects
 work=$git/../pack-work # on the same disk, so that a pack gets its place by a rename
 export LC_ALL=C
