@@ -194,8 +194,16 @@ fn record(config: &Config, arg_tree: &str, event: Event) {
             return;
         }
     };
-    if let Err(err) = crate::compute::list_append(&config.redis_addr, &key(arg_tree), &encoded) {
-        eprintln!("warning: cannot record trace event for {arg_tree}: {err}");
+    let key = key(arg_tree);
+    let Some(queue) = writer(&config.redis_addr, &key) else {
+        return;
+    };
+    let next = Queued::Append {
+        key,
+        event: encoded,
+    };
+    if let Err(err) = queue.try_send(next) {
+        eprintln!("warning: dropping trace event for {arg_tree}: {err}");
     }
 }
 
