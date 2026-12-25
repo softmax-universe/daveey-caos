@@ -1174,56 +1174,104 @@ const REQ_REF_KEEP: std::time::Duration = std::time::Duration::from_secs(600);
 fn spawn_request_ref_pruner(git_dir: String) {
     std::thread::spawn(move || loop {
         std::thread::sleep(REQ_REF_SWEEP);
-        let mut stale = String::new();
-        let mut count = 0usize;
-        for prefix in ["refs/caos/req", "refs/caos/res"] {
-            let dir = std::path::Path::new(&git_dir).join(prefix);
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                // No directory yet (nothing pushed) is the ordinary case, not news.
-                Err(_) => continue,
-            };
-            for entry in entries.flatten() {
-                let old = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .map(|t| t.elapsed().map(|age| age > REQ_REF_KEEP).unwrap_or(false))
-                    .unwrap_or(false);
-                if !old {
-                    continue;
-                }
-                if let Some(name) = entry.file_name().to_str() {
-                    stale.push_str(&format!("delete {prefix}/{name}\n"));
-                    count += 1;
-                }
-            }
-        }
-        if count == 0 {
-            continue;
-        }
-        // Through git rather than by unlinking: it takes the same locks the
-        // push path does, and it copes with a ref that has been packed since.
-        let mut child = match std::process::Command::new("git")
-            .envs(git_env())
-            .args(["-C", &git_dir, "update-ref", "--stdin"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(e) => {
-                eprintln!("caos-server: pruning request refs: {e}");
-                continue;
-            }
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            let _ = stdin.write_all(stale.as_bytes());
-        }
-        match child.wait() {
-            Ok(_) => eprintln!("caos-server: pruned {count} stale request/result ref(s)"),
+        match sweep_request_refs(&git_dir, REQ_REF_KEEP) {
+            Ok(0) => {}
+            Ok(count) => eprintln!("caos-server: pruned {count} stale request/result ref(s)"),
             Err(e) => eprintln!("caos-server: pruning request refs: {e}"),
         }
     });
+}
+
+/// One sweep of `spawn_request_ref_pruner`: delete the request and result refs
+/// older than `keep`, and say how many. They go in one transaction, so on an
+/// error none is claimed as pruned. A directory that cannot be read is logged
+/// here, and does not stop the sweep of the other.
+fn sweep_request_refs(git_dir: &str, keep: Duration) -> Result<usize, String> {
+    let mut stale = String::new();
+    let mut count = 0usize;
+    for prefix in ["refs/caos/req", "refs/caos/res"] {
+        let dir = std::path::Path::new(git_dir).join(prefix);
+        let unreadable = |e: std::io::Error| {
+            eprintln!(
+                "caos-server: pruning request refs: reading {}: {e}",
+                dir.display()
+            )
+        };
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // No directory yet (nothing pushed) is the ordinary case, not news.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                unreadable(e);
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    unreadable(e);
+                    continue;
+                }
+            };
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| t.elapsed().map(|age| age > keep).unwrap_or(false))
+                .unwrap_or(false);
+            if !old {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                let refname = format!("{prefix}/{name}");
+                // A `*.lock` file is not a ref, and git rejects the whole
+                // batch over one name it will not accept.
+                if !ref_files::is_valid_name(&refname) {
+                    continue;
+                }
+                stale.push_str(&format!("delete {refname}\n"));
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    // Through git rather than by unlinking: it takes the same locks the
+    // push path does, and it copes with a ref that has been packed since.
+    let mut child = std::process::Command::new("git")
+        .envs(git_env())
+        .args(["-C", git_dir, "update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("starting git update-ref: {e}"))?;
+    let written = match child.stdin.take() {
+        Some(mut stdin) => {
+            use std::io::Write;
+            stdin.write_all(stale.as_bytes())
+        }
+        None => Err(std::io::Error::other("no pipe to its stdin")),
+    };
+    // Waited for even after a failed write: git's stderr says why.
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("waiting for git update-ref: {e}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    if let Err(e) = written {
+        return Err(format!(
+            "writing to git update-ref: {e} ({}: {stderr})",
+            output.status
+        ));
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "git update-ref exited with {}: {stderr}",
+            output.status
+        ));
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -1338,7 +1386,10 @@ mod tests {
         assert_eq!(join_params("", ""), "");
     }
 
-    use super::{git_settings, initialize_repo, run_required_git, settings_env};
+    use super::{
+        git_settings, initialize_repo, run_required_git, settings_env, sweep_request_refs,
+    };
+    use std::time::Duration;
     use std::process::Command;
 
     #[test]
@@ -1471,6 +1522,54 @@ mod tests {
         assert!(settings
             .iter()
             .any(|(key, value)| *key == "core.hooksPath" && value == &hooks.display().to_string()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A bare repository with `refs`, each pointing at one blob.
+    fn repo_with_refs(name: &str, refs: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("caos-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let path = dir.to_str().unwrap();
+        super::run_required_git(&["init", "-q", "--bare", path]).unwrap();
+        let mut hash = Command::new("git");
+        hash.args(["-C", path, "hash-object", "-w", "--stdin"]);
+        let blob = String::from_utf8(with_stdin(hash, b"x").stdout).unwrap();
+        for refname in refs {
+            super::run_required_git(&["-C", path, "update-ref", refname, blob.trim()]).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_sweep_deletes_old_refs_and_skips_a_left_over_lock() {
+        let refs = ["refs/caos/req/a", "refs/caos/res/b", "refs/heads/main"];
+        let dir = repo_with_refs("sweep-test", &refs);
+        let lock = dir.join("refs/caos/req/dead.lock");
+        std::fs::write(&lock, "").unwrap();
+        let path = dir.to_str().unwrap();
+
+        let young = sweep_request_refs(path, Duration::from_secs(3600));
+        assert_eq!(young, Ok(0));
+        assert!(dir.join(refs[0]).exists());
+
+        assert_eq!(sweep_request_refs(path, Duration::ZERO), Ok(2));
+        assert!(!dir.join(refs[0]).exists());
+        assert!(!dir.join(refs[1]).exists());
+        assert!(dir.join(refs[2]).exists());
+        assert!(lock.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_sweep_that_git_refuses_is_an_error_not_a_prune() {
+        let refs = ["refs/caos/req/a", "refs/caos/res/b"];
+        let dir = repo_with_refs("sweep-locked-test", &refs);
+        std::fs::write(dir.join("refs/caos/req/a.lock"), "").unwrap();
+
+        let error = sweep_request_refs(dir.to_str().unwrap(), Duration::ZERO).unwrap_err();
+        assert!(error.contains("git update-ref exited with"), "{error}");
+        assert!(error.contains("a.lock"), "{error}");
+        assert!(refs.iter().all(|name| dir.join(name).exists()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
