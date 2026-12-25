@@ -70,7 +70,7 @@ machine)
     --tag-specifications "$(tags security-group)" --query GroupId)
   # The same two openings as caosd-prod. Clients need the ticket.
   aws ec2 authorize-security-group-ingress --group-id "$sg" --ip-permissions \
-    'IpProtocol=udp,FromPort=11204,ToPort=11204,IpRanges=[{CidrIp=0.0.0.0/0,Description=caos clients}]' \
+    'IpProtocol=udp,FromPort=11204,ToPort=11207,IpRanges=[{CidrIp=0.0.0.0/0,Description=caos clients and runners}]' \
     'IpProtocol=tcp,FromPort=80,ToPort=80,IpRanges=[{CidrIp=0.0.0.0/0,Description=iroh relay}]' >/dev/null
   id=$(q ec2 run-instances --image-id "$image" --instance-type "$TYPE" --subnet-id "$SUBNET" \
     --security-group-ids "$sg" --iam-instance-profile Name=$NAME --disable-api-termination \

@@ -286,8 +286,8 @@ advertises a private address and makes every client fall back to an iroh relay
 ## The fork's own server
 
 `caosd-fork` is one machine that is separate from production: no Datadog, no
-access to the production binary cache, no runner tickets, and its own six runner
-slots. It needs what "What the machine needs first" lists, and is deployed with
+access to the production binary cache, and its own six runner slots beside the
+runners that hold its tickets. It needs what "What the machine needs first" lists, and is deployed with
 
 ```sh
 nix run github:softmax-universe/daveey-caos/<rev>#deploy-caosd-fork
