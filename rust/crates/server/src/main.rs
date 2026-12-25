@@ -82,6 +82,7 @@ mod secret_store;
 mod secrets;
 mod status;
 mod storage;
+mod threads;
 mod usage;
 
 use std::sync::Arc;
@@ -367,18 +368,16 @@ fn main() {
     // runner's poll parks for its whole TTL, and several top-level runs may be
     // in flight at once. Threads are cheap here: each mostly blocks (compute
     // fans out its own threads for parallel promise maps — see
-    // compute::resolve_promise).
+    // compute::resolve_promise), and threads::run uses them again.
     for request in server.incoming_requests() {
         let config = Arc::clone(&config);
-        std::thread::Builder::new()
-            .stack_size(compute::EVAL_STACK_BYTES)
-            .spawn(move || {
-                if let Err(err) = handle(config, request) {
-                    // Only reachable if writing the response itself fails.
-                    eprintln!("failed to send response: {err}");
-                }
-            })
-            .expect("spawning a request thread");
+        threads::run(move || {
+            if let Err(err) = handle(config, request) {
+                // Only reachable if writing the response itself fails.
+                eprintln!("failed to send response: {err}");
+            }
+        })
+        .expect("spawning a request thread");
     }
 }
 

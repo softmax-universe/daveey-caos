@@ -1143,7 +1143,7 @@ fn start_sub_run(
     let arg_tree = arg_tree.to_string();
     let stack = stack.to_vec();
     let secrets = secrets.clone();
-    std::thread::spawn(move || {
+    crate::threads::run(move || {
         let result = run_work_request(
             &config,
             &WorkRequest {
@@ -1157,8 +1157,8 @@ fn start_sub_run(
             Ok(result) => eprintln!("sub-run completed: arg_tree={arg_tree} -> {result}"),
             Err(error) => eprintln!("sub-run failed: arg_tree={arg_tree}: {}", error.message()),
         }
-    });
-    Ok(())
+    })
+    .map_err(|e| HttpError::new(500, format!("cannot start the sub-run: {e}")))
 }
 
 // ---- Single-flight -----------------------------------------------------------
@@ -4068,28 +4068,25 @@ fn start_work(
         ticket: ticket.to_string(),
         outcome: None,
     };
-    let spawned = std::thread::Builder::new()
-        .name(format!("ticket-{ticket}"))
-        .stack_size(EVAL_STACK_BYTES)
-        .spawn(move || {
-            crate::status::requested(&guard.config, &guard.ticket);
-            crate::status::started(&guard.config, &guard.ticket);
-            crate::status::named(&guard.config, &guard.ticket, &label);
-            if !guard.config.trace_root.is_empty() {
-                crate::status::session_call(
-                    &guard.config,
-                    &guard.config.trace_root,
-                    &label,
-                    &guard.ticket,
-                );
-            }
-            let outcome = work(&guard.config, &guard.ticket);
-            crate::status::ended(&guard.config, &guard.ticket, outcome.is_ok());
-            guard.finish(match outcome {
-                Ok(result) => format!("ok {result}"),
-                Err(e) => format!("failed {} {}", e.status(), e.message()),
-            });
+    let spawned = crate::threads::run(move || {
+        crate::status::requested(&guard.config, &guard.ticket);
+        crate::status::started(&guard.config, &guard.ticket);
+        crate::status::named(&guard.config, &guard.ticket, &label);
+        if !guard.config.trace_root.is_empty() {
+            crate::status::session_call(
+                &guard.config,
+                &guard.config.trace_root,
+                &label,
+                &guard.ticket,
+            );
+        }
+        let outcome = work(&guard.config, &guard.ticket);
+        crate::status::ended(&guard.config, &guard.ticket, outcome.is_ok());
+        guard.finish(match outcome {
+            Ok(result) => format!("ok {result}"),
+            Err(e) => format!("failed {} {}", e.status(), e.message()),
         });
+    });
     if let Err(e) = spawned {
         // The closure, and the guard in it, are gone: the guard's drop has
         // already recorded the failure and released the ticket.
