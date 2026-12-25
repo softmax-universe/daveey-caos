@@ -26,7 +26,7 @@ set -euo pipefail
 target="${OFFSITE_TARGET:?s3://<bucket>/<prefix>, or a directory}" # without a slash at the end
 state=${OFFSITE_STATE:-/var/lib/caos-offsite}
 seconds=${OFFSITE_SECONDS:-30}
-full_hours=${OFFSITE_FULL_HOURS:-12}
+full_hours=${OFFSITE_FULL_HOURS:-72}
 key=${OFFSITE_KEY:?the file made by age-keygen, which lies on the data disk}
 
 put() { # <file> <name>
@@ -124,7 +124,7 @@ loop() {
 }
 
 restore() {
-  local git=$1 until=${2:-99999999T999999} work all chain name after before=none first=yes
+  local git=$1 until=${2:-99999999T999999} work all chain name after before=none first=yes kept
   all=$(names | awk -v until="$until" 'substr($0, 1, 15) <= until')
   chain=$(awk '/-full/ { n = 0 } { line[n++] = $0 } END { for (i = 0; i < n; i++) print line[i] }' <<< "$all")
   case "$chain" in
@@ -155,16 +155,26 @@ restore() {
   done <<< "$chain"
   # The refs become exactly the list. Kept: what was there, beside the store.
   if [ -n "$(find "$git/refs" -type f -print -quit)" ] || [ -e "$git/packed-refs" ]; then
-    mkdir "$git/../refs-before-$before"
-    cp -a "$git/refs" "$git/../refs-before-$before/"
-    if [ -e "$git/packed-refs" ]; then mv "$git/packed-refs" "$git/../refs-before-$before/"; fi
+    kept=$git/../refs-before-$(date -u +%Y%m%dT%H%M%S)
+    mkdir "$kept"
+    cp -a "$git/refs" "$kept/"
+    if [ -e "$git/packed-refs" ]; then mv "$git/packed-refs" "$kept/"; fi
   fi
   find "$git/refs" -type f -delete
   LC_ALL=C sort -k2 "$work/refs" > "$git/packed-refs"
   cp "$work/HEAD" "$git/HEAD"
   rm -rf "$work"
   echo "caos-offsite: $git is as of $before, $(wc -l < "$git/packed-refs") refs. Looking for holes."
-  git --git-dir="$git" fsck --full --no-dangling
+  # What git calls a badly formed object ("error in tree <hash>: duplicateEntries") was
+  # stored like that: nothing is lost. Everything else it finds is.
+  local found status=0
+  found=$(LC_ALL=C git --git-dir="$git" fsck --full --no-dangling --no-progress 2>&1) || status=$?
+  if [ -n "$found" ]; then echo "$found" >&2; fi
+  if [ $((status & ~1)) -ne 0 ] || { [ "$status" -ne 0 ] &&
+    grep -qvE '^((error|warning) in [a-z]+ [0-9a-f]+|warning|notice): ' <<< "$found"; }; then
+    echo "caos-offsite: NOT complete, see above" >&2
+    return 1
+  fi
   echo "caos-offsite: complete"
 }
 

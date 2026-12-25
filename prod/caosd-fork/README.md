@@ -32,7 +32,8 @@ that gap to less than a minute, with the copies `offsite.sh` keeps in S3.
    of the snapshot, revoked ones too. The start makes new keys. Two listeners with
    one key must never be online together.
 5. Bring the store in the copy up to the last copy in S3, with the target from
-   `caos/offsite.env`. It ends with `git fsck`, and moves the refs of the snapshot to
+   `caos/offsite.env`. It ends with `git fsck` and "complete"; a badly formed tree that it
+   names was stored like that and is no loss. It moves the refs of the snapshot to
    `caos/stack/refs-before-<time>`. For an earlier moment, say after a mistake, add that
    time (`20261225T163000`, UTC).
 

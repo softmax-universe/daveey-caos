@@ -56,7 +56,7 @@ while kill -0 $writer 2>/dev/null; do "$tool" once > /dev/null; sleep 0.7; done
 sleep 1.1
 "$tool" once
 listing "$OFFSITE_GIT" > "$dir/want"
-for name in $(ls "$dir/bucket" | sort | awk 'NR % 4 == 0') "$(newest)"; do
+for name in $( (ls "$dir/bucket" | awk 'NR % 4 == 0'; newest) | sort -u); do
   "$tool" restore "$dir/r-$name.git" "${name:0:15}" > /dev/null || fail "holes as of $name"
 done
 listing "$dir/r-$(newest).git" | cmp - "$dir/want" || fail "other refs at the end"
@@ -69,6 +69,8 @@ object=$(find "$dir/old.git/objects" -type f | head -n 1)
 rm "$object"
 : > "$object"
 "$tool" restore "$dir/old.git" > /dev/null
+sleep 1.1
+"$tool" restore "$dir/old.git" > /dev/null || fail "a second restore onto it"
 listing "$dir/old.git" | cmp - "$dir/want" || fail "other refs in the older store"
 
 # A copy that could not be sent is in the next one.
@@ -90,7 +92,7 @@ cp "$dir/bucket"/* "$dir/holes/"
 rm "$dir/holes/$(ls "$dir/holes" | sort | sed -n 3p)"
 if OFFSITE_TARGET=$dir/holes "$tool" restore "$dir/h.git" > /dev/null 2>&1; then fail "a missing part went unseen"; fi
 
-# After half a day, a new chain that does not need the old one.
+# After three days, a new chain that does not need the old one.
 echo 0 > "$OFFSITE_STATE/full"
 sleep 1.1
 "$tool" once > /dev/null
@@ -106,4 +108,19 @@ sleep 1.1
 "$tool" once > /dev/null
 [[ "$(newest)" == *-full.tar.zst.age ]] || fail "no full copy with the new key"
 "$tool" restore "$dir/new.git" > /dev/null
+
+# A badly formed tree is no hole. A lost object is one, also beside such a tree.
+blob=$(echo twice | g hash-object -w --stdin)
+raw=$(sed 's/../\\x&/g' <<< "$blob")
+tree=$( (printf '100644 f\0'; printf "$raw"; printf '100644 f\0'; printf "$raw") | g hash-object -t tree -w --stdin --literally)
+g update-ref refs/heads/bad "$(g commit-tree -m bad "$tree")"
+sleep 1.1
+"$tool" once > /dev/null
+"$tool" restore "$dir/bad.git" > "$dir/log" 2>&1 || fail "a badly formed tree stops a restore"
+grep -q duplicateEntries "$dir/log" || fail "the badly formed tree is not named"
+rm "$OFFSITE_GIT/objects/${blob:0:2}/${blob:2}"
+echo 0 > "$OFFSITE_STATE/full"
+sleep 1.1
+"$tool" once > /dev/null
+if "$tool" restore "$dir/lost.git" > /dev/null 2>&1; then fail "a lost object went unseen"; fi
 echo "all passed, $(ls "$dir/bucket" | wc -l) copies"
