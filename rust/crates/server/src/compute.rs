@@ -3292,6 +3292,7 @@ fn push_manifest(config: &Config, digest: &str, data: &[u8]) -> Result<(), Strin
         let response = minreq::put(&url)
             .with_header("Content-Type", "application/vnd.oci.image.manifest.v1+json")
             .with_body(data.to_vec())
+            .with_timeout(REGISTRY_TIMEOUT_SECS)
             .send()
             .map_err(|e| format!("PUT {url}: {e}"))?;
         if (200..300).contains(&response.status_code) {
