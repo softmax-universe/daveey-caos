@@ -52,7 +52,8 @@ closes "anyone can poll jobs containing curried creds").
 {
   "required": { "base": "<oid>" },   // {} for a generic runner
   "lineage":  [ {} ],                 // ancestors' required sets, outermost first
-  "ttl_ms": 2000
+  "ttl_ms": 2000,
+  "renews": true                      // will say that it is there; may be left out
 }
 ```
 
@@ -77,6 +78,19 @@ The job payload is the rendezvous ids plus only what the runner can't derive:
   "token": "<runner token>"
 }
 ```
+
+**A runner that dies.** To a poll that says `renews`, the payload adds `"renew":
+true`. Its runner then posts `/runner/lease {nonce}` before it starts anything, and
+every few seconds until it posts the result. 410 means that the job is no longer its
+own: it must not start it, or stop it. A job whose runner says nothing within
+`CAOS_LEASE_SECS` (15s) was never started, for example because a machine died with its
+poll parked, and is offered again. One whose runner was heard and is then silent for
+`CAOS_JOB_SILENCE_SECS` (120s) fails and does not run again by itself: what it did
+outside may be done already. `caos runner` stops its job after 90s (`CAOS_JOB_ALONE_SECS`)
+without an answer from the server, so it no longer runs when the caller tries again.
+`runnerd` does the same with a container, whose image may have an older `caos`.
+Without `renews` a job has no limit, as before. For a job of an instance the first
+word is the same, and then the lease on its `tenure` counts.
 
 No `args`/`salt`: those are exactly the entries of the `req` tree, which
 IS the ArgTree (`base` and `salt` are its reserved entries — there is no `std`
