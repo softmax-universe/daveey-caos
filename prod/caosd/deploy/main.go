@@ -29,17 +29,23 @@ import (
 )
 
 const (
-	hostAttr  = "caosd-prod"
-	dataLabel = "caos-data"
-	imds      = "http://169.254.169.254"
-	irohPort  = 11204
-	// The SSM parameter a new runner host reads at first boot to switch to
-	// the revision this server runs (metta devops/tf/caos, runner.tf). A
-	// runner at another revision may not speak the server's protocol: on
-	// 2026-12-25 one that booted main failed every job it claimed.
-	revisionParam  = "/caos/deployed-revision"
+	dataLabel      = "caos-data"
+	imds           = "http://169.254.169.254"
+	irohPort       = 11204
 	revisionRegion = "us-east-1"
 )
+
+// hostAttr is the nixosConfigurations role this driver applies. The flake
+// injects another one for a server that is not production (prod/caosd-fork).
+var hostAttr = "caosd-prod"
+
+// revisionParam is the SSM parameter a new runner host reads at first boot to
+// switch to the revision this server runs (metta devops/tf/caos, runner.tf). A
+// runner at another revision may not speak the server's protocol: on
+// 2026-12-25 one that booted main failed every job it claimed. Production's
+// runners follow this one, so the driver of any other server is linked with
+// its own, or with "" to record nothing.
+var revisionParam = "/caos/deployed-revision"
 
 // defaultFlake is the flake this binary was BUILT from, injected by the flake
 // itself (-X main.defaultFlake=path:${self}). Without it the default was a
@@ -190,6 +196,15 @@ func buildSystem(flakeRef, addr string) string {
 	return strings.TrimRight(out.String(), "\n")
 }
 
+// recordRevision writes rev to the SSM parameter param, or nothing if param is "".
+func recordRevision(param, rev string) {
+	if param == "" {
+		return
+	}
+	run("aws", "ssm", "put-parameter", "--region", revisionRegion,
+		"--name", param, "--value", rev, "--overwrite")
+}
+
 func main() {
 	w.Main(func() {
 		started := time.Now()
@@ -202,6 +217,9 @@ func main() {
 			flakeRef = os.Args[1]
 		}
 
+		// First, so that a driver linked for the wrong server is seen before it
+		// changes anything.
+		fmt.Fprintf(os.Stderr, "role         %s, records its revision in %q\n", hostAttr, revisionParam)
 		w.Step("checking this machine")
 		requireDataVolume()
 
@@ -222,9 +240,8 @@ func main() {
 
 		// After the switch, so the parameter names what runs. Through the
 		// instance role, which may write only this parameter.
-		w.Step(since() + " recording " + revisionParam)
-		run("aws", "ssm", "put-parameter", "--region", revisionRegion,
-			"--name", revisionParam, "--value", rev, "--overwrite")
+		w.Step(since() + " recording the revision")
+		recordRevision(revisionParam, rev)
 
 		fmt.Fprintf(os.Stderr, "\ndone in %.1fs. 'systemctl status caosd' for the stack.\n",
 			time.Since(started).Seconds())

@@ -40,7 +40,7 @@ git -C /tmp/flake -c user.name=caos -c user.email=dev@caos commit -q -m "evaluat
 
 failed=0
 for attr in \
-  caos-cli caos-tools deploy-caosd-prod \
+  caos-cli caos-tools deploy-caosd-prod deploy-caosd-fork \
   nixosConfigurations.watchdog-prod.config.system.build.toplevel \
   nixosConfigurations.runner-prod.config.system.build.toplevel \
   nixosConfigurations.nix-prod.config.system.build.toplevel; do

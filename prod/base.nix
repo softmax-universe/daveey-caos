@@ -54,6 +54,15 @@ in
       '';
     };
 
+    datadog.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Report to Datadog. Off for a host outside production: its tags would
+        put it under the production monitors, and its key is a prod secret.
+      '';
+    };
+
     datadog.units = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ "amazon-ssm-agent.service" ];
@@ -211,13 +220,13 @@ in
       );
     };
 
-    caos.secrets.datadog-api-key = {
+    caos.secrets.datadog-api-key = lib.mkIf cfg.datadog.enable {
       secretId = "caos/datadog-api-key";
       group = "datadog";
     };
 
     services.datadog-agent = {
-      enable = true;
+      enable = cfg.datadog.enable;
       apiKeyFile = "${secretsDir}/datadog-api-key";
       site = "datadoghq.com";
       hostname = config.networking.hostName;
@@ -245,8 +254,8 @@ in
       # agent's other ports (5001 cmd, 8125 dogstatsd) do not collide.
       extraConfig.expvar_port = 5010;
     };
-    users.users.datadog.extraGroups = [ "systemd-journal" ];
-    systemd.services.datadog-agent = {
+    users.users.datadog = lib.mkIf cfg.datadog.enable { extraGroups = [ "systemd-journal" ]; };
+    systemd.services.datadog-agent = lib.mkIf cfg.datadog.enable {
       after = [ "caos-secrets.service" ];
       requires = [ "caos-secrets.service" ];
     };
