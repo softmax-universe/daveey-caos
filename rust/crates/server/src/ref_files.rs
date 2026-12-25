@@ -27,8 +27,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use gix::bstr::ByteSlice;
 
@@ -43,6 +43,23 @@ const LOCK_RETRY: Duration = Duration::from_millis(1);
 /// ever remove: the ref could not move again. A move holds its lock for
 /// milliseconds, and a git push of thousands of refs for some seconds.
 const LOCK_STALE: Duration = Duration::from_secs(300);
+
+/// When the only server on its store started, see [`only_server`].
+static ALONE_SINCE: OnceLock<SystemTime> = OnceLock::new();
+
+/// Say, before the first ref moves, that no other server uses this store. Then
+/// every lock that is older than this process is a crash's leftover, and a ref
+/// can move again at once instead of after [`LOCK_STALE`].
+pub(crate) fn only_server() {
+    // The clock of file times runs up to a tick behind.
+    let _ = ALONE_SINCE.set(SystemTime::now() - Duration::from_millis(20));
+}
+
+/// Whether nobody holds a lock from `modified` any more.
+fn is_left_over(modified: SystemTime, alone_since: Option<SystemTime>) -> bool {
+    alone_since.is_some_and(|since| modified < since)
+        || modified.elapsed().is_ok_and(|age| age >= LOCK_STALE)
+}
 
 /// How long a stopping server waits for moves that hold locks.
 const STOP_WAIT: Duration = Duration::from_secs(2);
@@ -228,17 +245,17 @@ pub(crate) fn finish_before_exit() {
     }
 }
 
-/// Remove the lock at `path` if it is older than [`LOCK_STALE`].
+/// Remove the lock at `path` if a crash left it behind (see [`is_left_over`]).
 fn remove_stale_lock(path: &Path) {
     // One at a time, or a second thread that saw the old lock could remove the
     // one that a first has taken since.
     static REMOVING: Mutex<()> = Mutex::new(());
     let _one = REMOVING.lock().unwrap_or_else(|e| e.into_inner());
-    let age = fs::symlink_metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok());
-    if age.is_some_and(|age| age >= LOCK_STALE) && fs::remove_file(path).is_ok() {
+    let Ok(modified) = fs::symlink_metadata(path).and_then(|meta| meta.modified()) else {
+        return;
+    };
+    if is_left_over(modified, ALONE_SINCE.get().copied()) && fs::remove_file(path).is_ok() {
+        let age = modified.elapsed().unwrap_or_default();
         // Not which one: a ref's name can be a secret.
         eprintln!("repair: removed a ref's lock that a crash left behind {age:?} ago");
     }
@@ -694,6 +711,22 @@ mod tests {
         file.set_modified(old).unwrap();
         let b = repo.commit("b");
         assert_eq!(repo.set(REF, &b, is(&a)), Outcome::Moved);
+    }
+
+    #[test]
+    fn only_a_server_that_is_alone_takes_a_young_lock_for_left_over() {
+        let now = SystemTime::now();
+        let second = Duration::from_secs(1);
+        // Another server may hold it.
+        assert!(!is_left_over(now - second, None));
+        assert!(is_left_over(now - LOCK_STALE - second, None));
+        // Taken before this one started, and after.
+        assert!(is_left_over(now - 2 * second, Some(now - second)));
+        assert!(!is_left_over(now - second, Some(now - 2 * second)));
+        assert!(is_left_over(
+            now - LOCK_STALE - second,
+            Some(now - 2 * LOCK_STALE)
+        ));
     }
 
     #[test]
