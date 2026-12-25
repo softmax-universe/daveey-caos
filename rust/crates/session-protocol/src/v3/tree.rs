@@ -453,7 +453,7 @@ fn compare_entries(left: &TreeEntry, right: &TreeEntry) -> Ordering {
                 .unwrap_or(if right.mode == Mode::Tree { b'/' } else { 0 });
             left_next.cmp(&right_next)
         }
-        ordering => ordering,
+        ordering @ (Ordering::Less | Ordering::Greater) => ordering,
     }
 }
 

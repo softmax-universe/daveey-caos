@@ -158,7 +158,7 @@ impl<'s> Session<'s> {
                 match entry.mode {
                     Mode::Commit => names.push(path),
                     Mode::Tree => walk(view, &path, names)?,
-                    _ => {}
+                    Mode::Blob | Mode::Link | Mode::Executable => {}
                 }
             }
             Ok(())
@@ -274,7 +274,7 @@ impl<'s> Session<'s> {
                 Event::Payload { path, bytes } => {
                     seen.payloads.entry(path).or_insert(bytes);
                 }
-                _ => {}
+                Event::Async(_) | Event::Publication(_) => {}
             }
         }
         if kind == Kind::SessionFork && in_context {
@@ -283,7 +283,18 @@ impl<'s> Session<'s> {
         }
         walk.next = match kind {
             Kind::SessionRoot => None,
-            _ => info.parents.first().cloned(),
+            Kind::SessionFork
+            | Kind::MetadataTitleSet
+            | Kind::MessageAppend
+            | Kind::ToolStart
+            | Kind::ToolComplete
+            | Kind::AsyncStart
+            | Kind::AsyncTerminal
+            | Kind::SubagentSpawn
+            | Kind::SubagentTerminal
+            | Kind::PublicationPending
+            | Kind::PublicationTerminal
+            | Kind::FilesApply => info.parents.first().cloned(),
         };
         Ok(())
     }

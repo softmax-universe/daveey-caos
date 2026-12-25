@@ -872,7 +872,7 @@ fn require_child(session: &Session<'_>, child: &str) -> Result<ChildRecord, Stri
 fn fork_format_bytes(format: paths::Format) -> &'static [u8] {
     match format {
         paths::Format::V8 => paths::FORMAT_BYTES.as_bytes(),
-        _ => paths::V7_FORMAT_BYTES.as_bytes(),
+        paths::Format::V6 | paths::Format::V7 => paths::V7_FORMAT_BYTES.as_bytes(),
     }
 }
 

@@ -349,7 +349,7 @@ fn carried_call(
         ToolResult::Failed { error } => ToolResult::Failed {
             error: moved(&error),
         },
-        cancelled => cancelled,
+        cancelled @ ToolResult::Cancelled { .. } => cancelled,
     };
     let name = record["name"].as_str().unwrap_or("tool").to_string();
     Ok(Some(Transition::ToolComplete {

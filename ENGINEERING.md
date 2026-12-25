@@ -91,8 +91,11 @@ Nothing enforces these today. Reviewers check them by hand.
   says, and report in the PR what ran and what did not.
 - **Outcome types.** No check finds an operation that folds outcomes into a
   `bool`, `None`/`nil`, empty value or timeout.
-- **Catch-all arms.** No lint rejects `_ =>` or Swift's `default` over a closed
-  type.
+- **Catch-all arms.** In the `session-protocol` crate, Clippy rejects a
+  catch-all arm only where the matched value is itself an enum other than
+  `Option` or `Result`. It does not check enums inside a tuple, `Option` or
+  other wrapper, or `matches!`. Other Rust crates and Swift's `default` are
+  unchecked.
 - **Go and Swift.** `tests/go-vet` runs `go vet` over `std/go/prelude` and the
   Go workers under `std/`. No other Go is vetted, including the modules under
   `prod/` and `integrations/`. Neither the suite nor CI runs the Swift tests in

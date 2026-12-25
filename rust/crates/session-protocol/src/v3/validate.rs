@@ -190,7 +190,18 @@ fn validate_commit_inner(store: &dyn ObjectStore, commit: &Oid) -> Result<Valida
     // A fork is re-applied in the format it was written in: its own.
     let fork_format = match kind {
         Kind::SessionFork => child.format()?,
-        _ => paths::Format::V8,
+        Kind::SessionRoot
+        | Kind::MetadataTitleSet
+        | Kind::MessageAppend
+        | Kind::ToolStart
+        | Kind::ToolComplete
+        | Kind::AsyncStart
+        | Kind::AsyncTerminal
+        | Kind::SubagentSpawn
+        | Kind::SubagentTerminal
+        | Kind::PublicationPending
+        | Kind::PublicationTerminal
+        | Kind::FilesApply => paths::Format::V8,
     };
     let applied = apply_writing(
         &mut dry_run,
@@ -390,7 +401,9 @@ fn tool_change(
         .into_iter()
         .filter_map(|event| match event {
             Event::Tool(r) => Some((r.id.clone(), r)),
-            _ => None,
+            Event::Async(_) | Event::Child(_) | Event::Publication(_) | Event::Payload { .. } => {
+                None
+            }
         })
         .collect();
     if records.len() != 1 {
@@ -409,7 +422,9 @@ fn async_change(
         .into_iter()
         .filter_map(|event| match event {
             Event::Async(r) => Some((r.task.clone(), r)),
-            _ => None,
+            Event::Tool(_) | Event::Child(_) | Event::Publication(_) | Event::Payload { .. } => {
+                None
+            }
         })
         .collect();
     if records.len() != 1 {
@@ -428,7 +443,9 @@ fn child_change(
         .into_iter()
         .filter_map(|event| match event {
             Event::Child(r) => Some((r.id.clone(), r)),
-            _ => None,
+            Event::Tool(_) | Event::Async(_) | Event::Publication(_) | Event::Payload { .. } => {
+                None
+            }
         })
         .collect();
     if records.len() != 1 {
@@ -447,7 +464,7 @@ fn publication_change(
         .into_iter()
         .filter_map(|event| match event {
             Event::Publication(r) => Some((r.id.clone(), r)),
-            _ => None,
+            Event::Tool(_) | Event::Async(_) | Event::Child(_) | Event::Payload { .. } => None,
         })
         .collect();
     if records.len() != 1 {
@@ -490,7 +507,7 @@ fn payload_changes(
                 Event::Payload { path, bytes } => path
                     .strip_prefix(&prefix)
                     .map(|name| (name.to_string(), bytes)),
-                _ => None,
+                Event::Tool(_) | Event::Async(_) | Event::Child(_) | Event::Publication(_) => None,
             })
             .collect());
     }
