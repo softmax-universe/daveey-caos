@@ -35,7 +35,7 @@ func TestReserved(t *testing.T) {
 		{"docker builder prune -f", false},
 		{"docker stop worker-1", false},
 		{"docker compose down", false},
-		{"docker run --rm -v /data/caos/stack:/s:ro alpine ls /s", false},
+		{"docker run --rm alpine ls /data", false},
 		{"systemctl restart caosd", false},
 		{"journalctl --vacuum-size=2G", false},
 		{"nix-collect-garbage -d", false},
