@@ -125,7 +125,7 @@ pub(crate) fn endpoint(
     }
     if !input.allow_ignored {
         let ignored = ignored_files(
-            &input.destination,
+            || git_locator::import::git(&input.destination, None),
             &config.git_dir,
             &input.commit,
             &locks.join(format!("{key}.check")),
@@ -214,9 +214,10 @@ pub(crate) fn endpoint(
 // The destination lock owns this scratch directory, including leftovers after
 // a crash. Only an index and path list are written: skip-worktree lets Git read
 // nested .gitignore blobs from the index without checking out source files.
-// `remove` is the final cleanup, passed in so a test can make it fail.
+// `git` makes the command each step runs as. `remove` is the final cleanup,
+// passed in so a test can make it fail.
 fn ignored_files(
-    destination: &str,
+    git: impl Fn() -> Result<std::process::Command, String>,
     git_dir: &str,
     commit: &str,
     directory: &std::path::Path,
@@ -231,7 +232,7 @@ fn ignored_files(
     let result = (|| {
         let invalid = || HttpError::new(422, "Git ignore validation failed");
         let run = |args: &[&str], stdin: Option<File>| -> Result<Vec<u8>, HttpError> {
-            let mut command = git_locator::import::git(destination, None).map_err(|_| invalid())?;
+            let mut command = git().map_err(|_| invalid())?;
             command
                 .args(["--git-dir", git_dir, "-c", "core.bare=false"])
                 .args(["-c", "core.sparseCheckout=false", "--work-tree"])
@@ -361,8 +362,8 @@ mod tests {
         let fixture = crate::locator::tests::Fixture::new("ignore-check");
         let scratch = fixture.dir.join("check");
         let ignored = ignored_files(
-            "https://host/repo",
-            &fixture.dir.join("source/.git").display().to_string(),
+            || Ok(std::process::Command::new("git")),
+            &fixture.config.git_dir,
             &fixture.rev,
             &scratch,
             |_| Err(std::io::Error::other("injected removal failure")),

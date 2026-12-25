@@ -66,6 +66,17 @@ pub(crate) fn resolve_root(
     git_ref: &GitRef,
     token: Option<&str>,
 ) -> Result<gix::ObjectId, String> {
+    resolve_with(config, git_ref, token, fetch_tree)
+}
+
+/// [`resolve_root`] with the fetch passed in, so a test can reach what follows
+/// one without running it.
+fn resolve_with(
+    config: &Config,
+    git_ref: &GitRef,
+    token: Option<&str>,
+    fetch: impl FnOnce(&Config, &str, &str, Option<&str>) -> Result<gix::ObjectId, String>,
+) -> Result<gix::ObjectId, String> {
     if git_ref.is_plain_dir() {
         return Err(format!(
             "`{}` names a directory on the machine that wrote the expression, and \
@@ -118,7 +129,7 @@ pub(crate) fn resolve_root(
              {url} names this server, so there is nowhere to fetch it from"
         ));
     }
-    let tree = fetch_tree(config, &url, &rev, token)?;
+    let tree = fetch(config, &url, &rev, token)?;
     // The ref is only a memo: the tree is already stored and known, so a failed
     // write costs the next caller a fetch and this one nothing.
     let memo = format!("{TREE_REF_PREFIX}{rev}");
@@ -322,8 +333,9 @@ impl Drop for Staging {
 pub(crate) mod tests {
     use super::*;
 
-    /// A source repository with one commit, which tracks a file its own
-    /// `.gitignore` matches, and a server store that does not hold the commit.
+    /// A server store that is also a checkout, with one commit tracking a file
+    /// its own `.gitignore` matches. The unit-test sandbox has no `timeout`, so
+    /// nothing here may reach `git_locator`'s fetch or push commands.
     pub(crate) struct Fixture {
         pub(crate) dir: PathBuf,
         pub(crate) config: Config,
@@ -347,14 +359,11 @@ pub(crate) mod tests {
                 assert!(output.status.success(), "{args:?}: {output:?}");
                 String::from_utf8(output.stdout).unwrap().trim().to_string()
             };
-            run(&["init", "-q", "--bare", "server"]);
-            run(&["init", "-q", "source"]);
-            fs::write(dir.join("source/.gitignore"), "*.log\n").unwrap();
-            fs::write(dir.join("source/x.log"), label).unwrap();
-            run(&["-C", "source", "add", "-f", ".gitignore", "x.log"]);
+            run(&["init", "-q"]);
+            fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+            fs::write(dir.join("x.log"), label).unwrap();
+            run(&["add", "-f", ".gitignore", "x.log"]);
             run(&[
-                "-C",
-                "source",
                 "-c",
                 "user.name=t",
                 "-c",
@@ -364,19 +373,19 @@ pub(crate) mod tests {
                 "-m",
                 label,
             ]);
-            let rev = run(&["-C", "source", "rev-parse", "HEAD"]);
-            let tree = run(&["-C", "source", "rev-parse", "HEAD^{tree}"]);
-            let server = dir.join("server");
+            let rev = run(&["rev-parse", "HEAD"]);
+            let tree = run(&["rev-parse", "HEAD^{tree}"]);
+            let store = dir.join(".git");
             let config = Config {
                 registry_push_url: "http://127.0.0.1:1".into(),
                 registry_pull_host: "unused".into(),
                 redis_addr: "127.0.0.1:1".into(),
                 cache_namespace: String::new(),
                 trace_root: String::new(),
-                git_dir: server.display().to_string(),
-                secrets_git: server.display().to_string(),
-                blacklist: server.join("blacklist").display().to_string(),
-                repo: gix::open(&server).unwrap().into_sync(),
+                git_dir: store.display().to_string(),
+                secrets_git: store.display().to_string(),
+                blacklist: store.join("blacklist").display().to_string(),
+                repo: gix::open(&store).unwrap().into_sync(),
             };
             Self {
                 dir,
@@ -384,14 +393,6 @@ pub(crate) mod tests {
                 rev,
                 tree,
             }
-        }
-
-        pub(crate) fn locator(&self) -> String {
-            format!(
-                "git+file://{}?rev={}",
-                self.dir.join("source").display(),
-                self.rev
-            )
         }
 
         /// Hold `refname`'s lock in the server store, so no write of it can
@@ -412,11 +413,15 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_tree_memo_write_still_resolves() {
         let fixture = Fixture::new("locator");
-        let memo = format!("{TREE_REF_PREFIX}{}", fixture.rev);
+        // A pin the store does not hold, so it has to be fetched.
+        let rev = "a".repeat(40);
+        let memo = format!("{TREE_REF_PREFIX}{rev}");
         fixture.hold_lock(&memo);
-        let git_ref = git_locator::parse_git_ref(&fixture.locator()).unwrap();
-        let tree = resolve_root(&fixture.config, &git_ref, None).unwrap();
-        assert_eq!(tree.to_string(), fixture.tree);
+        let locator = format!("git+file:///unused?rev={rev}");
+        let git_ref = git_locator::parse_git_ref(&locator).unwrap();
+        let fetched = gix::ObjectId::from_hex(fixture.tree.as_bytes()).unwrap();
+        let tree = resolve_with(&fixture.config, &git_ref, None, |_, _, _, _| Ok(fetched));
+        assert_eq!(tree, Ok(fetched));
         assert!(!Path::new(&fixture.config.git_dir).join(memo).exists());
     }
 }

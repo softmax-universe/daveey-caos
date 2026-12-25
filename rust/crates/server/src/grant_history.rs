@@ -324,7 +324,7 @@ mod tests {
         fixture.hold_lock(&memo);
         let answer = tool_tree_endpoint(
             &fixture.config,
-            &format!("locator={}", fixture.locator()),
+            &format!("locator=git+file:///unused?rev={}", fixture.rev),
             &crate::secrets::Context::default(),
             None,
         );
