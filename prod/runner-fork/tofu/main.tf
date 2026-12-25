@@ -285,6 +285,12 @@ data "aws_iam_policy_document" "machine" {
       variable = "aws:TagKeys"
       values   = [each.value.tag]
     }
+    # A request to delete tags that names none would delete them all.
+    condition {
+      test     = "Null"
+      variable = "aws:TagKeys"
+      values   = ["false"]
+    }
   }
 }
 
