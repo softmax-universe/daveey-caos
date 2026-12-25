@@ -1069,11 +1069,22 @@ fn pending_deadline_error(st: &State, job: &Job) -> HttpError {
     HttpError::new(
         503,
         format!(
-            "no runner for arg_tree {} (waited {:?}){host_detail}",
+            "no runner for arg_tree {} (waited {:?}){host_detail}; {}",
             job.arg_tree,
-            pending_timeout()
+            pending_timeout(),
+            start_note(job)
         ),
     )
+}
+
+/// Whether a job that no runner took can be sent again without repeating anything.
+/// One that a runner took first may have been put back before or after its start.
+fn start_note(job: &Job) -> &'static str {
+    if job.started {
+        "a runner took the job before and put it back"
+    } else {
+        "the job never started"
+    }
 }
 
 /// 503: a host job's pool stayed empty for `grace`.
@@ -1082,9 +1093,10 @@ fn empty_host_pool_error(st: &State, job: &Job, grace: Duration) -> HttpError {
     HttpError::new(
         503,
         format!(
-            "no runner for arg_tree {} (empty host pool for {grace:?}): no host runner registered for {}",
+            "no runner for arg_tree {} (empty host pool for {grace:?}): no host runner registered for {}; {}",
             job.arg_tree,
-            classify_job_pool(st, job, &nix_true_oid)
+            classify_job_pool(st, job, &nix_true_oid),
+            start_note(job)
         ),
     )
 }
@@ -3929,6 +3941,25 @@ mod tests {
             assert_eq!(error.status(), status);
             assert!(error.message().contains(pool), "{}", error.message());
             assert!(!error.message().contains("native@"), "{}", error.message());
+        }
+    }
+
+    #[test]
+    fn a_refused_job_says_whether_a_runner_ever_took_it() {
+        let st = State::default();
+        let now = Instant::now();
+        let mut job = mac_job("darwin-arm64/xcode", &native_image(), pending(now), now);
+        for (started, note) in [
+            (false, "; the job never started"),
+            (true, "; a runner took the job before and put it back"),
+        ] {
+            job.started = started;
+            for error in [
+                pending_deadline_error(&st, &job),
+                empty_host_pool_error(&st, &job, Duration::from_secs(30)),
+            ] {
+                assert!(error.message().ends_with(note), "{}", error.message());
+            }
         }
     }
 
