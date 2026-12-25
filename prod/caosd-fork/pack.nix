@@ -22,12 +22,17 @@
       pkgs.gnused
       pkgs.util-linux
     ];
+    # On the disk of the system: why, pack.sh says.
+    environment.PACK_WORK = "/var/lib/caos-pack/build";
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "${pkgs.runtimeShell} ${./pack.sh} /data/caos/stack/git";
-      # The server comes first.
+      StateDirectory = "caos-pack";
+      StateDirectoryMode = "0700";
+      # The server comes first. The disk has no scheduler that would know what is idle, so
+      # reads have a limit. A limit on writes would make the server wait for them.
       Nice = 19;
-      IOSchedulingClass = "idle";
+      IOReadIOPSMax = "/data/caos/stack 1000";
       MemoryMax = "4G";
       TimeoutStartSec = "6h";
       NoNewPrivileges = true;

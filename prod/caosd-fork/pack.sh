@@ -26,6 +26,10 @@ git=${1:?the git directory}
 minutes=${PACK_AGE_MINUTES:-60} # younger files stay as they are: they are read most
 least=${PACK_LEAST:-300000}      # fewer files are not worth a pack: a reader looks into each
 objects=$git/objects
+# Where the pack is built: best on another disk. The server waits for each file it writes
+# until the file system's journal is on the disk, and that waits for whatever else was
+# written there, so also for a large pack.
+build=${PACK_WORK:-$git/../pack-build}
 work=$git/../pack-work # on the same disk, so that a pack gets its place by a rename
 export LC_ALL=C
 
@@ -35,8 +39,8 @@ exec 9> "$git/../pack.lock"
 flock -n 9 || { say "another one is running" >&2; exit 1; }
 
 # What a run that was killed left behind. Nobody else packs here.
-rm -rf "$work"
-mkdir "$work"
+rm -rf "$work" "$build"
+mkdir "$work" "$build"
 find "$objects/pack" -ignore_readdir_race -maxdepth 1 -name 'tmp_*' -mmin +60 -delete
 
 ids_of() { # <idx file>, sorted as the index is
@@ -45,38 +49,47 @@ ids_of() { # <idx file>, sorted as the index is
 
 find "$objects" -ignore_readdir_race -mindepth 2 -maxdepth 2 -type f -size +0 -mmin "+$minutes" \
   -path "$objects/[0-9a-f][0-9a-f]/*" -printf '%P\n' | tr -d / |
-  { grep -xE '[0-9a-f]{40}' || true; } | sort > "$work/old"
+  { grep -xE '[0-9a-f]{40}' || true; } | sort > "$build/old"
 # One index after the other and nothing of them kept: together the packs have many times
 # more objects than there are files.
 for idx in "$objects"/pack/pack-*.idx; do
-  if [ -e "$idx" ]; then ids_of "$idx" | comm -12 "$work/old" -; fi
-done | sort -u > "$work/twice"
+  if [ -e "$idx" ]; then ids_of "$idx" | comm -12 "$build/old" -; fi
+done | sort -u > "$build/twice"
 
-sed "s|^\(..\)|$objects/\1/|" "$work/twice" | tr '\n' '\0' | xargs -0 -r rm -f
-say "$(wc -l < "$work/twice") files removed that are in a pack too"
+# In portions, because this goes through the journal too.
+sed "s|^\(..\)|$objects/\1/|" "$build/twice" | tr '\n' '\0' |
+  xargs -0 -r -n 2000 "$BASH" -c 'rm -f -- "$@" && sleep 0.2' rm
+say "$(wc -l < "$build/twice") files removed that are in a pack too"
 
-comm -23 "$work/old" "$work/twice" > "$work/ids"
-count=$(wc -l < "$work/ids")
+comm -23 "$build/old" "$build/twice" > "$build/ids"
+count=$(wc -l < "$build/ids")
 if [ "$count" -lt "$least" ]; then
   say "$count old files: no new pack"
-  rm -rf "$work"
+  rm -rf "$work" "$build"
   exit 0
 fi
 
 # Large files are compressed already, and comparing them costs the most. Short chains of
 # differences: a read of the last one in a chain reads them all.
-name=$(git --git-dir="$git" -c core.bigFileThreshold=1m -c pack.writeReverseIndex=true \
-  pack-objects -q --threads=1 --window=10 --depth=8 --window-memory=256m \
-  "$work/pack" < "$work/ids")
+git --git-dir="$git" -c core.bigFileThreshold=1m \
+  pack-objects -q --stdout --threads=1 --window=10 --depth=8 --window-memory=256m \
+  < "$build/ids" > "$build/new.pack"
+# Takes every object out of the pack and works out its hash. It knows nothing of the
+# store, so an object that only looks right there is not in this list.
+name=$(cd "$build" && GIT_CEILING_DIRECTORIES=$PWD git index-pack --threads=1 --rev-index new.pack | cut -f2)
+ids_of "$build/new.idx" | cmp - "$build/ids"
 new=$work/pack-$name
-# Reads every object and compares it with its hash.
-git verify-pack "$new.idx"
-ids_of "$new.idx" | sort | cmp - "$work/ids"
+for part in pack rev idx; do
+  # Past the memory, so that nothing of it is left for the journal to wait for.
+  dd if="$build/new.$part" of="$new.$part" bs=4M oflag=direct conv=fsync status=none
+  cmp "$build/new.$part" "$new.$part"
+done
 : > "$new.keep"
+chmod 444 "$new".*
 sync "$new".*
 for part in keep pack rev idx; do # the index makes it visible, so that is the last
   mv "$new.$part" "$objects/pack/"
 done
 sync "$objects/pack"
 say "$count files put into one pack of $(stat -c %s "$objects/pack/pack-$name.pack") bytes"
-rm -rf "$work"
+rm -rf "$work" "$build"
