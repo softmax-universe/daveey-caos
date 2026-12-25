@@ -555,7 +555,8 @@ fn form_bundle(
     };
     let salt = json["salt"].as_str().unwrap_or("");
     let arg_tree = form_arg_tree(config, &image, call, salt)?;
-    let granted = crate::secrets::granted_names(config, secrets, &args_entries(config, &arg_tree)?)?;
+    let granted =
+        crate::secrets::granted_names(config, secrets, &args_entries(config, &arg_tree)?)?;
     Ok((arg_tree, granted.join(" ")))
 }
 
