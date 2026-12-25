@@ -5,9 +5,10 @@
 //! which is the point: work runs once, so its record describes that run, and a
 //! later invocation that reuses the work reads the record the run left behind.
 //!
-//! **Nothing here may fail a run.** Every append is best-effort and warns on
-//! failure — the reliability principle ("die when unexpected things happen")
-//! is about the work, and a lost trace event is not a reason to lose the work.
+//! **Nothing here may fail or stall a run.** Every append is best-effort, is
+//! written by a thread of its own ([`writer`]) and warns on failure — the
+//! reliability principle ("die when unexpected things happen") is about the
+//! work, and a lost trace event is not a reason to lose the work.
 //!
 //! Three things follow from choosing a LIST over a rewritten blob:
 //!
@@ -28,9 +29,12 @@
 //! at the source instead: it is stored as a git object and the event carries
 //! only its hash.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -102,7 +106,90 @@ fn key(arg_tree: &str) -> String {
     format!("caos:trace:{arg_tree}")
 }
 
-/// Append one event, best-effort.
+/// Writer threads for one redis. A key always goes to the same one, so one
+/// ArgTree's events are written in the order they were recorded.
+const WRITERS: usize = 4;
+
+/// Events that can wait for one writer. A redis that has stopped answering fills
+/// this, and further events are then dropped with a warning.
+const QUEUED_EVENTS: usize = 4096;
+
+/// How long a reader waits for the events recorded before it asked.
+const CATCH_UP: Duration = Duration::from_secs(1);
+
+enum Queued {
+    Append {
+        key: String,
+        event: String,
+    },
+    /// Answered once everything queued before it has been written.
+    CaughtUp(SyncSender<()>),
+}
+
+/// The queue of the thread that writes `key` to the redis at `addr`, started on
+/// first use.
+///
+/// Trace writes have threads of their own because they are optional work on
+/// paths that others wait on: a redis that never answers must not hold up the
+/// thread that dispatches a job or delivers its result (ENGINEERING.md,
+/// "Optional work stays off liveness paths").
+fn writer(addr: &str, key: &str) -> Option<SyncSender<Queued>> {
+    type Writers = Mutex<HashMap<(String, u64), SyncSender<Queued>>>;
+    static STARTED: OnceLock<Writers> = OnceLock::new();
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let slot = (addr.to_string(), hasher.finish() % WRITERS as u64);
+    let mut writers = STARTED
+        .get_or_init(Writers::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(queue) = writers.get(&slot) {
+        return Some(queue.clone());
+    }
+    let (queue, queued) = mpsc::sync_channel(QUEUED_EVENTS);
+    let addr = addr.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("trace-writer".to_string())
+        .spawn(move || {
+            for next in queued {
+                match next {
+                    Queued::Append { key, event } => {
+                        if let Err(err) = crate::compute::list_append(&addr, &key, &event) {
+                            eprintln!("warning: cannot record trace event in {key}: {err}");
+                        }
+                    }
+                    // A reader that gave up waiting is no error.
+                    Queued::CaughtUp(reader) => {
+                        let _ = reader.send(());
+                    }
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => {
+            writers.insert(slot, queue.clone());
+            Some(queue)
+        }
+        Err(err) => {
+            eprintln!("warning: cannot start a trace writer: {err}");
+            None
+        }
+    }
+}
+
+/// Wait, for at most [`CATCH_UP`], until what this process has recorded for
+/// `key` is written, so that a reader sees it.
+fn catch_up(addr: &str, key: &str) {
+    let Some(queue) = writer(addr, key) else {
+        return;
+    };
+    let (done, wait) = mpsc::sync_channel(1);
+    if queue.try_send(Queued::CaughtUp(done)).is_err() || wait.recv_timeout(CATCH_UP).is_err() {
+        eprintln!("warning: trace writes are behind, reading {key} without them");
+    }
+}
+
+/// Append one event, best-effort, without waiting for redis.
 fn record(config: &Config, arg_tree: &str, event: Event) {
     let encoded = match serde_json::to_string(&event) {
         Ok(encoded) => encoded,
@@ -111,8 +198,16 @@ fn record(config: &Config, arg_tree: &str, event: Event) {
             return;
         }
     };
-    if let Err(err) = crate::compute::list_append(&config.redis_addr, &key(arg_tree), &encoded) {
-        eprintln!("warning: cannot record trace event for {arg_tree}: {err}");
+    let key = key(arg_tree);
+    let Some(queue) = writer(&config.redis_addr, &key) else {
+        return;
+    };
+    let next = Queued::Append {
+        key,
+        event: encoded,
+    };
+    if let Err(err) = queue.try_send(next) {
+        eprintln!("warning: dropping trace event for {arg_tree}: {err}");
     }
 }
 
@@ -346,7 +441,9 @@ impl Record {
 
 /// Read one ArgTree's record.
 pub(crate) fn read(config: &Config, arg_tree: &str) -> Record {
-    let raw = match crate::compute::list_read(&config.redis_addr, &key(arg_tree)) {
+    let key = key(arg_tree);
+    catch_up(&config.redis_addr, &key);
+    let raw = match crate::compute::list_read(&config.redis_addr, &key) {
         Ok(raw) => raw,
         Err(err) => {
             eprintln!("warning: cannot read trace record for {arg_tree}: {err}");
