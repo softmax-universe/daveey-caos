@@ -34,6 +34,10 @@ type invocation struct {
 	StandardErrorContent  string
 }
 
+// words matches any further words of the same simple command: it does not
+// cross a newline, `;`, `&` or `|`.
+const words = `(?:[ \t]+[^\s;&|]+)*[ \t]+`
+
 // reserved names the commands the runbook keeps for a human. The Claude session
 // reaches the host only through `caos-watchdog ssh`, so this is where the
 // line is enforced rather than merely described: a reboot, a redeploy, or
