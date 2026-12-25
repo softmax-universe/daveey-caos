@@ -333,9 +333,7 @@ pub enum Bound {
 ///
 /// It exists because a COMMIT binds by PATH: `:@=` on a materialized CAS path
 /// preserves the object's kind, which is how `merge` already binds `ours`, and
-/// it means no new `Arg` variant — and so no change to `worker-common`, which
-/// is spliced into the seeded rustc image and therefore part of the stack's
-/// scaffolding rather than of this tool.
+/// it means no new `Arg` variant.
 pub enum ReadyArg {
     Lit(String),
     Hash(String),
