@@ -1,0 +1,8 @@
+# tests/read-trace, as an ENTRY: evaluating this directory yields the test's ARG
+# TREE, which dev/run-test then runs.
+#
+# A WORKER TEST: std/read-trace is the subject, and the run whose trace it reads
+# is a sub-run of this test, so no client is needed.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --read-trace:@=DEEP-DEPS/read-trace
