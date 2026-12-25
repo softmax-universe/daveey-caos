@@ -479,13 +479,14 @@ resource "aws_launch_template" "machine" {
     http_put_response_hop_limit = 1
   }
 
-  tag_specifications {
-    resource_type = "instance"
-    tags          = { Name = "daveey-caos-${each.key}" }
-  }
-  tag_specifications {
-    resource_type = "volume"
-    tags          = { Name = "daveey-caos-${each.key}" }
+  # `Project` keeps others out: a role in this account may run commands on each machine
+  # that has no such tag.
+  dynamic "tag_specifications" {
+    for_each = ["instance", "volume"]
+    content {
+      resource_type = tag_specifications.value
+      tags          = { Name = "daveey-caos-${each.key}", Project = "daveey-caos" }
+    }
   }
 }
 
