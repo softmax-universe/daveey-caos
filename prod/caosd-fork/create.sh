@@ -9,6 +9,7 @@
 #   ./create.sh machine                  role, security group, instance, IP, daily snapshots
 #   ./create.sh watch                    hourly snapshots too, and an alarm on the data disk
 #   ./create.sh offsite <bucket>         the bucket for copies of the store (offsite.sh)
+#   ./create.sh offsite-read <bucket> on for a restore the server may read them; then: off
 #   ./create.sh deploy <rev>             start applying the caosd-fork role at <rev>
 #   ./create.sh deploy-status            how far that is ("exited" and "success" when done)
 #
@@ -116,26 +117,20 @@ offsite)
   aws s3api create-bucket --bucket "$bucket" --create-bucket-configuration "LocationConstraint=$AWS_REGION" >/dev/null
   aws s3api put-public-access-block --bucket "$bucket" --public-access-block-configuration \
     BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+  aws s3api put-bucket-encryption --bucket "$bucket" --server-side-encryption-configuration \
+    '{"Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]}'
+  aws s3api put-bucket-policy --bucket "$bucket" --policy "{\"Version\": \"2012-10-17\", \"Statement\": [
+    {\"Sid\": \"OnlyTls\", \"Effect\": \"Deny\", \"Principal\": \"*\", \"Action\": \"s3:*\",
+     \"Resource\": [\"arn:aws:s3:::$bucket\", \"arn:aws:s3:::$bucket/*\"], \"Condition\": {\"Bool\": {\"aws:SecureTransport\": \"false\"}}}]}"
   aws s3api put-bucket-tagging --bucket "$bucket" \
     --tagging "TagSet=[{Key=Name,Value=$NAME},{Key=Project,Value=daveey-caos}]"
-  # What the server overwrites or deletes stays for as long as a copy does.
+  # What the server overwrites stays for as long as a copy does. It cannot delete.
   aws s3api put-bucket-versioning --bucket "$bucket" --versioning-configuration Status=Enabled
   aws s3api put-bucket-lifecycle-configuration --bucket "$bucket" --lifecycle-configuration '{"Rules": [
     {"ID": "two weeks", "Status": "Enabled", "Filter": {}, "Expiration": {"Days": 14},
      "NoncurrentVersionExpiration": {"NoncurrentDays": 14}, "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}}]}'
-  # The copies have the names of private refs, which open what they name. So only the
-  # administrators read them, and the server, which has them all on its disk and needs
-  # them for a restore. It cannot delete any.
-  readers="[\"arn:aws:iam::$ACCOUNT:role/$NAME\", \"arn:aws:iam::$ACCOUNT:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_AdministratorAccess_*\", \"arn:aws:iam::$ACCOUNT:role/OrganizationAccountAccessRole\"]"
-  aws s3api put-bucket-policy --bucket "$bucket" --policy "{\"Version\": \"2012-10-17\", \"Statement\": [
-    {\"Sid\": \"FewRead\", \"Effect\": \"Deny\", \"Principal\": \"*\", \"Action\": [\"s3:GetObject\", \"s3:GetObjectVersion\"],
-     \"Resource\": \"arn:aws:s3:::$bucket/*\", \"Condition\": {\"ArnNotLike\": {\"aws:PrincipalArn\": $readers}}},
-    {\"Sid\": \"OnlyTls\", \"Effect\": \"Deny\", \"Principal\": \"*\", \"Action\": \"s3:*\",
-     \"Resource\": [\"arn:aws:s3:::$bucket\", \"arn:aws:s3:::$bucket/*\"], \"Condition\": {\"Bool\": {\"aws:SecureTransport\": \"false\"}}}]}"
   aws iam put-role-policy --role-name $NAME --policy-name offsite --policy-document \
-    "{\"Version\": \"2012-10-17\", \"Statement\": [
-    {\"Effect\": \"Allow\", \"Action\": [\"s3:PutObject\", \"s3:GetObject\"], \"Resource\": \"arn:aws:s3:::$bucket/store/*\"},
-    {\"Effect\": \"Allow\", \"Action\": \"s3:ListBucket\", \"Resource\": \"arn:aws:s3:::$bucket\"}]}"
+    "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": \"s3:PutObject\", \"Resource\": \"arn:aws:s3:::$bucket/store/*\"}]}"
   # No good look for five minutes.
   topic=$(q sns create-topic --name daveey-caos-alarms --query TopicArn)
   aws cloudwatch put-metric-alarm --alarm-name daveey-caos-offsite \
@@ -144,6 +139,19 @@ offsite)
     --evaluation-periods 1 --threshold 1 --comparison-operator LessThanThreshold --treat-missing-data breaching \
     --alarm-actions "$topic" --ok-actions "$topic"
   echo "On the server, before the next deploy: echo OFFSITE_TARGET=s3://$bucket/store > /data/caos/offsite.env"
+  ;;
+offsite-read)
+  bucket="${2:?offsite-read needs the bucket}"
+  case "${3:-}" in
+    on)
+      aws iam put-role-policy --role-name $NAME --policy-name offsite-read --policy-document \
+        "{\"Version\": \"2012-10-17\", \"Statement\": [
+        {\"Effect\": \"Allow\", \"Action\": \"s3:GetObject\", \"Resource\": \"arn:aws:s3:::$bucket/store/*\"},
+        {\"Effect\": \"Allow\", \"Action\": \"s3:ListBucket\", \"Resource\": \"arn:aws:s3:::$bucket\"}]}"
+      ;;
+    off) aws iam delete-role-policy --role-name $NAME --policy-name offsite-read ;;
+    *) echo "offsite-read <bucket> on, or off" >&2; exit 2 ;;
+  esac
   ;;
 deploy)
   rev="${2:?deploy needs the commit of the fork}"

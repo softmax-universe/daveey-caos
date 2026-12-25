@@ -34,8 +34,18 @@ sleep 1.1
 "$tool" once
 [ "$(ls "$dir/bucket" | wc -l)" = 2 ] || fail "a copy of nothing"
 listing "$OFFSITE_GIT" > "$dir/want"
-"$tool" restore "$dir/r1.git"
+"$tool" restore "$dir/r1.git" > "$dir/log" 2>&1
 listing "$dir/r1.git" | cmp - "$dir/want" || fail "other refs"
+listing "$dir/r1.git" | grep -q refs/cogora/hidden || fail "the hidden ref is lost"
+
+# No name of a ref in the log, also not of a broken one, nor in the name of a copy.
+: > "$OFFSITE_GIT/refs/cogora/broken"
+sleep 1.1
+step refs/heads/b three
+"$tool" once >> "$dir/log" 2>&1 || true
+rm "$OFFSITE_GIT/refs/cogora/broken"
+ls "$dir/bucket" >> "$dir/log"
+if grep refs/ "$dir/log"; then fail "names in the log"; fi
 
 # Written all the time, copied all the time.
 (for i in $(seq 1 1000); do step "refs/heads/w$((i % 7))" "$i"; done) &

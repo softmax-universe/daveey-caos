@@ -40,8 +40,10 @@ that gap to less than a minute, with the copies `offsite.sh` keeps in S3.
    OFFSITE_TARGET=s3://<bucket>/store offsite.sh restore <the copy>/caos/stack/git
    ```
 
-   Compare the number of refs with what you expect. After a restore the copying starts a
-   new chain: remove `/var/lib/caos-offsite` if this machine copied before.
+   The server's role may only write there. `create.sh offsite-read <bucket> on` lets it
+   read before this, and `off` ends that. Compare the number of refs with what you expect.
+   After a restore the copying starts a new chain: remove `/var/lib/caos-offsite` if this
+   machine copied before.
 6. Stop `caosd`. Unmount and detach the old disk, and keep it. Mount the copy at
    `/data` and start `caosd`.
 7. Put the new tickets into their secrets, never through a log or a terminal:

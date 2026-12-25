@@ -16,7 +16,7 @@
 #
 # It only reads the store and never holds a lock in it. If a copy fails, the next one
 # takes in what that one had. The names of private refs are in the copies, so their bucket
-# has to be as closed as the disk. They do not have the server's keys, its secrets, or the
+# has to be as closed as the disk; no file name, log or metric has one. They do not have the server's keys, its secrets, or the
 # registry: a restore starts from the last snapshot of the disk, where there is one.
 set -euo pipefail
 
@@ -65,7 +65,11 @@ once() {
   fi
   if [ "$last" = "$name" ]; then return 0; fi
 
-  git --git-dir="$git" for-each-ref --format='%(objectname) %(refname)' > "$work/refs"
+  # What git has to say names refs, so it stays out of the log.
+  if ! git --git-dir="$git" for-each-ref --format='%(objectname) %(refname)' > "$work/refs" 2> "$work/git"; then
+    echo "caos-offsite: the refs cannot be listed" >&2
+    return 1
+  fi
   cp "$git/HEAD" "$work/HEAD"
   # Names that begin with tmp_ are still being written. The clock of file times may run a
   # little behind, so this looks back further than the last copy, and leaves out what that
