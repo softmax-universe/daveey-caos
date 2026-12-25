@@ -47,6 +47,9 @@ pub struct GitStore {
     /// Commits written through this store. Each is whole when its parents are,
     /// and the remote may not hold it yet, so it is never fetched.
     written_commits: RefCell<HashSet<Oid>>,
+    /// A fetched commit comes with its history but no files: see
+    /// `fetch_history_without_files`.
+    without_files: Cell<bool>,
     #[cfg(test)]
     command_count: Cell<usize>,
 }
@@ -177,6 +180,7 @@ impl GitStore {
             object_fetcher: RefCell::new(None),
             single_objects: RefCell::new(HashSet::new()),
             written_commits: RefCell::new(HashSet::new()),
+            without_files: Cell::new(false),
             #[cfg(test)]
             command_count: Cell::new(0),
         };
@@ -345,6 +349,9 @@ impl GitStore {
             .as_deref()
             .ok_or_else(|| "no remote".to_string())?;
         let mut arguments = fetch_arguments(tip);
+        if self.without_files.get() {
+            arguments.push("--filter=tree:0".to_string());
+        }
         arguments.extend([remote.to_string(), oid.to_string()]);
         let argument_refs: Vec<&str> = arguments.iter().map(String::as_str).collect();
         let output = self.output(&argument_refs)?;
@@ -435,6 +442,57 @@ impl GitStore {
                 let commit = self.read_commit(&oid).map_err(String::from)?;
                 pending.extend(commit.parents);
             }
+        }
+        Ok(())
+    }
+
+    /// For a store that only answers `history`: fetch a commit with every
+    /// commit behind it but none of their files, which for a repository of some
+    /// age are nearly all of its bytes. `history` then brings the trees it
+    /// compares, and git itself the files that differ.
+    pub fn fetch_history_without_files(&self) {
+        self.without_files.set(true);
+    }
+
+    /// The trees `query` reads, for a store without files. Git would fetch
+    /// each missing one by itself, a request per directory; files it fetches
+    /// together, once it knows which differ.
+    fn fetch_history_trees(
+        &self,
+        head: &Oid,
+        query: &HistoryQuery,
+        path: Option<&str>,
+    ) -> Result<(), String> {
+        let mut arguments = fetch_arguments(None);
+        arguments.push("--filter=blob:none".to_string());
+        let mut wanted = Vec::new();
+        match query {
+            HistoryQuery::Log { .. } if path.is_none() => return Ok(()),
+            HistoryQuery::Log { .. } => {
+                // How many commits back the path last changed is not known. The
+                // commits are here already, so git must be told to ask anyway.
+                arguments.push("--refetch".to_string());
+                wanted.push(head.clone());
+            }
+            HistoryQuery::Show => {
+                let commit = self.read_commit(head).map_err(String::from)?;
+                wanted.push(commit.tree);
+                if let Some(parent) = commit.parents.first() {
+                    wanted.push(self.read_commit(parent).map_err(String::from)?.tree);
+                }
+            }
+            HistoryQuery::Diff { from } => {
+                for commit in [from, head] {
+                    wanted.push(self.read_commit(commit).map_err(String::from)?.tree);
+                }
+            }
+        }
+        arguments.push(self.remote.clone().ok_or("no remote")?);
+        arguments.extend(wanted.iter().map(Oid::to_string));
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let output = self.output(&arguments)?;
+        if !output.status.success() {
+            return Err(self.output_error("git fetch", &output));
         }
         Ok(())
     }
@@ -609,7 +667,14 @@ impl GitStore {
         query: HistoryQuery,
         path: Option<&str>,
     ) -> Result<String, String> {
+        let path = path.filter(|path| !path.is_empty());
         self.ensure_local(head)?;
+        if let HistoryQuery::Diff { from } = &query {
+            self.ensure_local(from)?;
+        }
+        if self.without_files.get() {
+            self.fetch_history_trees(head, &query, path)?;
+        }
         let count;
         let from;
         let mut arguments = vec!["--no-pager", "--literal-pathspecs", "-c", "color.ui=false"];
@@ -633,13 +698,12 @@ impl GitStore {
                 "--no-textconv",
             ]),
             HistoryQuery::Diff { from: base } => {
-                self.ensure_local(&base)?;
                 from = base.to_string();
                 arguments.extend(["diff", "--no-ext-diff", "--no-textconv", &from]);
             }
         }
         arguments.extend([head.as_str(), "--"]);
-        if let Some(path) = path.filter(|p| !p.is_empty()) {
+        if let Some(path) = path {
             arguments.push(path);
         }
         let output = self.output(&arguments)?;
@@ -2077,6 +2141,100 @@ mod tests {
                 paths: vec!["shared.txt".to_string()]
             }
         );
+    }
+
+    #[test]
+    fn history_reads_the_same_without_fetching_every_file() {
+        let (directory, remote, client) = remote_and_client("history-without-files");
+        for name in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+            require_git("git config", git_output(&remote, &["config", name, "true"]));
+        }
+        // Two files that never change, and one that changes in each commit but
+        // the last, whose tree is its parent's.
+        let mut writer = GitStore::open(&client, Some("caos")).unwrap();
+        let still = writer.write_blob(b"still\n").unwrap();
+        let mut commits: Vec<Oid> = Vec::new();
+        for (index, text) in ["one\n", "two\n", "three\n", "three\n"].iter().enumerate() {
+            let changed = writer.write_blob(text.as_bytes()).unwrap();
+            let entry = |name: &str, mode, oid: &Oid| TreeEntry {
+                name: name.to_string(),
+                mode,
+                oid: oid.clone(),
+            };
+            let inner = writer
+                .write_tree(&[entry("file", Mode::Blob, &changed)])
+                .unwrap();
+            let tree = writer
+                .write_tree(&[
+                    entry("dir", Mode::Tree, &inner),
+                    entry("still", Mode::Blob, &still),
+                ])
+                .unwrap();
+            let parents = commits.last().cloned().into_iter().collect::<Vec<_>>();
+            let commit = writer
+                .commit(&tree, &parents, &format!("commit {index}"), &signature())
+                .unwrap();
+            commits.push(commit);
+        }
+        writer
+            .push(&[RefUpdate {
+                refname: "refs/heads/main".to_string(),
+                new: commits.last().cloned(),
+                expected: None,
+            }])
+            .unwrap();
+
+        let open = |name: &str| {
+            let path = directory.child(name);
+            init(&path, true);
+            add_remote(&path, &remote);
+            GitStore::open(&path, Some("caos")).unwrap()
+        };
+        type Case<'a> = (&'a Oid, fn(&[Oid]) -> HistoryQuery, Option<&'a str>);
+        let cases: Vec<Case> = vec![
+            (&commits[3], |_| HistoryQuery::Log { count: 20 }, None),
+            (&commits[3], |_| HistoryQuery::Log { count: 2 }, Some("dir")),
+            (
+                &commits[3],
+                |_| HistoryQuery::Log { count: 20 },
+                Some("still"),
+            ),
+            (&commits[3], |_| HistoryQuery::Show, None),
+            (&commits[2], |_| HistoryQuery::Show, Some("dir/file")),
+            (&commits[2], |_| HistoryQuery::Show, Some("")),
+            (&commits[0], |_| HistoryQuery::Show, None),
+            (
+                &commits[3],
+                |c| HistoryQuery::Diff { from: c[0].clone() },
+                None,
+            ),
+            (
+                &commits[0],
+                |c| HistoryQuery::Diff { from: c[3].clone() },
+                None,
+            ),
+        ];
+        for (index, (head, query, path)) in cases.iter().enumerate() {
+            let whole = open(&format!("whole-{index}"));
+            let partial = open(&format!("partial-{index}"));
+            partial.fetch_history_without_files();
+            let expected = whole.history(head, query(&commits), *path).unwrap();
+            assert_eq!(
+                partial.history(head, query(&commits), *path).unwrap(),
+                expected,
+                "case {index}"
+            );
+            // Only the root commit's diff shows the file that never changes.
+            let shown = expected.contains("+still");
+            assert_eq!(partial.has_local(&still).unwrap(), shown, "case {index}");
+        }
+        let partial = open("ancestry");
+        partial.fetch_history_without_files();
+        assert_eq!(
+            partial.ancestor_revision(&commits[3], "~2").unwrap(),
+            commits[1]
+        );
+        assert!(!partial.has_local(&still).unwrap());
     }
 
     #[test]

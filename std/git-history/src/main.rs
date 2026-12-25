@@ -134,6 +134,7 @@ fn history(op: &str) -> Result<String, Failure> {
     let server = std::env::var("CAOS_SERVER_URL")
         .map_err(|_| Infra("CAOS_SERVER_URL not set".to_string()))?;
     let store = GitStore::scratch("history-git", server.trim_end_matches('/')).map_err(Infra)?;
+    store.fetch_history_without_files();
     store.ensure_local(&head).map_err(Infra)?;
     let at = |name: &str, default: &str| -> Result<Oid, Failure> {
         revision(
