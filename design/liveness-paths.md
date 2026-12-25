@@ -80,7 +80,7 @@ on the commit above (815220db, `compute::registry_deadline_tests`).
 | --- | --- | --- | --- | --- |
 | `ended`, `continuation`, `out-trace` events | `compute::run_dispatch`, `compute::resolve_promise`, `runner::result` to `compute::run_dispatch_inner` | yes | yes | `ended`: T-fail, T-trace. The others: none |
 | Result cache write, while the flight is held | `compute::run_dispatch_inner` | yes, logged | delays, waiters too | T-fail; T-cache |
-| The receipt's image lookup, after the result, for non-native git images | `compute::run`, `compute::receipt_image` | yes, **not logged** | delays | none |
+| The receipt's image lookup, after the result, for non-native git images | `compute::run_with`, `compute::receipt_image` | yes, **not logged** | delays | none |
 | Pool accounting, run-time histogram and usage counts, in memory, under the rendezvous lock | `runner::result` | not verified | not verified | none |
 
 `compute::pin_result` is not optional: a run succeeds only once its result is
