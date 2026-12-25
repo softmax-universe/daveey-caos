@@ -22,6 +22,8 @@ import (
 //     problem with six symptoms, not six tickets.
 //   - Slack hears first, from this loop, the moment the set is non-empty. The
 //     alert path does not depend on Claude, the API key, or the model.
+//   - Nor does the session depend on Slack: a failed post is logged and the
+//     loop carries on.
 //   - Then wait `settle` so the storm finishes arriving, and run ONE session
 //     over the whole set.
 //   - A session runs again only if the set GREW (a monitor it has not seen).
@@ -38,6 +40,7 @@ const (
 	maxDaily       = 8
 	sessionTimeout = 25 * time.Minute
 	maxTurns       = 80
+	notifyTimeout  = 15 * time.Second
 )
 
 type run struct {
@@ -132,32 +135,34 @@ func describe(alerts []alert) string {
 	return b.String()
 }
 
-func respond(c conf) {
+// respond is the daemon. Its caller says how to ask what is alerting and how
+// to run a session, so a test can run the loop without Datadog or claude.
+func respond(c conf, query func(conf) []alert, investigate func(conf, *incident, []alert) run) {
 	l := ledger{c.stateDir}
 	inc := l.load()
 	var pendingSince time.Time // when the current unseen alerts first appeared
 	for {
-		current := alerting(c)
+		current := query(c)
 		now := time.Now().UTC()
 
 		if len(current) == 0 {
 			if inc != nil {
 				fmt.Fprintf(os.Stderr, "%s incident %s resolved\n", now.Format(time.RFC3339), inc.ID)
-				notify(c, fmt.Sprintf("*caos: resolved* incident %s after %s. Nothing is alerting.",
+				tell(c, fmt.Sprintf("*caos: resolved* incident %s after %s. Nothing is alerting.",
 					inc.ID, now.Sub(inc.OpenedAt).Round(time.Minute)))
 				l.close(inc)
 				inc = nil
 			}
 			pendingSince = time.Time{}
-			time.Sleep(poll)
+			time.Sleep(c.poll)
 			continue
 		}
 
 		if inc == nil {
 			inc = &incident{ID: now.Format("20060102-1504"), OpenedAt: now, Alerts: map[string]alert{}}
 			fmt.Fprintf(os.Stderr, "%s incident %s opened\n", now.Format(time.RFC3339), inc.ID)
-			notify(c, fmt.Sprintf("*caos: alerting* incident %s\n%sResponder session starts in %s unless it clears.",
-				inc.ID, describe(current), settle))
+			tell(c, fmt.Sprintf("*caos: alerting* incident %s\n%sResponder session starts in %s unless it clears.",
+				inc.ID, describe(current), c.settle))
 		}
 
 		// Which of these has no session seen yet?
@@ -172,7 +177,7 @@ func respond(c conf) {
 			if _, known := inc.Alerts[a.key()]; !known {
 				inc.Alerts[a.key()] = a
 				if len(inc.Runs) > 0 {
-					notify(c, fmt.Sprintf("*caos: also alerting* in incident %s\n%s", inc.ID, describe([]alert{a})))
+					tell(c, fmt.Sprintf("*caos: also alerting* in incident %s\n%s", inc.ID, describe([]alert{a})))
 				}
 			}
 			if !seen[a.key()] {
@@ -188,39 +193,39 @@ func respond(c conf) {
 			if !inc.Escalated && len(inc.Runs) > 0 {
 				inc.Escalated = true
 				l.save(inc)
-				notify(c, fmt.Sprintf("*caos: unresolved* incident %s is still alerting after %d responder session(s). "+
+				tell(c, fmt.Sprintf("*caos: unresolved* incident %s is still alerting after %d responder session(s). "+
 					"A human needs to look; the responder will not run again unless something new alerts.",
 					inc.ID, len(inc.Runs)))
 			}
 			pendingSince = time.Time{}
 		case pendingSince.IsZero():
 			pendingSince = now
-		case now.Sub(pendingSince) >= settle:
+		case now.Sub(pendingSince) >= c.settle:
 			if len(inc.Runs) >= maxRuns {
 				if !inc.Escalated {
 					inc.Escalated = true
 					l.save(inc)
-					notify(c, fmt.Sprintf("*caos: unresolved* incident %s has used its %d sessions. A human needs to look.",
+					tell(c, fmt.Sprintf("*caos: unresolved* incident %s has used its %d sessions. A human needs to look.",
 						inc.ID, maxRuns))
 				}
 			} else if l.runsSince(now.Add(-24*time.Hour), inc) >= maxDaily {
 				if !inc.Escalated {
 					inc.Escalated = true
 					l.save(inc)
-					notify(c, fmt.Sprintf("*caos: unresolved* incident %s: the responder has run %d times in 24h and is pausing. "+
+					tell(c, fmt.Sprintf("*caos: unresolved* incident %s: the responder has run %d times in 24h and is pausing. "+
 						"A human needs to look.", inc.ID, maxDaily))
 				}
 			} else {
-				r := session(c, inc, current)
+				r := investigate(c, inc, current)
 				inc.Runs = append(inc.Runs, r)
 				inc.Escalated = false
 				l.save(inc)
-				notify(c, fmt.Sprintf("*caos: responder report* incident %s, session %d (%d turns, $%.2f, exit %d)\n%s",
+				tell(c, fmt.Sprintf("*caos: responder report* incident %s, session %d (%d turns, $%.2f, exit %d)\n%s",
 					inc.ID, len(inc.Runs), r.Turns, r.CostUSD, r.ExitCode, r.Report))
 			}
 			pendingSince = time.Time{}
 		}
-		time.Sleep(poll)
+		time.Sleep(c.poll)
 	}
 }
 
