@@ -51,6 +51,12 @@ variable "runner_max" {
   default     = 3
 }
 
+variable "runner_coglets" {
+  description = "Whether the container runners run coglets too. They then take no nix jobs, and one is always there (README.md)."
+  type        = bool
+  default     = false
+}
+
 variable "runner_instance_type" {
   description = "8 slots each (prod/runner/configuration.nix), as in production."
   type        = string
@@ -213,14 +219,20 @@ data "aws_iam_policy_document" "ec2" {
 locals {
   kinds = {
     runner = {
-      secrets    = [for s in aws_secretsmanager_secret.runner_ticket : s.arn]
-      parameters = [aws_ssm_parameter.deployed_revision.arn, aws_ssm_parameter.core_revisions.arn]
-      tag        = "caos-leaving"
+      secrets = concat(
+        [for s in aws_secretsmanager_secret.runner_ticket : s.arn],
+        var.runner_coglets ? [for s in aws_secretsmanager_secret.coglet_runner : s.arn] : [],
+      )
+      parameters = concat(
+        [aws_ssm_parameter.deployed_revision.arn, aws_ssm_parameter.core_revisions.arn],
+        var.runner_coglets ? [aws_ssm_parameter.cogorad_release.arn] : [],
+      )
+      tags = concat(["caos-leaving"], var.runner_coglets ? ["caos-coglets"] : [])
     }
     coglet-runner = {
       secrets    = [for s in aws_secretsmanager_secret.coglet_runner : s.arn]
       parameters = [aws_ssm_parameter.deployed_revision.arn, aws_ssm_parameter.cogorad_release.arn]
-      tag        = "caos-coglets"
+      tags       = ["caos-coglets"]
     }
   }
 }
@@ -283,7 +295,7 @@ data "aws_iam_policy_document" "machine" {
     condition {
       test     = "ForAllValues:StringEquals"
       variable = "aws:TagKeys"
-      values   = [each.value.tag]
+      values   = each.value.tags
     }
     # A request to delete tags that names none would delete them all.
     condition {
@@ -385,7 +397,7 @@ locals {
   # Production's has no `caos-give-up`. With it a container runner that cannot join is not
   # paid for longer than an hour; while jobs wait, the alarm asks for another. A
   # coglet runner is replaced instead, because its group must have one.
-  boot = { for kind, role in { runner = "runner-fork", coglet-runner = "coglet-runner-fork" } : kind => <<-EOT
+  boot = { for kind, role in { runner = var.runner_coglets ? "runner-fork-coglets" : "runner-fork", coglet-runner = "coglet-runner-fork" } : kind => <<-EOT
     { config, modulesPath, pkgs, ... }:
     {
       imports = [ "$${modulesPath}/virtualisation/amazon-image.nix" ];
@@ -500,7 +512,7 @@ resource "aws_launch_template" "machine" {
 
 resource "aws_autoscaling_group" "runner" {
   name                = "daveey-caos-runner"
-  min_size            = var.runner_min
+  min_size            = var.runner_coglets ? min(max(1, var.runner_min), var.runner_max) : var.runner_min
   max_size            = var.runner_max
   vpc_zone_identifier = [data.aws_subnet.server.id]
 

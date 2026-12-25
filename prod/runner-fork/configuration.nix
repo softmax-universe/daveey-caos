@@ -20,6 +20,11 @@
 # Each machine takes nix jobs too, where production has one machine for them with a disk
 # that outlives it. Here the store lives as long as the machine, and a new one starts with
 # what store-fill.nix puts there.
+#
+# With `caos.cogletRunner.enable` a machine runs coglets too, off by default. It then takes
+# no nix jobs: their builds use every core for minutes, and a coglet whose step gets no CPU
+# for 2 s is faulted. Coglets go before jobs when both want the CPU. A machine that leaves
+# hands its runtimes to the others, or to the next one if it was the last.
 {
   config,
   lib,
@@ -34,6 +39,7 @@ let
 in
 {
   imports = [
+    ../coglet-runner/configuration.nix
     ../runner/configuration.nix
     ./cache.nix
     ./image-cleanup.nix
@@ -63,7 +69,18 @@ in
     caos.datadog.enable = false;
     caos.runner.ticketPrefix = "daveey-caos/runner-ticket";
     caos.runner.token = true;
-    caos.runner.nixSlots = 3;
+    caos.runner.nixSlots = lib.mkDefault 3;
+
+    assertions = [
+      {
+        assertion = config.caos.cogletRunner.enable -> config.caos.runner.nixSlots == 0;
+        message = "A machine that runs coglets takes no nix jobs: set caos.runner.nixSlots = 0.";
+      }
+    ];
+    systemd.slices.coglets = lib.mkIf config.caos.cogletRunner.enable {
+      # The containers are in system.slice, which has 100.
+      sliceConfig.CPUWeight = 1000;
+    };
 
     systemd.timers.caos-shrink = {
       wantedBy = [ "timers.target" ];
@@ -74,7 +91,7 @@ in
       };
     };
     systemd.services.caos-runner = staysEnded;
-    systemd.services.caos-nix-runner = staysEnded;
+    systemd.services.caos-nix-runner = lib.mkIf (config.caos.runner.nixSlots > 0) staysEnded;
     systemd.services.caos-shrink = {
       description = "Leave the auto-scaling group when the other machines can do the work";
       path = [
@@ -106,7 +123,7 @@ in
             -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
           curl -sf -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1"
         }
-        runners=(caos-runner caos-nix-runner)
+        runners=(caos-runner${lib.optionalString (config.caos.runner.nixSlots > 0) " caos-nix-runner"})
         runs() { systemctl is-active --quiet "$1"; }
         # Whether one of them still runs.
         any_runs() { runs caos-runner || runs caos-nix-runner; }

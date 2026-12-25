@@ -10,6 +10,7 @@ A machine here is a **role**, named `<daemon>-<environment>`, defined as a
 | `runner-prod` | `runner/configuration.nix` | `caos-runnerd` on another machine, reaching caosd-prod by iroh |
 | `caosd-fork` | `caosd-fork/configuration.nix` | this fork's own server: the same stack with nothing of production's |
 | `runner-fork` | `runner-fork/configuration.nix` | runner-prod for the fork's own server, in a group that follows the queue |
+| `runner-fork-coglets` | `runner-fork/configuration.nix` | `runner-fork` with coglets beside the container jobs, without nix jobs. Not used by default |
 | `coglet-runner-fork` | `coglet-runner/configuration.nix` | `cogorad runtime`: Wasm coglets on the fork's own server |
 | `nix-prod` | `nix/configuration.nix` | runner-prod with `required-nix=true` and a persistent data volume: the only runner for test stacks and flake builds |
 
