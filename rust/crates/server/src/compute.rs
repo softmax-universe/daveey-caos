@@ -5077,6 +5077,155 @@ mod receipt_tests {
     }
 }
 
+/// A registry that accepts and never answers must fail the call, naming the
+/// URL, and leave the conversion lock free.
+#[cfg(test)]
+mod registry_deadline_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const SLEEPER_ENV: &str = "CAOS_TEST_SLEEPER";
+
+    /// The stub's URL, and how many connections it has accepted. It holds each
+    /// one open for as long as the test process lives.
+    fn silent_registry() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream.unwrap());
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (url, accepted)
+    }
+
+    /// A config over a fresh object database, with no redis to answer.
+    fn config(registry: &str) -> (Config, PathBuf) {
+        let dir = temp_dir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let config = Config {
+            registry_push_url: registry.into(),
+            registry_pull_host: "unused".into(),
+            redis_addr: "127.0.0.1:1".into(),
+            cache_namespace: String::new(),
+            trace_root: String::new(),
+            git_dir: dir.display().to_string(),
+            secrets_git: dir.display().to_string(),
+            blacklist: dir.join("blacklist").display().to_string(),
+            repo: gix::open(&dir).unwrap().into_sync(),
+        };
+        (config, dir)
+    }
+
+    #[test]
+    fn a_silent_registry_fails_the_conversion_and_frees_the_lock() {
+        let (registry, accepted) = silent_registry();
+        let (config, dir) = config(&registry);
+        let repo = config.repo.to_thread_local();
+        let entry = |name: &str, content: &str| gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Blob.into(),
+            filename: name.into(),
+            oid: repo.write_blob(content).unwrap().detach(),
+        };
+        let tree = gix::objs::Tree {
+            entries: vec![
+                entry("base", "docker://registry.invalid/base:latest"),
+                entry("config.json", "{}"),
+            ],
+        };
+        let image = repo.write_object(&tree).unwrap().to_string();
+
+        // Two callers of one key: whichever waits gets the lock once the first
+        // gives up, and makes its own request.
+        let (sent, answers) = mpsc::channel();
+        for _ in 0..2 {
+            let (config, image, sent) = (config.clone(), image.clone(), sent.clone());
+            std::thread::spawn(move || sent.send(convert_git_image(&config, &image)));
+        }
+        for _ in 0..2 {
+            let error = answers
+                .recv_timeout(Duration::from_secs(60))
+                .expect("a conversion is still waiting on the silent registry")
+                .unwrap_err();
+            assert!(
+                error.starts_with(&format!("GET {registry}/v2/caos/manifests/base-")),
+                "{error}"
+            );
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_silent_registry_fails_both_pushes() {
+        let (registry, _) = silent_registry();
+        let (config, dir) = config(&registry);
+        let (sent, answers) = mpsc::channel();
+        std::thread::spawn(move || {
+            sent.send(push_blob(&config, "sha256:00", b"blob")).unwrap();
+            sent.send(push_manifest(&config, "sha256:00", b"{}"))
+                .unwrap();
+        });
+        for start in [
+            format!("POST {registry}/v2/caos/blobs/uploads/: "),
+            format!("PUT {registry}/v2/caos/manifests/sha256:00: "),
+        ] {
+            let error = answers
+                .recv_timeout(Duration::from_secs(60))
+                .expect("a push is still waiting on the silent registry")
+                .unwrap_err();
+            assert!(error.starts_with(&start), "{error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_large_upload_is_allowed_longer() {
+        assert_eq!(
+            upload_timeout_secs(4 << 30),
+            REGISTRY_TIMEOUT_SECS + 4096
+        );
+    }
+
+    /// Not a test by itself: the child the deadline test below kills. The test
+    /// binary is the one program sure to exist where these run.
+    #[test]
+    fn sleeper() {
+        if std::env::var_os(SLEEPER_ENV).is_some() {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_limit_is_killed() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "compute::registry_deadline_tests::sleeper"])
+            .env(SLEEPER_ENV, "1");
+        let started = Instant::now();
+        assert_eq!(
+            status_within(&mut command, Duration::from_secs(1)).unwrap(),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(60));
+
+        command.env_remove(SLEEPER_ENV);
+        let status = status_within(&mut command, Duration::from_secs(60)).unwrap();
+        assert!(status.is_some_and(|status| status.success()));
+    }
+}
+
 #[cfg(test)]
 mod trace_label_tests {
     use super::trace_label;
