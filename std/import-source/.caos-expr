@@ -12,4 +12,8 @@ Import an HTTPS Git repository as a new, unchanged snapshot. Returns its full co
 @root
 @request-id
 END
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --github:@=DEEP-DEPS/github --help=$HELP
+# COMPILED ONCE, not `go run` per job (std/go-runtime says why): one call runs two
+# stages of this worker.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --github:@=DEEP-DEPS/github --help=$HELP

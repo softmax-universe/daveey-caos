@@ -115,9 +115,10 @@ One call does, in order:
    recorded as the publication's terminal transition as soon as it is known.
 5. **Find or open each PR**, bottom to top, when the repository is on
    GitHub (`api.github.com`, the same `github-token` secret `std/github`
-   uses). `GET /pulls?head=<owner>:<branch>&state=open`; none means `POST
-   /pulls` with the chained base (the trunk, or the branch below), the
-   description's title and body, and `draft` when asked. An existing PR
+   uses). The pull requests were read with the heads, in step 3; none open
+   means `POST /pulls` with the chained base (the trunk, or the branch
+   below), the description's title and body, and `draft` when asked. The
+   pushes and these calls are one batch of `std/github`. An existing PR
    whose title or body differs from the description is `PATCH`ed; one whose
    base branch differs is `PATCH`ed too, unless it is in a GitHub stack (see
    below).

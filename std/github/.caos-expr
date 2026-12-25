@@ -1,6 +1,6 @@
 # The `github` tool (design/agent-github.md, "PRs"; design/tool-contract.md,
-# "One grant"): the std/go worker image with this directory's program curried
-# onto it, plus the `help` it is described by. The github-token is granted to
+# "One grant"): this directory's program, compiled into a std/go-runtime image,
+# plus the `help` it is described by. The github-token is granted to
 # this image, and the other git tools mount it as DEEP-DEPS/github and hand it
 # their remote work, so this one grant covers them all.
 #
@@ -51,4 +51,8 @@ answered: false on the one that got no answer.
 @param [batch] A JSON array of operations, described above, in place of method, path and body.
 @request-id
 END
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --help=$HELP
+# COMPILED ONCE, not `go run` per job (std/go-runtime says why). A git tool runs
+# this image at every step, and its own stages in between.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --help=$HELP

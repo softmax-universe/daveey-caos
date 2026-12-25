@@ -18,4 +18,8 @@ Publish the stack directory `root` (such as sources/repo; std/GIT.md, "Stacks") 
 @root
 @request-id
 END
-curry --base:@=DEEP-DEPS/go --worker1:@=worker.go --github:@=DEEP-DEPS/github --help=$HELP
+# COMPILED ONCE, not `go run` per job (std/go-runtime says why): one call runs
+# several stages of this worker.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --github:@=DEEP-DEPS/github --help=$HELP

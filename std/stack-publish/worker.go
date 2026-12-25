@@ -16,12 +16,14 @@
 //	       current name, every branch's head and its pull requests, and
 //	       refuse a layer whose PR has merged with none open
 //	push   push every layer, bottom to top, leased on the head just read (or,
-//	       with force, on the caller's `expected`); the batch stops at the
-//	       first push that does not land
-//	list   read each branch's open pull request
-//	prs    open the missing pull requests and update the stale ones
+//	       with force, on the caller's `expected`), then open the missing
+//	       pull requests and update the stale ones; the batch stops at the
+//	       first operation that does not succeed
 //	link   link them as a GitHub stack
 //	done   render the receipt
+//
+// Every batch costs two jobs (std/github's and this worker's next stage), so
+// a stage is added only where an operation needs the answer to another.
 //
 // With dry-run, `start` reads the heads and `dry` renders the plan.
 package main
@@ -102,7 +104,7 @@ type StackRef struct {
 	Size     int64 `json:"size"`
 }
 
-// PR is a layer's pull request as the `prs` stage leaves it. Deferred is the
+// PR is a layer's pull request as the `push` stage leaves it. Deferred is the
 // base it still needs, when its stack membership makes the link stage do it.
 type PR struct {
 	Number   int64     `json:"number"`
@@ -123,8 +125,9 @@ type State struct {
 	Layers       []Layer  `json:"layers"`
 	Expected     []string `json:"expected"` // per layer: the lease, or "" before it is known
 	Lines        []string `json:"lines"`
+	Notes        []string `json:"notes"` // per layer: what is done to its open PR, or ""
 	PRs          []PR     `json:"prs"`
-	Creates      []int    `json:"creates"` // the layers whose PR the `prs` batch opens, in op order
+	Creates      []int    `json:"creates"` // the layers whose PR the `push` batch opens, in op order
 	Patches      int      `json:"patches"` // how many of its ops follow the creates
 	StackLine    string   `json:"stack_line"`
 }
@@ -140,7 +143,7 @@ func next(stage string, ops []map[string]any, s *State) {
 	id := arg("request-id")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch:@=/cas/batch",
 		"--request-id="+id+"-"+stage)
-	then := w.Caos("curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+	then := w.Caos("curry", "--base:@=/cas/args/base",
 		"--github:@=/cas/args/github", "--stage="+stage, "--request-id="+id, "--state:@=/cas/state")
 	w.Caos("run-request-then", request, "--then:hash="+then)
 }
@@ -458,19 +461,26 @@ func heads(s *State) []map[string]any {
 	return ops
 }
 
-// observe reads the answer to `heads`: the repository's name, the heads, and
-// each branch's pull requests. It returns the heads, a line for each layer
-// whose PR has merged with none open, or the first problem instead, if any.
-func observe(s *State) ([]string, []string, string) {
+// observed is what the remote holds before anything is pushed.
+type observed struct {
+	heads  []string         // per layer: its branch's head, or "absent"
+	open   []map[string]any // per layer: its branch's open pull request, or nil
+	merged []string         // a line for each layer whose PR has merged with none open
+}
+
+// observe reads the answer to `heads`: the repository's name into the state,
+// the heads, and each branch's pull requests; or returns the first problem.
+func observe(s *State) (observed, string) {
 	n := len(s.Layers)
 	skip := 0
 	if s.Owner != "" {
 		skip = 1
 	}
 	rs := results(n + skip + skip*n)
+	out := observed{open: make([]map[string]any, n)}
 	if skip == 1 {
 		if rs[0]["ok"] != true {
-			return nil, nil, "reading the repository: " + why(rs[0])
+			return out, "reading the repository: " + why(rs[0])
 		}
 		if body, ok := rs[0]["body"].(map[string]any); ok {
 			owner, _ := body["owner"].(map[string]any)
@@ -479,38 +489,38 @@ func observe(s *State) ([]string, []string, string) {
 			}
 		}
 	}
-	var out []string
 	for i, r := range rs[skip : skip+n] {
 		if r["ok"] != true {
-			return nil, nil, why(r) + " for branch " + s.Layers[i].Branch
+			return out, why(r) + " for branch " + s.Layers[i].Branch
 		}
 		head := str(r["head"])
 		if head == "" {
 			head = "absent"
 		}
-		out = append(out, head)
+		out.heads = append(out.heads, head)
 	}
-	var merged []string
 	for i, r := range rs[skip+n:] {
 		if r["ok"] != true {
-			return nil, nil, why(r) + " for branch " + s.Layers[i].Branch
+			return out, why(r) + " for branch " + s.Layers[i].Branch
 		}
-		open, number := false, int64(0)
+		number := int64(0)
 		found, _ := r["body"].([]any)
 		for _, raw := range found {
 			pr, _ := raw.(map[string]any)
 			switch {
 			case str(pr["state"]) == "open":
-				open = true
+				if out.open[i] == nil {
+					out.open[i] = pr
+				}
 			case pr["merged_at"] != nil && number == 0:
 				number = num(pr["number"])
 			}
 		}
-		if !open && number != 0 {
-			merged = append(merged, fmt.Sprintf("%s (branch %s): PR #%d is merged and none is open", s.Layers[i].Name, s.Layers[i].Branch, number))
+		if out.open[i] == nil && number != 0 {
+			out.merged = append(out.merged, fmt.Sprintf("%s (branch %s): PR #%d is merged and none is open", s.Layers[i].Name, s.Layers[i].Branch, number))
 		}
 	}
-	return out, merged, ""
+	return out, ""
 }
 
 // mergedRefusal says why a layer whose PR has merged, with none open, is not
@@ -538,7 +548,7 @@ func header(s *State) string {
 }
 
 func dry(s *State) {
-	observed, merged, problem := observe(s)
+	remote, problem := observe(s)
 	var out strings.Builder
 	out.WriteString("dry run: nothing pushed or changed.\n" + header(s))
 	for _, l := range s.Layers {
@@ -549,26 +559,33 @@ func dry(s *State) {
 	} else {
 		out.WriteString("remote heads (expected, for a force push):\n")
 		for i, l := range s.Layers {
-			fmt.Fprintf(&out, "%s %s\n", l.Branch, observed[i])
+			fmt.Fprintf(&out, "%s %s\n", l.Branch, remote.heads[i])
 		}
 	}
-	if len(merged) > 0 {
-		out.WriteString("stack-publish would refuse: " + mergedRefusal(merged) + "\n")
+	if len(remote.merged) > 0 {
+		out.WriteString("stack-publish would refuse: " + mergedRefusal(remote.merged) + "\n")
 	}
 	answer(out.String(), false)
 }
 
 func push(s *State) {
-	observed, merged, problem := observe(s)
+	owner, repo := s.Owner, s.Repo
+	remote, problem := observe(s)
 	if problem != "" {
 		answer("stack-publish: "+problem+"; nothing was pushed\n", true)
 		return
 	}
-	if len(merged) > 0 {
-		refuse("%s", mergedRefusal(merged))
+	if s.Owner != owner || s.Repo != repo {
+		// Renamed: the pull requests were looked up under the old owner, whom
+		// no branch belongs to. Read again under the name GitHub gave.
+		next("push", heads(s), s)
+		return
+	}
+	if len(remote.merged) > 0 {
+		refuse("%s", mergedRefusal(remote.merged))
 	}
 	if !s.Force {
-		s.Expected = observed
+		s.Expected = remote.heads
 	}
 	var ops []map[string]any
 	for i, l := range s.Layers {
@@ -577,13 +594,15 @@ func push(s *State) {
 			"expected": s.Expected[i], "force": s.Force, "allow_ignored": s.AllowIgnored,
 		})
 	}
-	next("list", ops, s)
+	if s.Owner != "" {
+		ops = append(ops, planPRs(s, remote.open)...)
+	}
+	next("link", ops, s)
 }
 
-// list reads the pushes, and for a fully pushed stack on github.com reads each
-// branch's open pull request.
-func list(s *State) {
-	rs := results(len(s.Layers))
+// pushed reads the pushes into a line per layer, and returns the problem that
+// stopped them, if one did.
+func pushed(s *State, rs []map[string]any) string {
 	var problem string
 	for i, l := range s.Layers {
 		r := rs[i]
@@ -621,21 +640,7 @@ func list(s *State) {
 		}
 		s.Lines = append(s.Lines, line)
 	}
-	if problem != "" {
-		done(s, problem)
-		return
-	}
-	if s.Owner == "" {
-		s.StackLine = s.Repository + " is not on github.com: branches pushed, no pull requests opened"
-		done(s, "")
-		return
-	}
-	var ops []map[string]any
-	for _, l := range s.Layers {
-		ops = append(ops, map[string]any{"op": "api", "method": "GET",
-			"path": fmt.Sprintf("/repos/%s/%s/pulls?head=%s:%s&state=open", s.Owner, s.Repo, s.Owner, l.Branch)})
-	}
-	next("prs", ops, s)
+	return problem
 }
 
 func normalize(text string) string {
@@ -650,28 +655,23 @@ func stackOf(pr map[string]any) *StackRef {
 	return &StackRef{num(stack["number"]), num(stack["position"]), num(stack["size"])}
 }
 
-// prs reads each branch's open pull request and plans the changes: open the
-// missing ones on the branch below, bring the text and base of the rest in
-// line with the plan. A base change for a PR in a GitHub stack waits for the
-// link stage, which has to unstack it first.
-func prs(s *State) {
-	rs := results(len(s.Layers))
+// planPRs plans the changes to the pull requests, from each branch's open one:
+// open the missing ones on the branch below, bring the text and base of the
+// rest in line with the plan. A base change for a PR in a GitHub stack waits
+// for the link stage, which has to unstack it first.
+func planPRs(s *State, open []map[string]any) []map[string]any {
 	repo := fmt.Sprintf("/repos/%s/%s", s.Owner, s.Repo)
 	var creates, patches []map[string]any
 	s.PRs = make([]PR, len(s.Layers))
+	s.Notes = make([]string, len(s.Layers))
 	for i, l := range s.Layers {
-		if rs[i]["ok"] != true {
-			done(s, "the branches are pushed, but GitHub refused while handling the pull requests: "+why(rs[i]))
-			return
-		}
-		found, _ := rs[i]["body"].([]any)
-		if len(found) == 0 {
+		pr := open[i]
+		if pr == nil {
 			s.Creates = append(s.Creates, i)
 			creates = append(creates, map[string]any{"op": "api", "method": "POST", "path": repo + "/pulls",
 				"body": map[string]any{"title": l.Title, "head": l.Branch, "base": l.Base, "body": l.Body, "draft": s.Draft}})
 			continue
 		}
-		pr, _ := found[0].(map[string]any)
 		number := num(pr["number"])
 		baseRef := ""
 		if b, ok := pr["base"].(map[string]any); ok {
@@ -698,18 +698,13 @@ func prs(s *State) {
 				"path": fmt.Sprintf("%s/pulls/%d", repo, number), "body": patch})
 		}
 		if len(notes) == 0 {
-			s.Lines[i] += fmt.Sprintf("  PR #%d unchanged", number)
+			s.Notes[i] = fmt.Sprintf("  PR #%d unchanged", number)
 		} else {
-			s.Lines[i] += fmt.Sprintf("  PR #%d: %s", number, strings.Join(notes, ", "))
+			s.Notes[i] = fmt.Sprintf("  PR #%d: %s", number, strings.Join(notes, ", "))
 		}
 	}
 	s.Patches = len(patches)
-	ops := append(creates, patches...)
-	if len(ops) == 0 {
-		link(s)
-		return
-	}
-	next("link", ops, s)
+	return append(creates, patches...)
 }
 
 // StackPlan is what the link stage does, from where each PR is now.
@@ -767,23 +762,39 @@ func stacks(prs []PR) []int64 {
 	return out
 }
 
-// link reads the PR changes, when there were any, and links the PRs as a
-// GitHub stack, or brings the one they are in up to date.
+// link reads the pushes and the PR changes, and links the PRs as a GitHub
+// stack, or brings the one they are in up to date.
 func link(s *State) {
-	if arg("stage") == "link" {
-		rs := results(len(s.Creates) + s.Patches)
-		for k, r := range rs {
-			if r["ok"] != true {
-				done(s, "the branches are pushed, but GitHub refused while handling the pull requests: "+why(r))
-				return
-			}
-			if k < len(s.Creates) {
-				i := s.Creates[k]
-				body, _ := r["body"].(map[string]any)
-				s.PRs[i] = PR{Number: num(body["number"])}
-				s.Lines[i] += fmt.Sprintf("  PR #%d created, base %s", s.PRs[i].Number, s.Layers[i].Base)
-			}
+	n := len(s.Layers)
+	rs := results(n + len(s.Creates) + s.Patches)
+	if problem := pushed(s, rs[:n]); problem != "" {
+		done(s, problem)
+		return
+	}
+	if s.Owner == "" {
+		s.StackLine = s.Repository + " is not on github.com: branches pushed, no pull requests opened"
+		done(s, "")
+		return
+	}
+	problem := ""
+	for k, r := range rs[n:] {
+		if r["ok"] != true {
+			problem = "the branches are pushed, but GitHub refused while handling the pull requests: " + why(r)
+			break
 		}
+		if k < len(s.Creates) {
+			i := s.Creates[k]
+			body, _ := r["body"].(map[string]any)
+			s.PRs[i] = PR{Number: num(body["number"])}
+			s.Notes[i] = fmt.Sprintf("  PR #%d created, base %s", s.PRs[i].Number, s.Layers[i].Base)
+		}
+	}
+	for i := range s.Lines {
+		s.Lines[i] += s.Notes[i]
+	}
+	if problem != "" {
+		done(s, problem)
+		return
 	}
 	var numbers []int64
 	var deferred []int
@@ -905,10 +916,6 @@ func main() {
 			dry(load())
 		case "push":
 			push(load())
-		case "list":
-			list(load())
-		case "prs":
-			prs(load())
 		case "link":
 			link(load())
 		case "done":

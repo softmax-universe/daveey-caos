@@ -101,7 +101,7 @@ func start() {
 	id := arg("request-id")
 	request := w.Caos("prepare-request", "--base:@=/cas/args/github", "--batch="+string(batch),
 		"--request-id="+id+"-import")
-	args := []string{"curry", "--base:@=/cas/args/base", "--worker1:@=/cas/args/worker1",
+	args := []string{"curry", "--base:@=/cas/args/base",
 		"--github:@=/cas/args/github", "--stage=done", "--request-id=" + id,
 		"--source=" + source, "--into=" + arg("into"), "--revision=" + arg("revision")}
 	if w.Exists(root) {
