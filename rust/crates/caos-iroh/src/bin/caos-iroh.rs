@@ -57,8 +57,8 @@ usage:
           never removes the relays, so a client always has a way in.
           --runner-only answers ONE HTTP/1.1 request per stream and only the
           paths a runner and its workers use (/runner/*, /object, /ref, /run,
-          /eval, /status, /sub-run, /trace/*, git smart HTTP); anything else
-          is a 403 and never reaches the server. Mint a ticket for a runner
+          /eval, /status, /sub-run, /trace/*, git smart HTTP), plus GET
+          /usage for Cogora; anything else is a 403 and never reaches the server. Mint a ticket for a runner
           host with it, so that host cannot reach /mcp or /secrets/push.
   listen  bind a loopback port (default: any free one) and forward every
           connection to the ticket, so a program that only dials

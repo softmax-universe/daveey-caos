@@ -185,6 +185,29 @@ mod tests {
         );
     }
 
+    /// Through the route itself: another key's work is not in the answer, not
+    /// even as a digest or a count.
+    #[test]
+    fn a_caller_sees_only_the_keys_it_presents() {
+        let (mine, other) = ("5a".repeat(32), "5b".repeat(32));
+        let answer = endpoint(&mine).unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        let keys = answer["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0]["key"], crate::blacklist::key_digest(&mine));
+        assert!(answer["since"].as_u64().unwrap() > 0);
+        let fields: Vec<&String> = answer.as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["keys", "since"]);
+        assert!(!answer
+            .to_string()
+            .contains(&crate::blacklist::key_digest(&other)));
+        // Its digest does not stand in for a key's holder: it is a key of its own.
+        let by_digest = endpoint(&crate::blacklist::key_digest(&other)).unwrap();
+        assert!(!String::from_utf8(by_digest)
+            .unwrap()
+            .contains(&crate::blacklist::key_digest(&other)));
+    }
+
     #[test]
     fn a_request_must_name_keys_and_a_bad_one_is_not_repeated() {
         assert_eq!(endpoint(" ").unwrap_err().status(), 400);

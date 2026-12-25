@@ -293,7 +293,8 @@ the runner endpoints and nothing more.
 
 **What the filter is built from.** The allow list is the server's route table
 (`server/src/main.rs` `handle`/`route`, `server/src/git.rs` `is_git_path`),
-narrowed to what a runner, its workers and git's helper call; the unit test
+narrowed to what a runner, its workers and git's helper call, plus `GET /usage`,
+which Cogora reads with this ticket ([Usage per key](../spec/usage.md)); the unit test
 `every_entry_is_a_route_the_server_has` pairs each with a route and lists the
 client-only routes that stay refused (`/mcp`, `/metrics`, `/runner/pools`,
 `/start`, `/wait`, `/result`, `/submit`, `/secrets/*`, `/git/import`).

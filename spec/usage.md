@@ -18,7 +18,8 @@ is separate from `/metrics` because that page never names anything.
   whether the key holds secrets.
 - A key on the operator's blacklist is still answered: a block stops work, not
   reading what was used.
-- A `caos-iroh serve --runner-only` ticket does not reach this route.
+- A `caos-iroh serve --runner-only` ticket reaches this route, for reading only.
+  Its holder still has to present a key to learn what that key used.
 
 ## The answer
 
