@@ -28,11 +28,14 @@ import (
 )
 
 const (
-	hostAttr  = "caosd-prod"
 	dataLabel = "caos-data"
 	imds      = "http://169.254.169.254"
 	irohPort  = 11204
 )
+
+// hostAttr is the nixosConfigurations role this driver applies. The flake
+// injects another one for a server that is not production (prod/caosd-fork).
+var hostAttr = "caosd-prod"
 
 // defaultFlake is the flake this binary was BUILT from, injected by the flake
 // itself (-X main.defaultFlake=path:${self}). Without it the default was a

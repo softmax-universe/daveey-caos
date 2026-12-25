@@ -1905,6 +1905,17 @@ sandbox = false''
             vendorHash = "sha256-9o/RfpfUqi6wCw3fZT/ysWjHD8nMnS5lyyFUGuu3GLw=";
           };
 
+          # The same driver for the fork's own server (prod/caosd-fork).
+          deploy-caosd-fork = self.packages.${system}.deploy-caosd-prod.overrideAttrs (_: {
+            pname = "deploy-caosd-fork";
+            ldflags = [
+              "-X main.hostAttr=caosd-fork"
+              "-X main.defaultFlake=${
+                if self ? rev then "github:softmax-universe/daveey-caos/${self.rev}" else "path:${self}"
+              }"
+            ];
+          });
+
           # The watchdog-prod host's program (prod/watchdog): probes, the
           # Datadog poller and the Claude session runner, one binary. Same
           # shape as the deploy driver above, same caos/w error policy.
@@ -2054,6 +2065,20 @@ sandbox = false''
             caos.package = self.packages.x86_64-linux.caos-tools;
             # caos.advertiseAddress is deliberately NOT set here: it differs
             # per machine, so deploy.sh reads it off the host and layers it on.
+          }
+        ];
+      };
+
+      # The fork's own server: one machine, separate from everything in
+      # production (prod/caosd-fork).
+      nixosConfigurations.caosd-fork = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          "${nixpkgs}/nixos/modules/virtualisation/amazon-image.nix"
+          ./prod/caosd-fork/configuration.nix
+          {
+            networking.hostName = "caosd-fork";
+            caos.package = self.packages.x86_64-linux.caos-tools;
           }
         ];
       };

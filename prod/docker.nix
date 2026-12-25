@@ -3,7 +3,7 @@
 # watchdog must not run docker (base.nix says why). A role adds where the
 # engine keeps its data.
 
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
 
 {
   # Container-level metrics (restarts, OOM kills, per-container CPU/memory)
@@ -12,7 +12,7 @@
     init_config = { };
     instances = [ { url = "unix://var/run/docker.sock"; } ];
   };
-  users.users.datadog.extraGroups = [ "docker" ];
+  users.users.datadog = lib.mkIf config.caos.datadog.enable { extraGroups = [ "docker" ]; };
 
   virtualisation.docker = {
     enable = true;
