@@ -74,6 +74,53 @@ fn redis_liveness_full_trace_queue_does_not_block() {
     }
 }
 
+fn lease_read(args: &[String]) -> bool {
+    args[0] == "GET" && args[1].starts_with("caos:ticket-owner:")
+}
+
+/// Record `ticket` as pending on another server, which holds no lease here.
+fn peer_ticket(fixture: &Fixture, ticket: &str) -> (String, String) {
+    let key = ticket_key(&fixture.config, ticket);
+    let state = format!("pending {}", "0".repeat(32));
+    cache_set(&fixture.config.redis_addr, &key, &state).unwrap();
+    (key, state)
+}
+
+fn result_of(fixture: &Fixture, ticket: &str) -> String {
+    let answer = expression_result(&fixture.config, ticket)
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    String::from_utf8(answer).unwrap()
+}
+
+#[test]
+fn redis_liveness_failed_lease_read_neither_ends_nor_restarts_a_ticket() {
+    let fixture = Fixture::with_faults(|args| lease_read(args).then_some(Fault::Fails));
+    let ticket = "c".repeat(40);
+    let (key, pending) = peer_ticket(&fixture, &ticket);
+    assert_eq!(result_of(&fixture, &ticket), "pending\n");
+
+    let config = std::sync::Arc::new(fixture.config.clone());
+    start_work(&config, &ticket, "run".to_string(), |_, _| {
+        Ok("tree x".to_string())
+    })
+    .unwrap_or_else(|e| panic!("{}", e.message()));
+    // A start that took the ticket over would have rewritten it before
+    // returning, under this server's name or with its outcome.
+    let state = cache_get(&fixture.config.redis_addr, &key).unwrap();
+    assert_eq!(state, Some(pending));
+}
+
+#[test]
+fn redis_liveness_ticket_of_an_owner_without_a_lease_is_lost() {
+    let fixture = Fixture::with_faults(|_| None);
+    let ticket = "d".repeat(40);
+    peer_ticket(&fixture, &ticket);
+    assert_eq!(
+        result_of(&fixture, &ticket),
+        "failed 500 the server restarted before this finished; start it again\n"
+    );
+}
+
 /// Linux drops the SYNs sent to a listener whose accept queue is full, which is
 /// how a dead container address behaves.
 #[cfg(target_os = "linux")]
