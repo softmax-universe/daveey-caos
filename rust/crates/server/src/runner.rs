@@ -2057,13 +2057,21 @@ fn spawn_sweeper() {
     STARTED.call_once(|| {
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_secs(1));
-            let mut st = lock();
-            sweep(&mut st, Instant::now());
-            sweep_silent(&mut st, Instant::now());
-            evict_idle_owners(&mut st);
-            evict_long_idle_owners(&mut st, Instant::now());
+            sweeper_tick(&mut lock(), |st| {
+                evict_idle_owners(st);
+                evict_long_idle_owners(st, Instant::now());
+            });
         });
     });
+}
+
+/// One pass of the sweeper. Eviction is optional work on the thread that expires
+/// leases, so a panic in `evict` ends that pass's evictions, not the thread.
+fn sweeper_tick(st: &mut State, evict: impl FnOnce(&mut State)) {
+    sweep(st, Instant::now());
+    sweep_silent(st, Instant::now());
+    // The panic hook has already logged it.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| evict(st)));
 }
 
 /// `POST /runner/lease` — an owner's runner renewing its lease (or, with
