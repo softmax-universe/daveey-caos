@@ -1,15 +1,13 @@
 //! Images whose `/bin/caos` is from before `runner --job=-` (2026-12-25).
 //!
-//! The first test stands in for docker with a script. The second runs a real
-//! container and needs an image with such a `caos`; its comment says how to
-//! make one.
-#![cfg(target_os = "linux")]
+//! The first test is its own `docker`, which is why this program has a `main` of its
+//! own: the image that the suite tests in has no shell. The second runs a real
+//! container and needs an image with such a `caos`; its comment says how to make one.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,6 +17,21 @@ use sha1::{Digest, Sha1};
 
 const SECRET: &str = "s3cret-value";
 const TOKEN: &str = "t0ken-value";
+
+/// Set for the `docker` of a runner: the folder where it notes its calls.
+const DOCKER_NOTES: &str = "OLD_IMAGE_TEST_DOCKER";
+
+fn main() {
+    if let Some(notes) = std::env::var_os(DOCKER_NOTES) {
+        docker(Path::new(&notes));
+    } else if cfg!(target_os = "linux") {
+        a_job_for_an_old_image_gets_our_runner_and_stays_out_of_every_argument();
+        match std::env::var("CAOS_TEST_OLD_IMAGE") {
+            Ok(base) => a_real_old_image_runs_its_job(&base),
+            Err(_) => println!("CAOS_TEST_OLD_IMAGE is not set: no test with a real container"),
+        }
+    }
+}
 
 /// As much of a caos server as a runner needs.
 #[derive(Default)]
@@ -143,8 +156,9 @@ fn answer(stream: std::net::TcpStream, served: &Mutex<Served>) {
 struct Runnerd(Child);
 
 impl Runnerd {
-    fn start(server: &Server, docker: &str, network: &str) -> Runnerd {
-        let child = Command::new(env!("CARGO_BIN_EXE_runnerd"))
+    fn command(server: &Server, docker: &str, network: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_runnerd"));
+        command
             .env("CAOS_SERVER_URL", &server.url)
             .env("CAOS_RUNNER_SLOTS", "1")
             .env("CAOS_DOCKER_BIN", docker)
@@ -154,10 +168,8 @@ impl Runnerd {
             .env_remove("CAOS_RUNNER_REQUIRE")
             .env_remove("CAOS_RUNNER_SOCKET")
             .env_remove("CAOS_RUNNER_TOKEN")
-            .env_remove("CAOS_RUNNER_TOKEN_FILE")
-            .spawn()
-            .unwrap();
-        Runnerd(child)
+            .env_remove("CAOS_RUNNER_TOKEN_FILE");
+        command
     }
 }
 
@@ -176,31 +188,43 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// A docker that notes its calls. What it prints for `run` is what `caos` of
+/// A docker that notes its calls. What it says to `run` is what `caos` of
 /// 01e8129b (2026-12-22) says to `runner --job=-`.
-const DOCKER: &str = r#"#!/bin/sh
-cd "$(dirname "$0")"
-echo "$@" >> calls
-case "$1" in
-run) echo "caos: invalid job json: EOF while parsing a value at line 1 column 1" >&2; exit 1 ;;
-cp) cp "$2" copied ;;
-start) cat >> stdin; echo >> stdin ;;
-esac
-"#;
+fn docker(notes: &Path) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let note = |name: &str, mut from: &mut dyn Read| {
+        let mut file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(notes.join(name))
+            .unwrap();
+        std::io::copy(&mut from, &mut file).unwrap();
+        file.write_all(b"\n").unwrap();
+    };
+    note("calls", &mut args.join(" ").as_bytes());
+    match args[0].as_str() {
+        "run" => {
+            eprintln!("caos: invalid job json: EOF while parsing a value at line 1 column 1");
+            std::process::exit(1);
+        }
+        "cp" => {
+            std::fs::copy(&args[1], notes.join("copied")).unwrap();
+        }
+        "start" => note("stdin", &mut std::io::stdin()),
+        _ => {}
+    }
+}
 
-#[test]
 fn a_job_for_an_old_image_gets_our_runner_and_stays_out_of_every_argument() {
     let dir: PathBuf = std::env::temp_dir().join(format!("runnerd-old-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let docker = dir.join("docker");
-    std::fs::write(&docker, DOCKER).unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-
     let server = Server::start();
     server.give("old@sha256:1", "aaaa", "first");
     server.give("old@sha256:1", "bbbb", "second");
-    let runnerd = Runnerd::start(&server, docker.to_str().unwrap(), "none");
+    let itself = std::env::current_exe().unwrap();
+    let mut command = Runnerd::command(&server, itself.to_str().unwrap(), "none");
+    let runnerd = Runnerd(command.env(DOCKER_NOTES, &dir).spawn().unwrap());
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
     until("both containers were removed", || {
         read("calls").matches("rm -f caos-worker-second").count() == 1
@@ -253,12 +277,9 @@ fn a_job_for_an_old_image_gets_our_runner_and_stays_out_of_every_argument() {
 /// copied in must be static:
 ///
 /// ```text
-/// CAOS_TEST_OLD_IMAGE=caos-old cargo test -p runnerd --test old_image -- --ignored
+/// CAOS_TEST_OLD_IMAGE=caos-old cargo test -p runnerd --test old_image
 /// ```
-#[test]
-#[ignore = "needs docker and an image with an old caos"]
-fn a_real_old_image_runs_its_job() {
-    let base = std::env::var("CAOS_TEST_OLD_IMAGE").expect("CAOS_TEST_OLD_IMAGE");
+fn a_real_old_image_runs_its_job(base: &str) {
     let dir: PathBuf = std::env::temp_dir().join(format!("runnerd-real-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // The worker uses the image's own caos for its input and its result.
@@ -286,7 +307,7 @@ fn a_real_old_image_runs_its_job() {
         let tree = [entry("base", image), entry("in", input)].concat();
         (server.put("tree", &tree), input)
     });
-    let _runnerd = Runnerd::start(&server, "docker", "host");
+    let _runnerd = Runnerd(Runnerd::command(&server, "docker", "host").spawn().unwrap());
     for (n, (req, input)) in jobs.iter().enumerate() {
         server.give(image, req, &format!("old-{}-{input}", std::process::id()));
         until(input, || server.served.lock().unwrap().results.len() > n);
