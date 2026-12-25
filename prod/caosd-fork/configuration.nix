@@ -32,6 +32,16 @@ let
     if ! repo_git config --fixed-value --get transfer.hideRefs ${hidden} > /dev/null; then
       repo_git config --add transfer.hideRefs ${hidden}
     fi
+    # Without a ref below it, anyone with a ticket can create a ref named
+    # `refs/cogora` itself, and git then refuses every ref below. So one ref stays
+    # there for good. Its name is random like the others and is not printed.
+    if [ -z "$(repo_git for-each-ref --count=1 '${hidden}private/placeholder-*')" ]; then
+      tree=$(repo_git hash-object -t tree -w /dev/null)
+      commit=$(repo_git -c user.name=caos -c user.email=caos@localhost \
+        commit-tree -m "placeholder: keeps refs/cogora a directory; do not delete" "$tree")
+      id=$(${pkgs.coreutils}/bin/od -An -N16 -tx1 /dev/urandom | ${pkgs.coreutils}/bin/tr -d ' \n')
+      repo_git update-ref "${hidden}private/placeholder-$id" "$commit" ""
+    fi
   '';
   # Made here once and kept with the stack's state. `CAOS_RUNNER_TOKEN=…`, one line.
   tokenFile = "/data/caos/runner-token.env";
