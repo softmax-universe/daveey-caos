@@ -94,7 +94,7 @@ ticket owner's lease (`compute::hold_lease`).
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
 | Scans under the same lock as renewal, for `/metrics`, `/usage` and `/runner/pools` | `runner::metrics`, `runner::usage`, `runner::pools` | yes: a poisoned lock is taken anyway (`runner::lock`) | not verified (in memory) | none |
-| Evicting idle owners, on the thread that also expires lapsed leases | `runner::evict_idle_owners`, `runner::evict_long_idle_owners` | **no**: a panic ends lease expiry | **no** | none |
+| Evicting owners idle too long, with no job waiting. It runs on the thread that also expires lapsed leases | `runner::evict_long_idle_owners`, from `runner::spawn_sweeper` | **no**: a panic ends lease expiry | **no** (in memory) | none that injects a fault |
 
 The ticket lease has no optional work beyond its log lines.
 
