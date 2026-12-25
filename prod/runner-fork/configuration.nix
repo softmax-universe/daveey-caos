@@ -32,6 +32,7 @@ in
   imports = [
     ../runner/configuration.nix
     ./cache.nix
+    ./image-cleanup.nix
     ./server-address.nix
     ./store-fill.nix
   ];
