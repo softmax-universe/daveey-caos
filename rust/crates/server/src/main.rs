@@ -311,6 +311,8 @@ fn main() {
     // that is still packed is migrated offline by exploding its packs into
     // loose objects (design/loose-object-store.md), never by a live repack:
     // see the shared-reader constraints above.
+    // The fork's own host adds packs while this runs, and never removes one
+    // (prod/caosd-fork/pack.sh): a miss makes gix look for new packs.
     // Given skips gix's initial scan, so diagnose an already-full store here.
     let packs = std::fs::read_dir(std::path::Path::new(&git_dir).join("objects/pack"))
         .map(|entries| {
@@ -324,8 +326,8 @@ fn main() {
         eprintln!("fatal: object store has {packs} packs; explode them into loose objects offline, preserving unreferenced CAS objects, before restarting (design/loose-object-store.md)");
         std::process::exit(1);
     }
-    if packs > 0 {
-        eprintln!("warning: object store has {packs} pack(s); nothing should write packs any more, so these predate the loose-object store; explode them offline (design/loose-object-store.md)");
+    if packs >= 1000 {
+        eprintln!("warning: object store has {packs} packs, and every read looks into each; make one of them with the server stopped (design/loose-object-store.md)");
     }
     let options = gix::open::Options::default()
         .object_store_slots(gix::odb::store::init::Slots::Given((1 << 15) - 1));

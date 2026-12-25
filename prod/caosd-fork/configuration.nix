@@ -65,6 +65,7 @@ in
     ../runner-fork/queue-metric.nix
     ./disk-metric.nix
     ./offsite.nix
+    ./pack.nix
   ];
 
   caos.datadog.enable = false;

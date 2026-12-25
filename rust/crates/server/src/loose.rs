@@ -670,6 +670,55 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `prod/caosd-fork/pack.sh` beside a running server: a repository that was
+    /// opened before finds an object that is only in a pack made since, and writes
+    /// one again that it had packed.
+    #[test]
+    fn an_open_store_finds_objects_packed_since() {
+        let dir = scratch("packed-since");
+        let objects = dir.join("objects");
+        let slots = gix::odb::store::init::Slots::Given((1 << 15) - 1);
+        let options = gix::open::Options::default().object_store_slots(slots);
+        let shared = gix::open_opts(&dir, options).unwrap().into_sync();
+        let old = shared.to_thread_local();
+        for round in 0..3 {
+            let content = |n: usize| format!("{round} {n}\n").into_bytes();
+            let ids: Vec<Id> = (0..20)
+                .map(|n| write_durable(&objects, Kind::Blob, &content(n)).unwrap())
+                .collect();
+            assert!(old.has_object(ids[0]));
+            let mut pack = Command::new("git")
+                .arg("--git-dir")
+                .arg(&dir)
+                .args(["pack-objects", "-q"])
+                .arg(objects.join("pack/pack"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let list: String = ids.iter().map(|id| format!("{id}\n")).collect();
+            let mut stdin = pack.stdin.take().unwrap();
+            stdin.write_all(list.as_bytes()).unwrap();
+            drop(stdin);
+            assert!(pack.wait().unwrap().success());
+            for id in &ids {
+                fs::remove_file(object_path(&objects, id).1).unwrap();
+            }
+            for repo in [&old, &shared.to_thread_local()] {
+                for (n, id) in ids.iter().enumerate() {
+                    assert!(repo.has_object(*id));
+                    assert_eq!(repo.find_object(*id).unwrap().data, content(n));
+                }
+            }
+            assert_eq!(
+                write_durable(&objects, Kind::Blob, &content(0)).unwrap(),
+                ids[0]
+            );
+            assert_eq!(old.find_object(ids[0]).unwrap().data, content(0));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn sweep_spares_a_live_writers_temporary() {
         let dir = scratch("sweep");

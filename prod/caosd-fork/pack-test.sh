@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# pack.sh on a store that is read and written all the time: at every moment every object
+# can be read, by a reader that started before too, and copies in S3 restore all of them.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+dir=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$dir"' EXIT
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@localhost GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@localhost
+export PACK_LEAST=1 PACK_AGE_MINUTES=60
+store=$dir/data/git
+mkdir "$dir/data" "$dir/bucket"
+git init -q --bare "$store"
+g() { git --git-dir="$store" "$@"; }
+fail() { echo "FAILED: $*" >&2; exit 1; }
+all() { git --git-dir="$1" cat-file --batch-all-objects --batch-check | LC_ALL=C sort; }
+files() { find "$store/objects" -mindepth 2 -type f -path '*/??/*' | wc -l; }
+age() { find "$store/objects" -mindepth 2 -type f -path '*/??/*' -exec touch -c -d '2 days ago' {} +; }
+pack() { "$here/pack.sh" "$store" >> "$dir/log" 2>&1 || { cat "$dir/log" >&2; fail "pack.sh"; }; }
+write() { # <first> <last>: objects that no ref reaches, but for every tenth
+  local i blob tree
+  for i in $(seq "$1" "$2"); do
+    blob=$( (seq 1 200; echo "$i") | g hash-object -w --stdin)
+    tree=$(printf '100644 blob %s\tf%s\n' "$blob" "$i" | g mktree)
+    echo "$blob $tree" >> "$dir/written"
+    if [ $((i % 10)) = 0 ]; then g update-ref "refs/hidden/$i" "$(g commit-tree -m "$i" "$tree")"; fi
+  done
+}
+write 1 200
+head -c 3000000 /dev/urandom | g hash-object -w --stdin > /dev/null
+
+# Young files stay.
+pack
+[ "$(files)" -gt 400 ] || fail "young files were packed"
+
+# A pack, then no files, then the same objects.
+all "$store" > "$dir/want"
+age
+write 201 210
+pack
+all "$store" | LC_ALL=C comm -13 - "$dir/want" | grep -q . && fail "lost in the pack"
+[ "$(files)" -gt 400 ] || fail "files went in the run that packed them"
+pack
+[ "$(files)" -lt 40 ] || fail "files stay beside the pack"
+all "$store" | LC_ALL=C comm -13 - "$dir/want" | grep -q . && fail "lost with the files"
+g fsck --full --no-dangling 2>&1 | grep -v '^notice' && fail "fsck"
+
+# Read and written without a break, over many runs.
+export OFFSITE_TARGET=$dir/bucket OFFSITE_STATE=$dir/state OFFSITE_GIT=$store OFFSITE_KEY=$dir/key
+age-keygen -o "$OFFSITE_KEY" 2>/dev/null
+"$here/offsite.sh" once > /dev/null
+coproc reader { git --git-dir="$store" cat-file --batch-check; }
+old() { # <hash>: by a reader that began before all the packs
+  echo "$1" >&"${reader[1]}"
+  read -r answer <&"${reader[0]}"
+  case "$answer" in *missing*) fail "an old reader misses an object" ;; esac
+}
+write 1000 1400 &
+writer=$!
+(
+  while kill -0 $writer 2>/dev/null; do
+    cut -d' ' -f1 "$dir/written" | g cat-file --batch-check | grep missing && touch "$dir/missed"
+  done
+  true
+) > /dev/null &
+readers=$!
+while kill -0 $writer 2>/dev/null; do
+  age 2>/dev/null || true
+  pack
+  for hash in $(shuf -n 20 "$dir/written"); do old "$hash"; done
+  "$here/offsite.sh" once > /dev/null 2>&1 || true
+done
+wait $writer $readers
+[ ! -e "$dir/missed" ] || fail "a new reader misses an object"
+age
+pack
+pack
+[ "$(files)" = 0 ] || fail "$(files) files are left"
+tr ' ' '\n' < "$dir/written" | g cat-file --batch-check | grep missing && fail "lost at the end"
+[ "$(ls "$store/objects/pack"/*.idx | wc -l)" -gt 3 ] || fail "too few packs for a test"
+
+# A copy of a packed store, and a chain across the packing, give the same objects.
+sleep 1.1
+"$here/offsite.sh" once > /dev/null
+"$here/offsite.sh" restore "$dir/r/git" > /dev/null 2>&1 || fail "restore"
+all "$store" > "$dir/want"
+all "$dir/r/git" | cmp - "$dir/want" || fail "the restored store has other objects"
+
+# A start of the stack leaves these packs alone.
+packs=$(ls "$store/objects/pack"/*.idx | wc -l)
+bash "$here/../../stack/explode-packs" "$store" 2> /dev/null
+[ "$(ls "$store/objects/pack"/*.idx | wc -l)" = "$packs" ] || fail "the start took packs apart"
+
+# What cannot be read is not packed, and nothing is removed.
+echo broken | g hash-object -w --stdin > "$dir/hash"
+hash=$(cat "$dir/hash")
+file=$store/objects/${hash:0:2}/${hash:2}
+chmod +w "$file"
+echo garbage > "$file"
+age
+if "$here/pack.sh" "$store" > /dev/null 2>&1; then fail "a broken object was packed"; fi
+[ -e "$file" ] || fail "a broken object was removed"
+echo "all passed, $(ls "$store/objects/pack"/*.idx | wc -l) packs"
