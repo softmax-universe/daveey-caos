@@ -90,12 +90,14 @@ step_call_then() {
 }
 
 # A PROCESS ANSWERING ITS FIRST JOB costs more than one that stayed: it fetches
-# what the other already holds. That is a handful of commands (4 and 8 were
-# seen) whatever the session's length, and a busy host may evict the step
-# between any two calls, so a comparison allows COLD commands for each leg the
-# later run had answered by a new process (`job 1`) beyond those the earlier
-# run had. Far less than one per padding entry, which is what is looked for.
-COLD=10
+# what the other already holds. That is a handful of commands whatever the
+# session's length: 4, 8 and, against a process that had done many jobs, 14
+# were seen. A busy host may evict the step between any two calls, so a
+# comparison allows COLD commands for each leg the later run had answered by a
+# new process (`job 1`) beyond those the earlier run had. With the 3 of slack
+# per leg that must stay below PADDING: a leg that reads history costs at least
+# one command per padding entry, and that is what is looked for.
+COLD=20
 cold_legs() { grep -cE $'\tjob 1$' "$1" || true; }
 # cold_allowance <earlier phases> <later phases>
 cold_allowance() {
