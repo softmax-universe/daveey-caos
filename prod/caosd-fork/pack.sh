@@ -56,9 +56,10 @@ for idx in "$objects"/pack/pack-*.idx; do
   if [ -e "$idx" ]; then ids_of "$idx" | comm -12 "$build/old" -; fi
 done | sort -u > "$build/twice"
 
-# In portions, because this goes through the journal too.
+# In small portions, some 750 files a second, because this goes through the journal too:
+# 2,000 at a time made the server's writes ten times slower.
 sed "s|^\(..\)|$objects/\1/|" "$build/twice" | tr '\n' '\0' |
-  xargs -0 -r -n 2000 "$BASH" -c 'rm -f -- "$@" && sleep 0.2' rm
+  xargs -0 -r -n 500 "$BASH" -c 'rm -f -- "$@" && sleep 0.5' rm
 say "$(wc -l < "$build/twice") files removed that are in a pack too"
 
 comm -23 "$build/old" "$build/twice" > "$build/ids"
