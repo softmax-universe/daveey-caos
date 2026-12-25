@@ -437,8 +437,8 @@ if [ "$CAOS_STACK_RUNNERD" = yes ]; then
 fi
 
 # --- caos-iroh: the same server, reachable by ticket -------------------------
-# A member like any other, so it shares the group's lifetime and its log, and
-# `caosd logs` shows the ticket it published.
+# A member like any other, so it shares the group's lifetime and its log. The log
+# says which FILE holds the ticket, never the ticket: whoever reads one gets in.
 #
 # It needs only `--to`, the server's HTTP port (already up, checked above):
 # every stream it accepts is a TCP connection to it, git included, which the

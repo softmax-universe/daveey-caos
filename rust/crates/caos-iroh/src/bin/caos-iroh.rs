@@ -285,14 +285,14 @@ async fn bind_endpoint(
 }
 
 /// Compute the ticket address per `--advertise`, write it to `<state>/ticket`,
-/// and return the ticket plus its direct/relay strings for logging. Shared by
+/// and return its direct/relay strings for logging. Shared by
 /// `serve` and `relay` — see the long comment this was lifted from in
 /// `serve`'s git history for why nothing here infers an address.
 fn mint_ticket(
     options: &Options,
     endpoint: &iroh::Endpoint,
     relay: iroh::RelayUrl,
-) -> Result<(Ticket, Vec<String>, Vec<String>), String> {
+) -> Result<(Vec<String>, Vec<String>), String> {
     // THE RELAY GOES IN WHETHER OR NOT IT HAS BEEN REACHED — see `serve`'s own
     // comment for why `addr()` alone is not enough here.
     let discovered = if endpoint.addr().relay_urls().any(|u| *u == relay) {
@@ -326,7 +326,7 @@ fn mint_ticket(
     // names.
     let path = options.ticket_file()?;
     caos_iroh::write_private(&path, &format!("{}\n", ticket.to_url()), true)?;
-    Ok((ticket, direct, relays))
+    Ok((direct, relays))
 }
 
 async fn serve(options: Options) -> Result<(), String> {
@@ -342,15 +342,14 @@ async fn serve(options: Options) -> Result<(), String> {
     };
     let server = Arc::new(server.admitting(options.admission()?));
     let (endpoint, relay) = bind_endpoint(&options, key, ALPN).await?;
-    let (ticket, direct, relays) = mint_ticket(&options, &endpoint, relay)?;
+    let (direct, relays) = mint_ticket(&options, &endpoint, relay)?;
     // REPORTED FROM THE TICKET, not from the endpoint: with `--advertise` the
     // two differ, and the ticket's set is the one clients act on. An empty one
     // means every client is relayed wherever it sits — worth saying out loud,
     // because the only other symptom is that everything is slow.
     eprintln!(
-        "caos-iroh: serving {} as {}{}",
+        "caos-iroh: serving {}{}",
         server.to,
-        endpoint.addr().id,
         if server.runner_only {
             " (runner-only: one request per stream, runner paths only)"
         } else {
@@ -374,9 +373,13 @@ async fn serve(options: Options) -> Result<(), String> {
         eprintln!("caos-iroh: ticket addresses: {}", direct.join(" "));
     }
     eprintln!("caos-iroh: relays: {}", relays.join(" "));
-    let url = ticket.to_url();
-    eprintln!("caos-iroh: ticket: {url}");
-    eprintln!("caos-iroh: a client uses it as: git remote add caos {url}");
+    // THE FILE, NEVER THE TICKET, and not the endpoint id either: with the relay
+    // above it is all a ticket says. Whoever holds one gets in, and a log is read
+    // and copied by people and programs that were never meant to.
+    eprintln!(
+        "caos-iroh: ticket written to {}",
+        options.ticket_file()?.display()
+    );
 
     while let Some(incoming) = endpoint.accept().await {
         let server = server.clone();
