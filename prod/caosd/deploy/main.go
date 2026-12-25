@@ -29,9 +29,9 @@ import (
 )
 
 const (
-	dataLabel = "caos-data"
-	imds      = "http://169.254.169.254"
-	irohPort  = 11204
+	dataLabel      = "caos-data"
+	imds           = "http://169.254.169.254"
+	irohPort       = 11204
 	revisionRegion = "us-east-1"
 )
 
@@ -196,6 +196,15 @@ func buildSystem(flakeRef, addr string) string {
 	return strings.TrimRight(out.String(), "\n")
 }
 
+// recordRevision writes rev to the SSM parameter param, or nothing if param is "".
+func recordRevision(param, rev string) {
+	if param == "" {
+		return
+	}
+	run("aws", "ssm", "put-parameter", "--region", revisionRegion,
+		"--name", param, "--value", rev, "--overwrite")
+}
+
 func main() {
 	w.Main(func() {
 		started := time.Now()
@@ -208,6 +217,9 @@ func main() {
 			flakeRef = os.Args[1]
 		}
 
+		// First, so that a driver linked for the wrong server is seen before it
+		// changes anything.
+		fmt.Fprintf(os.Stderr, "role         %s, records its revision in %q\n", hostAttr, revisionParam)
 		w.Step("checking this machine")
 		requireDataVolume()
 
@@ -228,11 +240,8 @@ func main() {
 
 		// After the switch, so the parameter names what runs. Through the
 		// instance role, which may write only this parameter.
-		if revisionParam != "" {
-			w.Step(since() + " recording " + revisionParam)
-			run("aws", "ssm", "put-parameter", "--region", revisionRegion,
-				"--name", revisionParam, "--value", rev, "--overwrite")
-		}
+		w.Step(since() + " recording the revision")
+		recordRevision(revisionParam, rev)
 
 		fmt.Fprintf(os.Stderr, "\ndone in %.1fs. 'systemctl status caosd' for the stack.\n",
 			time.Since(started).Seconds())
