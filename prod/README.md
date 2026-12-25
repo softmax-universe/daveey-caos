@@ -335,6 +335,19 @@ sudo sh -c '. /data/caos/runner-token.env && printf %s "$CAOS_RUNNER_TOKEN"' |
     --secret-id daveey-caos/runner-ticket/token --secret-string file:///dev/stdin >/dev/null
 ```
 
+To enlarge the data disk, which needs no restart (a volume can't shrink again, and
+AWS limits how soon the same one can be changed again):
+
+```
+aws ec2 modify-volume --volume-id <data volume> --size <GB>
+aws ec2 describe-volumes-modifications --volume-ids <data volume>   # until `optimizing`
+# on the host:
+resize2fs "$(findmnt -no SOURCE /data)" && df -h /data
+```
+
+Never delete the one ref under `refs/cogora/private/placeholder-`: without it, any
+client could create a ref named `refs/cogora` and so block all refs below.
+
 ## After deploying
 
 `caosd` is a systemd unit, enabled, so it comes back on its own after a reboot.
