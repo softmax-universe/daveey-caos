@@ -568,6 +568,10 @@ fn lookup_mac_pool(st: &State, required_or_args: &ArgTree) -> Option<String> {
     })
 }
 
+/// The pool of runners that are the worker themselves (`required-native-worker-image`).
+/// They run no containers, so they must not count as free container slots.
+const NATIVE_POOL: &str = "native";
+
 fn classify_poll_pool(
     st: &State,
     required: &ArgTree,
@@ -596,6 +600,7 @@ fn classify_poll_pool(
             if required.len() == 1 && tenure.is_none() {
                 return "host://unknown".to_string();
             }
+            return NATIVE_POOL.to_string();
         }
     }
     "linux".to_string()
@@ -615,6 +620,9 @@ fn classify_job_pool(st: &State, job: &Job, nix_true_oid: &str) -> String {
     if job.arg_entries.contains_key(REQUIRED_MAC_ARG) {
         return lookup_mac_pool(st, &job.arg_entries)
             .unwrap_or_else(|| "host://unknown".to_string());
+    }
+    if is_native_base(&job.image_ref) || valid_native_image(&job.image_ref) {
+        return NATIVE_POOL.to_string();
     }
     "linux".to_string()
 }
@@ -3147,6 +3155,38 @@ mod tests {
                 ("host://unknown", "linux", 1, 0, 0),
             ]
         );
+    }
+
+    #[test]
+    fn native_runners_are_no_container_slots() {
+        let mut st = State::default();
+        let now = Instant::now();
+        let _container = park_generic(&mut st);
+        let base = pool_oid("docker://unforged@sha256:0");
+        for (id, tenure) in [(9001, None), (9002, Some("t".to_string()))] {
+            st.parked.push(ParkedPoll {
+                id,
+                required: args(&[("base", &base), ("affinity", &pool_oid("ec2-1"))]),
+                lineage: Vec::new(),
+                matchable_until: now + Duration::from_secs(60),
+                reply: mpsc::channel().0,
+                tenure,
+            });
+        }
+        let mut job = mac_job("darwin-arm64/xcode", &native_image(), pending(now), now);
+        job.arg_entries = args(&[("base", &base)]);
+        st.jobs.insert(1, job);
+
+        let snap = pools_from_state(&st, now);
+        let count = |pool: &str, what: &str| {
+            let pools = snap["pools"].as_array().unwrap();
+            let pool = pools.iter().find(|p| p["pool"] == pool).unwrap();
+            pool[what].as_u64().unwrap()
+        };
+        assert_eq!(count("linux", "idle_slots"), 1);
+        assert_eq!(count("linux", "queued_jobs"), 0);
+        assert_eq!(count("native", "idle_slots"), 2);
+        assert_eq!(count("native", "queued_jobs"), 1);
     }
 
     #[test]

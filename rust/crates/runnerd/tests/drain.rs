@@ -1,16 +1,25 @@
 //! `SIGUSR1`: runnerd takes no more jobs, finishes the one it has, and exits 0.
+//! `SIGUSR2` before that: it goes on taking jobs.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Command;
+use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-#[test]
-fn a_draining_runner_finishes_its_job_and_takes_no_other() {
-    let dir = std::env::temp_dir().join(format!("runnerd-drain-{}", std::process::id()));
+/// A runner with one slot, on a server that has a job for every poll.
+struct Runner {
+    dir: PathBuf,
+    process: Child,
+    /// Hears of each poll.
+    polls: mpsc::Receiver<()>,
+}
+
+fn start(name: &str) -> Runner {
+    let dir = std::env::temp_dir().join(format!("runnerd-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (docker, finished) = (dir.join("docker"), dir.join("finished"));
     // The job is a container that takes two seconds.
@@ -47,7 +56,7 @@ fn a_draining_runner_finishes_its_job_and_takes_no_other() {
         }
     });
 
-    let mut runnerd = Command::new(env!("CARGO_BIN_EXE_runnerd"))
+    let process = Command::new(env!("CARGO_BIN_EXE_runnerd"))
         .env("CAOS_SERVER_URL", &url)
         .env("CAOS_DOCKER_BIN", &docker)
         .env("CAOS_RUNNER_SLOTS", "1")
@@ -55,27 +64,59 @@ fn a_draining_runner_finishes_its_job_and_takes_no_other() {
         .spawn()
         .unwrap();
     polls.recv_timeout(Duration::from_secs(10)).unwrap();
-    let pid = runnerd.id().to_string();
-    assert!(Command::new("kill")
-        .args(["-USR1", &pid])
-        .status()
-        .unwrap()
-        .success());
+    Runner {
+        dir,
+        process,
+        polls,
+    }
+}
 
+impl Runner {
+    fn signal(&self, signal: &str) {
+        let pid = self.process.id().to_string();
+        let sent = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(sent.success());
+    }
+
+    fn jobs_done(&self) -> usize {
+        std::fs::read_to_string(self.dir.join("finished")).map_or(0, |runs| runs.lines().count())
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn a_draining_runner_finishes_its_job_and_takes_no_other() {
+    let mut runner = start("drain");
+    runner.signal("-USR1");
     let started = Instant::now();
     let status = loop {
-        if let Some(status) = runnerd.try_wait().unwrap() {
+        if let Some(status) = runner.process.try_wait().unwrap() {
             break status;
         }
-        if started.elapsed() > Duration::from_secs(20) {
-            runnerd.kill().unwrap();
-            panic!("runnerd did not exit");
-        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "it did not exit"
+        );
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success(), "{status}");
-    let runs = std::fs::read_to_string(&finished).expect("the job was not finished");
-    assert_eq!(runs.lines().count(), 1);
-    assert!(polls.try_recv().is_err(), "it asked for another job");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(runner.jobs_done(), 1);
+    assert!(runner.polls.try_recv().is_err(), "it asked for another job");
+}
+
+#[test]
+fn a_runner_that_need_not_drain_after_all_takes_jobs_again() {
+    let runner = start("resume");
+    runner.signal("-USR1");
+    runner.signal("-USR2");
+    let next = runner.polls.recv_timeout(Duration::from_secs(20));
+    assert!(next.is_ok(), "it asked for no other job");
+    assert_eq!(runner.jobs_done(), 1);
 }

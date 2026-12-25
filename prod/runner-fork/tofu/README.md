@@ -16,11 +16,16 @@ Different from production: the container group follows the work.
 * **More.** Each minute the server reports how many container jobs have no slot
   (`../queue-metric.nix`). After two such minutes an alarm adds a machine, or two for
   nine jobs and more. The server's own slots take the first jobs.
-* **Fewer.** A machine without a job for 30 minutes stops taking jobs, waits for one
-  that arrived at that moment, and removes itself (`../configuration.nix`). AWS never
-  chooses one, because **a runner that is removed with a job makes the server wait for
-  that job forever**. The same holds when you remove one by hand: drain it first with
-  `docker kill --signal USR1 caos-runner` and wait until that container is gone.
+* **Fewer.** Jobs are spread over all machines, so none is idle for long. Each machine
+  asks the server every minute whether the others could do all the work with a quarter
+  of their slots to spare. After 15 such minutes one of them, the least busy first,
+  takes no more jobs, finishes those it has and removes itself; if jobs wait before
+  that, it stays (`../configuration.nix`). AWS never chooses one, because **a runner
+  that is removed with a job makes the server wait for that job forever**.
+
+To remove one by hand, let it finish first: on the machine, `touch
+/run/caos-shrink/leaving` and `docker kill --signal USR1 caos-runner`. It removes
+itself once its jobs are done, or stays if jobs wait.
 
 ## First time
 

@@ -62,6 +62,8 @@ let
     trap 'kill "$gateway" "$runner" 2>/dev/null; wait; exit 0' TERM INT
     # Take no more jobs and exit once the running ones are done (runnerd, DRAINING).
     trap 'kill -USR1 "$runner"' USR1
+    # Take jobs again after all.
+    trap 'kill -USR2 "$runner"' USR2
     status=0
     # A trap ends `wait` too, so only a member that is gone counts.
     while kill -0 "$gateway" 2>/dev/null && kill -0 "$runner" 2>/dev/null; do

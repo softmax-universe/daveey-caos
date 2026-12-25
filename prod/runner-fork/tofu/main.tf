@@ -220,7 +220,7 @@ data "aws_iam_policy_document" "machine" {
     actions   = ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"]
     resources = [aws_s3_bucket.store.arn, "${aws_s3_bucket.store.arn}/*"]
   }
-  # A machine that is idle, or never became a runner, removes itself.
+  # A machine that is not needed, or never became a runner, removes itself.
   statement {
     actions   = ["autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeAutoScalingGroups"]
     resources = ["*"]
@@ -228,6 +228,31 @@ data "aws_iam_policy_document" "machine" {
   statement {
     actions   = ["autoscaling:TerminateInstanceInAutoScalingGroup"]
     resources = ["arn:aws:autoscaling:${local.region}:${local.account}:autoScalingGroup:*:autoScalingGroupName/daveey-caos-${each.key}"]
+  }
+  # The mark of a runner that finishes its jobs before it leaves (prod/runner-fork).
+  dynamic "statement" {
+    for_each = each.key == "runner" ? [1] : []
+    content {
+      actions   = ["ec2:DescribeInstances"]
+      resources = ["*"]
+    }
+  }
+  dynamic "statement" {
+    for_each = each.key == "runner" ? [1] : []
+    content {
+      actions   = ["ec2:CreateTags", "ec2:DeleteTags"]
+      resources = ["arn:aws:ec2:${local.region}:${local.account}:instance/*"]
+      condition {
+        test     = "StringEquals"
+        variable = "aws:ResourceTag/aws:autoscaling:groupName"
+        values   = ["daveey-caos-runner"]
+      }
+      condition {
+        test     = "ForAllValues:StringEquals"
+        variable = "aws:TagKeys"
+        values   = ["caos-leaving"]
+      }
+    }
   }
 }
 
