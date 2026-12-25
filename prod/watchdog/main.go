@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"caos/w"
 )
@@ -48,6 +49,8 @@ type conf struct {
 	runbookDir string // CLAUDE.md and .claude/settings.json for the session
 	model      string
 	helloRev   string // caos revision whose std/hello the run probe executes
+
+	sessionLimit time.Duration // how long a responder session may run
 }
 
 func env(name, fallback string) string {
@@ -69,6 +72,8 @@ func loadConf() conf {
 		runbookDir: env("CAOS_WATCHDOG_RUNBOOK", ""),
 		model:      env("CAOS_WATCHDOG_MODEL", "claude-opus-5-5"),
 		helloRev:   env("CAOS_WATCHDOG_HELLO_REV", ""),
+
+		sessionLimit: sessionTimeout,
 	}
 }
 

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -266,11 +268,17 @@ func session(c conf, inc *incident, current []alert) run {
 	fmt.Fprintf(&prompt, "\nFollow CLAUDE.md: find the one cause behind these together, apply only the fixes it allows, "+
 		"and end with the report in the format it gives.\n")
 
-	cmd := exec.Command("claude", "-p", prompt.String(),
+	ctx, cancel := context.WithTimeout(context.Background(), c.sessionLimit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "claude", "-p", prompt.String(),
 		"--output-format", "json",
 		"--model", c.model,
 		"--max-turns", fmt.Sprint(maxTurns),
 		"--permission-mode", "dontAsk")
+	// A process claude started can hold these pipes open after claude has
+	// exited or been killed, and Wait reads them to the end: without a bound
+	// it would hold the loop that polls Datadog and posts to Slack.
+	cmd.WaitDelay = pipeWait
 	cmd.Dir = workspace
 	cmd.Env = append(os.Environ(),
 		"HOME="+c.stateDir,
@@ -281,25 +289,25 @@ func session(c conf, inc *incident, current []alert) run {
 	)
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	w.Must(cmd.Start())
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		if exit, ok := err.(*exec.ExitError); ok {
-			r.ExitCode = exit.ExitCode()
-		} else {
-			w.Must(err)
-		}
-	case <-time.After(sessionTimeout):
-		w.Must(cmd.Process.Kill())
-		<-done
+	err := cmd.Run()
+	r.EndedAt = time.Now().UTC()
+	// Exited is false for a process a signal ended: here, the kill at the limit.
+	if ctx.Err() != nil && cmd.ProcessState != nil && !cmd.ProcessState.Exited() {
 		r.ExitCode = -1
-		r.EndedAt = time.Now().UTC()
-		r.Report = fmt.Sprintf("session killed after %s with no report. stderr tail:\n%s", sessionTimeout, tail(stderr.String(), 1500))
+		r.Report = fmt.Sprintf("session killed after %s with no report.\nstdout tail:\n%s\nstderr tail:\n%s",
+			c.sessionLimit, tail(stdout.String(), 1500), tail(stderr.String(), 1500))
 		return r
 	}
-	r.EndedAt = time.Now().UTC()
+	var exit *exec.ExitError
+	switch {
+	case errors.As(err, &exit):
+		r.ExitCode = exit.ExitCode()
+	case errors.Is(err, exec.ErrWaitDelay):
+		// claude succeeded; what was read of its output is still its answer.
+		fmt.Fprintf(os.Stderr, "incident %s: claude exited leaving its output open; stopped reading after %s\n", inc.ID, pipeWait)
+	default:
+		w.Must(err)
+	}
 
 	var result struct {
 		Result       string  `json:"result"`
