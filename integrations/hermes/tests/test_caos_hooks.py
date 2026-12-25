@@ -32,7 +32,7 @@ class RunHookLogging(unittest.TestCase):
     def run_hook(self, script, **profile):
         with tempfile.TemporaryDirectory() as tmp:
             caos = Path(tmp) / "caos"
-            caos.write_text(f"#!/bin/sh\\n{script}\\n")
+            caos.write_text(f"#!/bin/sh\n{script}\n")
             caos.chmod(0o755)
             env = {
                 "CAOS_BIN": str(caos),
@@ -40,8 +40,8 @@ class RunHookLogging(unittest.TestCase):
                 "CAOS_SECRET_READERS": READERS,
                 **profile,
             }
-            with mock.patch.object(hooks, "_read_profile_env", return_value=env), \\
-                    mock.patch.object(hooks, "_llm_step_arg", return_value="--llm-step:@@=x"), \\
+            with mock.patch.object(hooks, "_read_profile_env", return_value=env), \
+                    mock.patch.object(hooks, "_llm_step_arg", return_value="--llm-step:@@=x"), \
                     mock.patch.object(hooks, "_base_args", return_value=[]):
                 return hooks._run_hook(dict(PAYLOAD))
 
@@ -53,7 +53,7 @@ class RunHookLogging(unittest.TestCase):
         self.assertEqual(record.levelno, level)
         self.assertIsNone(record.exc_info)
         line = record.getMessage()
-        self.assertNotIn("\\n", line)
+        self.assertNotIn("\n", line)
         for private in PRIVATE:
             self.assertNotIn(private, line)
         return line
@@ -63,7 +63,7 @@ class RunHookLogging(unittest.TestCase):
         self.assertIn("caos exit 1: boom", line)
 
     def test_stderr_is_bounded(self):
-        line = self.one_line("head -c 100000 /dev/zero | tr '\\\\0' x >&2; echo END >&2; exit 1")
+        line = self.one_line("head -c 100000 /dev/zero | tr '\\0' x >&2; echo END >&2; exit 1")
         self.assertLess(len(line), hooks._STDERR_TAIL + 100)
         self.assertTrue(line.endswith("END"), line)
 
@@ -89,6 +89,15 @@ class RunHookLogging(unittest.TestCase):
         line = self.one_line(f"{ECHO}; exit 2", level=logging.INFO)
         self.assertIn("refused (exit 2): boom", line)
 
+    def test_failed_stop_answer(self):
+        # `caos mcp hook` reports a failed Stop as exit 0 with a systemMessage.
+        answer = '{"systemMessage":"caos did NOT record the end of this turn: zanzibar-migration"}'
+        with self.assertLogs(hooks._log, logging.DEBUG) as logs:
+            self.assertIn("systemMessage", self.run_hook(f"echo '{answer}'"))
+        self.assertEqual(len(logs.records), 1, logs.output)
+        self.assertIn("did NOT record", logs.output[0])
+        self.assertNotIn("zanzibar", logs.output[0])
+
     def test_success_is_silent(self):
         with self.assertNoLogs(hooks._log, logging.DEBUG):
             self.assertEqual(self.run_hook("echo '{}'"), {})
@@ -97,7 +106,7 @@ class RunHookLogging(unittest.TestCase):
 class ProbeLogging(unittest.TestCase):
     def test_timeout_does_not_log_the_command_line(self):
         expired = subprocess.TimeoutExpired(["git", "ls-remote", SERVER], 10)
-        with mock.patch.object(hooks.subprocess, "run", side_effect=expired), \\
+        with mock.patch.object(hooks.subprocess, "run", side_effect=expired), \
                 self.assertLogs(hooks._log) as logs:
             self.assertIsNone(hooks._dev_sha({"CAOS_MCP_DEFAULT_SERVER": SERVER}))
             self.assertIsNone(hooks._session_sha())
@@ -106,7 +115,7 @@ class ProbeLogging(unittest.TestCase):
 
     def test_absent_dev_ref_is_silent(self):
         absent = subprocess.CompletedProcess([], 0, stdout="", stderr="")
-        with mock.patch.object(hooks.subprocess, "run", return_value=absent), \\
+        with mock.patch.object(hooks.subprocess, "run", return_value=absent), \
                 self.assertNoLogs(hooks._log, logging.DEBUG):
             self.assertIsNone(hooks._dev_sha({"CAOS_MCP_DEFAULT_SERVER": SERVER}))
 

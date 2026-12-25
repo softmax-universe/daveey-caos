@@ -357,11 +357,16 @@ def _run_hook(payload: dict[str, Any]) -> Optional[dict[str, Any]]:
     if not out:
         return None
     try:
-        return json.loads(out)
+        answer = json.loads(out)
     except json.JSONDecodeError as exc:
         # The position only: the output can carry the session's AGENTS.md.
         _log.warning("caos: %s answer is not JSON (%s at char %s)", event, exc.msg, exc.pos)
         return None
+    # A failed Stop exits 0 and says so only here (mod.rs's report_failure).
+    message = answer.get("systemMessage") if isinstance(answer, dict) else None
+    if isinstance(message, str) and message.startswith("caos did NOT record"):
+        _log.warning("%s", _stderr_tail(message, private))
+    return answer
 
 
 def on_pre_tool_call(
