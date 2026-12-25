@@ -2937,9 +2937,15 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
             // The slim server image runs as uid 0 with no /etc/passwd entry, so
             // skopeo can't resolve $HOME (it wants one for its auth/config dirs).
             // Point it at a writable dir so the anonymous pull works.
-            .env("HOME", "/tmp")
-            .status()
-            .map_err(|e| format!("skopeo copy {base_ref}: {e}"))?;
+            .env("HOME", "/tmp");
+        let status = status_within(&mut skopeo, SKOPEO_TIMEOUT)
+            .map_err(|e| format!("skopeo copy {base_ref}: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "skopeo copy {base_ref} -> {dest} timed out after {}s",
+                    SKOPEO_TIMEOUT.as_secs()
+                )
+            })?;
         if !status.success() {
             return Err(format!(
                 "skopeo copy {base_ref} -> {dest} failed ({status})"
