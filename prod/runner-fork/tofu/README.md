@@ -4,7 +4,7 @@ Two auto-scaling groups in daveey-caos's AWS account, beside its server:
 
 | group | machines | what each runs |
 |---|---|---|
-| `daveey-caos-runner` | 0 to 3 m7i.4xlarge, 200 GB | `runner-fork`: container jobs, 8 at a time, and 3 nix jobs |
+| `daveey-caos-runner` | 0 to 3 m7i.4xlarge, 200 GB at 500 MB/s | `runner-fork`: container jobs, 8 at a time, and 3 nix jobs |
 | `daveey-caos-coglet-runner` | 1 to 4 m7i.large, or none, 30 GB | `coglet-runner-fork`: Wasm coglets |
 
 As in production, a machine boots a bare NixOS image and switches itself to the
