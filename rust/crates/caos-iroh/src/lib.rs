@@ -791,7 +791,7 @@ impl Server {
                 return refuse(&mut send, &refusal).await;
             }
         };
-        if admitted.is_import {
+        if let Some(call) = admitted.git {
             // The body names the host the server will contact, so it is checked
             // whole before the backend is asked anything. It is small.
             while raw.len() < end + admitted.content_length {
@@ -807,7 +807,7 @@ impl Server {
                 }
                 raw.extend_from_slice(&buf[..read]);
             }
-            if let Err(refusal) = filter::check_import(&raw[end..end + admitted.content_length]) {
+            if let Err(refusal) = call.check(&raw[end..end + admitted.content_length]) {
                 eprintln!("caos-iroh: refused: {}", refusal.message);
                 return refuse(&mut send, &refusal).await;
             }
