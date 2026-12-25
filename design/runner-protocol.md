@@ -310,6 +310,11 @@ KEYED, and the runner that holds a key's ownership names it on three calls.
   its first lease is an ordinary one. 410 means the tenure is not live. A lapse fails the job in flight
   (a failure is never cached, so the caller can retry), and the queue goes back to
   the pending table, unowned.
+- **Giving a key up with a job under way.** The key is free at once, and the
+  runner may still report the job. Until then it goes on renewing the same
+  `tenure`: the job fails when nothing was heard from its runner for
+  `CAOS_LEASE_SECS`. A runner that needs less than that to finish need not renew.
+  (`caos runner` reports before it releases, so it never has such a job.)
 - **`POST /runner/result … "keep": true`** says the runner stays the owner and is
   about to poll for its queue. A result WITHOUT `keep` ends the ownership, and
   anything queued behind it is offered afresh. `caos next` posts with `keep`;
