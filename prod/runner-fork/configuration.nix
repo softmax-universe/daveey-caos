@@ -13,6 +13,10 @@
 #    protects its machines, and one that leaves first takes no more jobs and finishes
 #    those it has. If jobs wait before that is done, it stays.
 #
+#  - Fresh: a machine whose disk is nearly full leaves the same way, and the group starts
+#    another. Unused images are removed before that (image-cleanup.nix), but nothing
+#    collects the store of the nix jobs.
+#
 # Each machine takes nix jobs too, where production has one machine for them with a disk
 # that outlives it. Here the store lives as long as the machine, and a new one starts with
 # what store-fill.nix puts there.
@@ -32,6 +36,7 @@ in
   imports = [
     ../runner/configuration.nix
     ./cache.nix
+    ./image-cleanup.nix
     ./server-address.nix
     ./store-fill.nix
   ];
@@ -46,6 +51,11 @@ in
       type = lib.types.ints.between 1 100;
       default = 75;
       description = "How much of the slots of the others the work may take for them to have room.";
+    };
+    fullDiskPercent = lib.mkOption {
+      type = lib.types.ints.between 61 100;
+      default = 85;
+      description = "How full the disk may be before another machine takes this one's place.";
     };
   };
 
@@ -83,9 +93,11 @@ in
       script = ''
         set -euo pipefail
         export AWS_DEFAULT_REGION=${config.caos.secretsRegion}
-        # When the others last had no room, and the mark of a machine that leaves.
+        # When the others last had no room, the mark of a machine that leaves, and of one
+        # that leaves because its disk is full.
         needed=/run/caos-shrink/needed
         leaving=/run/caos-shrink/leaving
+        full=/run/caos-shrink/full
         if [ ! -e "$needed" ]; then touch "$needed"; fi
 
         metadata() {
@@ -106,7 +118,7 @@ in
         stay() {
           aws ec2 delete-tags --resources "$1" --tags Key=caos-leaving
           touch "$needed"
-          rm -f "$leaving"
+          rm -f "$leaving" "$full"
           for runner in "''${runners[@]}"; do
             if runs "$runner"; then
               docker kill --signal USR2 "$runner" >/dev/null
@@ -137,7 +149,7 @@ in
           me=$(metadata instance-id)
           if any_runs; then
             while read -r free _ waiting _; do
-              if [ "$waiting" -gt 0 ] && [ "$free" -eq 0 ]; then
+              if [ ! -e "$full" ] && [ "$waiting" -gt 0 ] && [ "$free" -eq 0 ]; then
                 echo "$waiting job(s) wait: staying"
                 stay "$me"
                 exit 0
@@ -147,11 +159,23 @@ in
             exit 0
           fi
           echo "all jobs done: leaving"
+          fewer=--should-decrement-desired-capacity
+          if [ -e "$full" ]; then fewer=--no-should-decrement-desired-capacity; fi
           if ! aws autoscaling terminate-instance-in-auto-scaling-group \
-            --instance-id "$me" --should-decrement-desired-capacity >/dev/null; then
+            --instance-id "$me" "$fewer" >/dev/null; then
             stay "$me"
             exit 1
           fi
+          exit 0
+        fi
+
+        disk=$(df --output=pcent /var/lib/docker | tail -n 1 | tr -dc 0-9)
+        if [ "$disk" -ge ${toString cfg.fullDiskPercent} ]; then
+          me=$(metadata instance-id)
+          echo "the disk is $disk % full: taking no more jobs, another machine follows"
+          aws ec2 create-tags --resources "$me" --tags "Key=caos-leaving,Value=$(date -u +%FT%TZ)"
+          touch "$full" "$leaving"
+          drain
           exit 0
         fi
 

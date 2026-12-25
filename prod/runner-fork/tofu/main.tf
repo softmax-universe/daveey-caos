@@ -554,6 +554,22 @@ resource "aws_cloudwatch_metric_alarm" "waiting" {
   alarm_actions       = [aws_autoscaling_policy.more.arn]
 }
 
+# The server gives a waiting job about ten minutes, and a new machine needs four of them.
+# A machine that is already on its way counts, so the two alarms don't add one each.
+resource "aws_cloudwatch_metric_alarm" "waiting_without_machine" {
+  alarm_name          = "daveey-caos-waiting-without-machine"
+  alarm_description   = "Container jobs wait and no machine is there."
+  namespace           = "daveey-caos"
+  metric_name         = "WaitingWithoutMachine"
+  statistic           = "Maximum"
+  period              = 60
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 1
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_autoscaling_policy.more.arn]
+}
+
 # The machines share a fixed set of runtimes out among them (prod/coglet-runner), so one
 # more takes runtimes over from the others, and a new one in place of a dead one finds
 # their coglets in Chaos.
