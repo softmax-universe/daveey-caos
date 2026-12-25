@@ -1431,7 +1431,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("runnerd-grants-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // A fake engine, run as `sh <script>` so no fresh file is exec'd. It
+        // A fake engine, run as `/bin/sh <script>` so no fresh file is exec'd. It
         // fails every verb while `down` exists.
         let down = dir.join("down");
         let script = dir.join("engine");
