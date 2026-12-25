@@ -129,6 +129,7 @@ pub(crate) fn endpoint(
             &config.git_dir,
             &input.commit,
             &locks.join(format!("{key}.check")),
+            |path| std::fs::remove_dir_all(path),
         )
         .map_err(|_| reject("validation-failed"))?;
         if !ignored.is_empty() {
