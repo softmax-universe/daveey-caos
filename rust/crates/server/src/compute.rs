@@ -5281,6 +5281,37 @@ mod trace_label_tests {
     }
 }
 
+/// `/dev/full` fails every write to it.
+#[cfg(all(test, target_os = "linux"))]
+mod ticket_lease_tests {
+    use super::*;
+
+    #[test]
+    fn ticket_lease_survives_an_unwritable_stderr() {
+        const CHILD: &str = "CAOS_TEST_UNWRITABLE_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            // Nothing listens here, so the lease write fails and is logged.
+            renew_lease("127.0.0.1:1");
+            return;
+        }
+        // A process of its own: libtest captures `eprintln!`, and stderr is
+        // shared by every test in this one.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::ticket_lease_survives_an_unwritable_stderr");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([&test, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .stderr(std::fs::File::create("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod host_profile_tests {
     use super::*;
