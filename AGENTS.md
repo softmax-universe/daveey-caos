@@ -374,8 +374,10 @@ concurrency.
 
 - **A green `test` check on a pull request is NOT the suite.**
   `.github/workflows/test.yml` runs on a plain GitHub runner with no stack, so
-  run `caos-test` as above for what it leaves out. A change of only `*.md` and
-  `LICENSE` skips every job.
+  run `caos-test` as above for what it leaves out. A pull request that changes
+  only `*.md` and `LICENSE` skips the `rust`, `go` and `lint` jobs. In
+  `softmax-universe/caos` this check is named `host-test`, and `test` is the
+  suite.
   - Covered: `cargo fmt --check` and `cargo test --locked` of the `rust/`
     workspace (on the glibc host target, not the musl one the suite builds);
     `go vet` and `go test` of the Go modules (`std/go/prelude`,
