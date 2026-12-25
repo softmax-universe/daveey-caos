@@ -330,6 +330,7 @@ fn install_termination_handlers() {
 }
 
 /// Set by `SIGUSR1`: take no more jobs, finish the ones that run, then exit 0.
+/// The containers are told too ([`drain_containers`]).
 /// `SIGUSR2` takes that back, as long as a job still runs.
 ///
 /// A host that wants to go away must ask for this first. The server keeps a
@@ -520,6 +521,10 @@ fn main() {
     );
     reap_leftovers(&config);
     *ACTIVE_SLOTS.lock().expect("active slots") = config.slots.max(1);
+    {
+        let config = Arc::clone(&config);
+        std::thread::spawn(move || drain_containers(&config));
+    }
     for slot in 1..config.slots {
         let config = Arc::clone(&config);
         std::thread::spawn(move || slot_loop(&config, slot));
@@ -1078,39 +1083,64 @@ fn remove_container(config: &Config, name_or_id: &str) {
 /// `status=exited` is load-bearing as well as safe: our own live workers are
 /// still running, and so are any siblings that happen to share the label.
 fn reap_leftovers(config: &Config) {
-    let filter = format!("label={OWNER_LABEL}={}", owner_id());
-    let out = Command::new(&config.docker_bin)
-        .args(&config.docker_args)
-        .args([
-            "ps",
-            "-aq",
-            "--filter",
-            "status=exited",
-            "--filter",
-            &filter,
-        ])
-        .output();
-    let listed = match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        Ok(o) => {
-            eprintln!(
-                "caos-runnerd: listing leftover containers: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-            return;
-        }
-        Err(e) => {
-            eprintln!("caos-runnerd: listing leftover containers: {e}");
-            return;
-        }
-    };
-    let ids: Vec<&str> = listed.split_whitespace().collect();
+    let ids = own_containers(config, "exited");
     if ids.is_empty() {
         return;
     }
     eprintln!("caos-runnerd: reaping {} leftover container(s)", ids.len());
     for id in ids {
-        remove_container(config, id);
+        remove_container(config, &id);
+    }
+}
+
+/// The ids of our containers with this status, none if the engine does not say.
+fn own_containers(config: &Config, status: &str) -> Vec<String> {
+    let owner = format!("label={OWNER_LABEL}={}", owner_id());
+    let status = format!("status={status}");
+    let out = Command::new(&config.docker_bin)
+        .args(&config.docker_args)
+        .args(["ps", "-aq", "--filter", &status, "--filter", &owner])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect(),
+        Ok(o) => {
+            eprintln!(
+                "caos-runnerd: listing our containers: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            Vec::new()
+        }
+        Err(e) => {
+            eprintln!("caos-runnerd: listing our containers: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// While the process is [`DRAINING`], tells its containers to end once they have no
+/// job. A resident worker, which waits for its next job as long as nobody needs its
+/// slot, would otherwise keep the process from ever ending. Again and again, because
+/// a poll that was parked may still start a container. The runner in an older image
+/// does not know the signal: as PID 1 it does not get it at all.
+fn drain_containers(config: &Config) -> ! {
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if !DRAINING.load(Ordering::Acquire) {
+            continue;
+        }
+        let ids = own_containers(config, "running");
+        if ids.is_empty() {
+            continue;
+        }
+        // One that has ended since is no longer there to be told.
+        let _ = Command::new(&config.docker_bin)
+            .args(&config.docker_args)
+            .args(["kill", "--signal", "USR1"])
+            .args(&ids)
+            .output();
     }
 }
 

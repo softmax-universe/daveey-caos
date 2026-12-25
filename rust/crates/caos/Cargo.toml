@@ -45,3 +45,11 @@ path = "../caos-eval"
 
 [dependencies.git-locator]
 path = "../git-locator"
+
+# It is its own worker, because the image that the suite tests in has no shell.
+# `worker-cargo` puts an empty file at `path` when it compiles another crate without
+# the sources of this one.
+[[test]]
+name = "leave"
+path = "tests/leave.rs"
+harness = false
