@@ -2846,6 +2846,41 @@ fn image_ref(config: &Config, manifest_digest: &str) -> String {
     )
 }
 
+/// Deadlines for the registry I/O done under a [`key_lock`]: without one, a
+/// registry that never answers holds the lock, and every later job that needs
+/// that image or layer, forever. minreq's timeout covers the whole exchange
+/// (connect, send, and reading the response), so a blob upload is allowed more
+/// for each MiB it carries. Tests shorten the fixed part.
+const REGISTRY_TIMEOUT_SECS: u64 = if cfg!(test) { 1 } else { 300 };
+
+/// A base pull has no size known up front and can be several GB, so this limit
+/// is only there to end a copy that will never finish.
+const SKOPEO_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The deadline for uploading `len` bytes: the fixed allowance, plus a second
+/// for every MiB.
+fn upload_timeout_secs(len: usize) -> u64 {
+    REGISTRY_TIMEOUT_SECS + (len >> 20) as u64
+}
+
+/// Run `command` to completion, or kill it and return `None` once it has run
+/// for `limit`.
+fn status_within(command: &mut Command, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Copy a base image (`base_ref`, a bare docker reference) from its source
 /// registry into our own repo with skopeo, so its blobs are available for a
 /// converted git image to reference. Returns the base's manifest layers
