@@ -3820,7 +3820,6 @@ fn pending_owner(state: &str) -> Option<&str> {
 }
 
 /// What a pending ticket's owner is, as ANOTHER server.
-#[derive(Debug, PartialEq, Eq)]
 enum Peer {
     /// Its lease is current.
     Alive,
