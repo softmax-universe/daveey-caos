@@ -120,5 +120,13 @@ on a second ref, and the test waits for that with `ref-then` in turn.
 and answers 409 on a stale one. For several refs it takes `{"updates": [{"name",
 "value", "expected"}, ...]}`, one transaction (`git update-ref --stdin` with
 `start`, `prepare`, `commit`), and answers a line `<ref> <value>` per ref. The
-single form is the shorthand for an `updates` of one. Both live in
-`rust/crates/server/src/refs.rs`, over `git for-each-ref` and `git update-ref`.
+single form is the shorthand for an `updates` of one.
+
+Both live in `rust/crates/server/src/refs.rs`. Reading a ref, and creating or
+moving loose ones, is done in the server on git's own files, by the rules of
+git's files backend (`ref_files.rs`): the old value is compared under
+`<ref>.lock`, the new one is flushed before it is renamed into place, and the
+move is logged. Everything else (deletes, symbolic refs, names that conflict,
+a lock that stays held) goes to `git update-ref`. An ordinary stop of the
+server waits for moves under way; a lock that a crash left behind is removed
+when the ref is moved next, once it is 5 minutes old.

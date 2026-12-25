@@ -66,9 +66,9 @@ pub(crate) fn post_object(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpE
             // Validate the commit encoding, then store the *raw* bytes (rather
             // than re-encoding the parsed form), so the hash is exactly what the
             // client computed over the bytes it sent.
-            gix::objs::CommitRef::from_bytes(content, repo.object_hash())
+            let commit = gix::objs::CommitRef::from_bytes(content, repo.object_hash())
                 .map_err(|err| HttpError::new(400, format!("invalid commit: {err}")))?;
-            validate_commit_with_git(config, content)?;
+            validate_commit(&repo, &commit, content)?;
             write(config, kind, content)
                 .map_err(|err| HttpError::new(500, format!("failed to write commit: {err}")))?
         }
@@ -92,97 +92,34 @@ fn write(config: &Config, kind: gix::object::Kind, data: &[u8]) -> std::io::Resu
     )
 }
 
-/// Validate only posted commit objects with Git, before publishing their bytes.
-/// Only the candidate goes into the pack. Git checks its links by type against
-/// the live store without traversing existing history. Startup and checked
+/// Check a posted commit as `git index-pack --strict` would, before publishing
+/// its bytes: its form ([`crate::commit_check`]), and that its tree and parents
+/// are stored with the right types. Not their history: startup and checked
 /// ingestion certify that stored objects already have their full closure.
-fn validate_commit_with_git(config: &Config, content: &[u8]) -> Result<(), HttpError> {
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    struct Staged(PathBuf);
-    impl Drop for Staged {
-        fn drop(&mut self) {
-            if let Err(error) = std::fs::remove_dir_all(&self.0) {
-                eprintln!(
-                    "cannot remove commit validation directory {}: {error}",
-                    self.0.display()
-                );
-            }
-        }
-    }
-
-    let root = std::path::Path::new(&config.git_dir).join("caos-commit-checks");
-    std::fs::create_dir_all(&root)?;
-    let staged = loop {
-        let path = root.join(format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::create_dir(&path) {
-            Ok(()) => break Staged(path),
-            // Another process, or a directory left by an earlier crashed one.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let repo = gix::init_bare(&staged.0).map_err(|error| {
+fn validate_commit(
+    repo: &gix::Repository,
+    commit: &gix::objs::CommitRef<'_>,
+    content: &[u8],
+) -> Result<(), HttpError> {
+    let refuse = |why: &str| {
         HttpError::new(
-            500,
-            format!("creating commit validation repository: {error}"),
-        )
-    })?;
-    // Stage the candidate before attaching the live store. Only Git needs
-    // the alternate for validation; this one-object gix handle must not try
-    // to load all of the server's packs into its startup-sized slot table.
-    let id = gix::objs::Write::write_buf(&repo.objects, gix::object::Kind::Commit, content)
-        .map_err(|error| HttpError::new(500, format!("staging commit: {error}")))?;
-    let objects = std::fs::canonicalize(std::path::Path::new(&config.git_dir).join("objects"))?;
-    std::fs::create_dir_all(staged.0.join("objects/info"))?;
-    std::fs::write(
-        staged.0.join("objects/info/alternates"),
-        format!("{}\n", objects.display()),
-    )?;
-    let git = || {
-        let mut command = std::process::Command::new("git");
-        command.env_clear();
-        if let Some(path) = std::env::var_os("PATH") {
-            command.env("PATH", path);
-        }
-        command
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_GRAFT_FILE", "/dev/null")
-            .args(["-c", "core.commitGraph=false", "--git-dir"])
-            .arg(&staged.0);
-        command
-    };
-    // Without --revs, pack-objects packs exactly the supplied OID, not its
-    // ancestry. Keep both the pack and its index private until validation ends.
-    let roots = staged.0.join("roots");
-    std::fs::write(&roots, format!("{id}\n"))?;
-    let pack = staged.0.join("commit.pack");
-    let packed = git()
-        .args(["pack-objects", "--stdout", "--threads=1"])
-        .stdin(std::fs::File::open(&roots)?)
-        .stdout(std::fs::File::create(&pack)?)
-        .output()?;
-    if !packed.status.success() {
-        return Err(HttpError::new(500, "could not pack staged commit"));
-    }
-    let checked = git()
-        .args(["index-pack", "--strict", "--threads=1"])
-        .arg(&pack)
-        .output()?;
-    if !checked.status.success() {
-        return Err(HttpError::new(
             400,
-            "invalid or incomplete commit history; upload its tree and parents first",
-        ));
+            format!(
+                "invalid or incomplete commit history; upload its tree and parents first ({why})"
+            ),
+        )
+    };
+    crate::commit_check::check(content).map_err(refuse)?;
+    // What is stored under the id itself, not what a `refs/replace/` ref puts
+    // in its place.
+    let mut repo = repo.clone();
+    repo.objects.ignore_replacements = true;
+    let tree = (commit.tree(), gix::object::Kind::Tree);
+    let parents = commit
+        .parents()
+        .map(|parent| (parent, gix::object::Kind::Commit));
+    for (id, kind) in std::iter::once(tree).chain(parents) {
+        require_object(&repo, id, kind).map_err(|error| refuse(&error.message))?;
     }
     Ok(())
 }
