@@ -1,5 +1,13 @@
 //! Shared parser for pinned Git locators and local directory locators.
 
+// A new variant of a closed enum must be handled where it is matched
+// (ENGINEERING.md, "Enforcement layers"). These lints do not reach every match;
+// see "Gaps" there.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+
 pub mod import;
 pub mod locator;
 pub mod publish;
