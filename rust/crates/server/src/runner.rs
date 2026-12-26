@@ -117,10 +117,7 @@ fn poll_identity(value: &serde_json::Value) -> Result<Option<String>, HttpError>
 /// CAOS_PENDING_TIMEOUT_SECS so queued work waits patiently instead of 503ing.
 fn pending_timeout() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    Duration::from_secs(*SECS.get_or_init(|| {
-        secs_from_env(PENDING_TIMEOUT_VAR)
-            .unwrap_or(60)
-    }))
+    Duration::from_secs(*SECS.get_or_init(|| secs_from_env(PENDING_TIMEOUT_VAR).unwrap_or(60)))
 }
 
 /// Fast-fail grace for `host://…` jobs when the target pool has zero live
@@ -130,10 +127,9 @@ fn pending_timeout() -> Duration {
 /// (often 3600s). Set `CAOS_EMPTY_HOST_POOL_TIMEOUT_SECS=0` to disable fast-fail.
 fn empty_host_pool_timeout() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    Duration::from_secs(*SECS.get_or_init(|| {
-        secs_from_env(EMPTY_HOST_POOL_TIMEOUT_VAR)
-            .unwrap_or(30)
-    }))
+    Duration::from_secs(
+        *SECS.get_or_init(|| secs_from_env(EMPTY_HOST_POOL_TIMEOUT_VAR).unwrap_or(30)),
+    )
 }
 
 fn host_pool_has_capacity(st: &State, job: &Job, now: Instant) -> bool {
@@ -305,20 +301,14 @@ fn priority_band(priority: i32) -> usize {
 /// is the runner's own traffic and is never inferred from a job being slow.
 fn lease_ttl() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    Duration::from_secs(*SECS.get_or_init(|| {
-        secs_from_env(LEASE_VAR)
-            .unwrap_or(15)
-    }))
+    Duration::from_secs(*SECS.get_or_init(|| secs_from_env(LEASE_VAR).unwrap_or(15)))
 }
 
 /// How long a job's runner may be silent before the job fails. It says that it is
 /// there every few seconds, so this only has to outlast a bad connection.
 fn job_silence() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    Duration::from_secs(*SECS.get_or_init(|| {
-        secs_from_env(JOB_SILENCE_VAR)
-            .unwrap_or(120)
-    }))
+    Duration::from_secs(*SECS.get_or_init(|| secs_from_env(JOB_SILENCE_VAR).unwrap_or(120)))
 }
 
 /// The lease a NEW owner starts with: long, because the claiming poll is
@@ -327,10 +317,7 @@ fn job_silence() -> Duration {
 /// backstop), so this only has to outlast a cold start.
 fn lease_start_ttl() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    Duration::from_secs(*SECS.get_or_init(|| {
-        secs_from_env(LEASE_START_VAR)
-            .unwrap_or(600)
-    }))
+    Duration::from_secs(*SECS.get_or_init(|| secs_from_env(LEASE_START_VAR).unwrap_or(600)))
 }
 
 /// How long a resident owner must have been idle before a waiting job may evict
@@ -342,10 +329,7 @@ fn lease_start_ttl() -> Duration {
 /// job still gets its slot, at most this much (plus the one-second sweep)
 /// later. Override with CAOS_EVICT_AFTER_IDLE_SECS; 0 evicts at once.
 fn evict_after_idle() -> Duration {
-    Duration::from_secs(
-        secs_from_env(EVICT_AFTER_IDLE_VAR)
-            .unwrap_or(5),
-    )
+    Duration::from_secs(secs_from_env(EVICT_AFTER_IDLE_VAR).unwrap_or(5))
 }
 
 /// The longest idle period an image may ask for with its own
@@ -355,10 +339,7 @@ fn evict_after_idle() -> Duration {
 /// waiting job may be kept from a slot. Override with
 /// CAOS_EVICT_AFTER_IDLE_MAX_SECS.
 fn evict_after_idle_max() -> Duration {
-    Duration::from_secs(
-        secs_from_env(EVICT_AFTER_IDLE_MAX_VAR)
-            .unwrap_or(3600),
-    )
+    Duration::from_secs(secs_from_env(EVICT_AFTER_IDLE_MAX_VAR).unwrap_or(3600))
 }
 
 /// A poll stops matching this close to its TTL, so a job isn't handed to a
