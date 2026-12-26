@@ -133,13 +133,7 @@ fn resolve_with(
     // The ref is only a memo: the tree is already stored and known, so a failed
     // write costs the next caller a fetch and this one nothing.
     let memo = format!("{TREE_REF_PREFIX}{rev}");
-    if let Err(error) = crate::run_required_git(&[
-        "--git-dir",
-        &config.git_dir,
-        "update-ref",
-        &memo,
-        &tree.to_string(),
-    ]) {
+    if let Err(error) = crate::compute::write_memo_ref(&config.git_dir, &memo, &tree.to_string()) {
         eprintln!("cannot remember the locator tree at {memo}: {error}");
     }
     Ok(tree)
