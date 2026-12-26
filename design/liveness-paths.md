@@ -142,8 +142,7 @@ The job's worker waits for the answer to `POST /trace/child` and
 | `child` event for each run the walk dispatches | `compute::ServerEvalHost::dispatch` | yes | yes | none |
 | Evaluation time histogram, in memory | `compute::evaluate` | yes (atomics) | yes | none |
 | Grant record write | `secrets::record_grant` | yes, logged | delays | none |
-<<<<<<< bdf6a2bdaf3b1aa4dfa546d65f077e2ef951048b
-| Session trace of a top-level walk | `compute::evaluate` | yes | delays (`status::session_call`) | none |
+| Session trace of a top-level walk | `compute::evaluate` | yes | yes (`status::session_call`) | T-session (`session_call` alone) |
 | Locator tree memo ref | `locator::resolve_root` | yes, logged | delays: up to 10 s, then git is stopped | `locator::tests::a_failed_tree_memo_write_still_resolves`, `a_hung_tree_memo_write_still_resolves` |
 | Approved tool memo ref | `grant_history::tool_tree_endpoint` | yes, logged | delays: up to 10 s, then git is stopped | `grant_history::tests::a_failed_approval_memo_write_still_answers`, `a_hung_approval_memo_write_still_answers` |
 =======
