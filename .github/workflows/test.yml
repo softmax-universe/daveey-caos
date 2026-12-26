@@ -145,8 +145,11 @@ jobs:
       - name: doc
         run: cargo doc --locked --workspace --no-deps
 
-  # The unit tests of the Rust crates under std/, which are outside the rust/
-  # workspace. The script lays each one out as tests/llm-step-unit does.
+  # The Rust outside the rust/ workspace. First the unit tests of the crates
+  # under std/, which the script lays out as tests/llm-step-unit does. Then the
+  # two crates with a lock of their own, on Linux only: no xcframework is built.
+  # One job for all of them: the organization's workflow policy limits how many
+  # jobs this file may expand to.
   std:
     needs: changes
     if: needs.changes.outputs.code == 'true'
