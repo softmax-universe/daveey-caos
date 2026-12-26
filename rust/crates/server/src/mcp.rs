@@ -264,7 +264,11 @@ fn call_label(args: &Value) -> String {
         for (name, value) in declared {
             let text = match value {
                 Value::String(text) => text.clone(),
-                other => other.to_string(),
+                other @ (Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::Array(_)
+                | Value::Object(_)) => other.to_string(),
             };
             let text = text.replace('\n', " ");
             let shown: String = text.chars().take(VALUE_CHARS).collect();
