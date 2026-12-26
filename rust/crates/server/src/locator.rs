@@ -417,15 +417,22 @@ pub(crate) mod tests {
         }
     }
 
-    /// Make every ref write in `git_dir` hang once git holds its locks.
-    pub(crate) fn hang_ref_writes(git_dir: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let hook = git_dir.join("hooks/reference-transaction");
-        fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        // Its output is closed so the orphaned sleep holds no pipe of ours.
-        let script = "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nexec sleep 30 >/dev/null 2>&1\n";
-        fs::write(&hook, script).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    /// Hold `lock` in `git_dir` and have git wait on it forever, so a ref
+    /// write that needs it never returns. No hook does this: the unit-test
+    /// sandbox has no shell to run one. Returns the lock file.
+    pub(crate) fn hang_ref_writes(git_dir: &Path, lock: &str) -> PathBuf {
+        use std::io::Write;
+        let mut config = OpenOptions::new()
+            .append(true)
+            .open(git_dir.join("config"))
+            .unwrap();
+        config
+            .write_all(b"[core]\n\tfilesRefLockTimeout = -1\n\tpackedRefsTimeout = -1\n")
+            .unwrap();
+        let lock = git_dir.join(format!("{lock}.lock"));
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        fs::write(&lock, "").unwrap();
+        lock
     }
 
     /// Stopped at its deadline, not before the hang began nor after it ended.
