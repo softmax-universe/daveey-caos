@@ -143,9 +143,13 @@ The job's worker waits for the answer to `POST /trace/child` and
 | Evaluation time histogram, in memory | `compute::evaluate` | yes (atomics) | yes | none |
 | Grant record write | `secrets::record_grant` | yes, logged | delays | none |
 | Session trace of a top-level walk | `compute::evaluate` | yes | yes (`status::session_call`) | T-session (`session_call` alone) |
-| Locator tree memo ref | `locator::resolve_root` | yes, logged | **no**: no deadline on git | `locator::tests::a_failed_tree_memo_write_still_resolves` (fails only) |
-| Approved tool memo ref | `grant_history::tool_tree_endpoint` | yes, logged | **no** | `grant_history::tests::a_failed_approval_memo_write_still_answers` (fails only) |
+| Locator tree memo ref | `locator::resolve_root` | yes, logged | delays: up to 10 s, then git is stopped | `locator::tests::a_failed_tree_memo_write_still_resolves`, `a_hung_tree_memo_write_still_resolves` |
+| Approved tool memo ref | `grant_history::tool_tree_endpoint` | yes, logged | delays: up to 10 s, then git is stopped | `grant_history::tests::a_failed_approval_memo_write_still_answers`, `a_hung_approval_memo_write_still_answers` |
 | Removing fetch staging | `locator::Staging` (drop) | yes, logged | not verified | none |
+
+The deadline on the approved tool memo covers its ref write only. The
+`git hash-object` that writes the `absent` marker and the `git rev-parse` that
+reads the memo have none.
 
 `secrets::records`, which reads the grant records back, is not optional. A
 failed read there is remembered as "no records".
@@ -173,13 +177,14 @@ fails a ref move.
 
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
-| Pruning old request and result refs, on its own thread. It takes ref locks that pushes and pins also take | `main::spawn_request_ref_pruner` | yes: it fails no request; see below | not verified: no deadline on git | none |
+| Pruning old request and result refs, on its own thread. It takes ref locks that pushes and pins also take | `main::spawn_request_ref_pruner` | yes: it fails no request; see below | delays: up to 300 s, then git is stopped and a later sweep retries | `tests::a_sweep_that_git_refuses_is_an_error_not_a_prune` (fails), `tests::a_sweep_whose_git_hangs_is_stopped_and_the_next_one_prunes` (hangs), both in `main.rs` |
 | Removing a crash's temporary objects, before the server listens | `loose::sweep_temporaries` | yes, not logged | **no** | none (success only) |
 | `/metrics`' count of keys, from Redis | `secrets::metrics` | yes, logged | delays the scrape | none |
 
-The ref pruner ignores git's exit status and logs that it pruned. It also
-takes every old file under `refs/caos/req` and `refs/caos/res` for a ref, and
-git refuses a whole `update-ref --stdin` batch that names a `.lock` file. So
-one leftover lock stops all pruning. No request fails, but refs then pile up,
-and `main::spawn_request_ref_pruner`'s comment records suite runs slowing as
-they did.
+The git calls with a deadline above are sent SIGTERM at it, on which git
+removes its lock files. A git that SIGTERM does not end is killed a second
+later and can leave them: `<ref>.lock`, which refuses every later write of that
+ref, and for a deletion `packed-refs.lock`, which refuses every later ref
+deletion, until someone removes them. The pruner then deletes nothing: no request fails, but refs pile up, and
+`main::spawn_request_ref_pruner`'s comment records suite runs slowing as they
+did.

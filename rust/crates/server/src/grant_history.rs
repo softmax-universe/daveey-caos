@@ -166,10 +166,8 @@ pub(crate) fn tool_tree_endpoint(
     };
     if secrets.is_empty() {
         // Only a memo: a failed write costs the next caller the walk again.
-        if let Err(error) = git(
-            git_dir,
-            &["update-ref", &memo, tree.as_deref().unwrap_or(absent)],
-        ) {
+        let oid = tree.as_deref().unwrap_or(absent);
+        if let Err(error) = crate::compute::write_memo_ref(&config.git_dir, &memo, oid) {
             eprintln!("cannot remember the approved tool at {memo}: {error}");
         }
     }
@@ -331,6 +329,28 @@ mod tests {
         let answer = answer.unwrap_or_else(|e| panic!("{}", e.message()));
         assert_eq!(answer, format!("{}\n", fixture.tree).into_bytes());
         assert!(!Path::new(&fixture.config.git_dir).join(memo).exists());
+    }
+
+    #[test]
+    fn a_hung_approval_memo_write_still_answers() {
+        use crate::locator::tests::{assert_stopped_at_deadline, hang_ref_writes, Fixture};
+        let fixture = Fixture::new("approval-hung");
+        let store = Path::new(&fixture.config.git_dir);
+        let digest =
+            gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"").unwrap();
+        let memo = format!("{APPROVED_REF_PREFIX}{}/{digest}", fixture.rev);
+        hang_ref_writes(store, &memo);
+        let started = std::time::Instant::now();
+        let answer = tool_tree_endpoint(
+            &fixture.config,
+            &format!("locator=git+file:///unused?rev={}", fixture.rev),
+            &crate::secrets::Context::default(),
+            None,
+        );
+        let answer = answer.unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(answer, format!("{}\n", fixture.tree).into_bytes());
+        assert_stopped_at_deadline(started);
+        assert!(!store.join(memo).exists());
     }
 
     #[test]

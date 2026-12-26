@@ -1141,6 +1141,9 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
 /// How often stale request refs are swept, and how long one is kept.
 const REQ_REF_SWEEP: std::time::Duration = std::time::Duration::from_secs(120);
 const REQ_REF_KEEP: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long a sweep's git may run. Generous, because a sweep stopped short
+/// deletes nothing and the next one has at least as much to do.
+const SWEEP_GIT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 
 /// Sweep old `refs/caos/req/<hash>` refs in the background.
 ///
@@ -1239,37 +1242,51 @@ fn sweep_request_refs(git_dir: &str, keep: Duration) -> Result<usize, String> {
     }
     // Through git rather than by unlinking: it takes the same locks the
     // push path does, and it copes with a ref that has been packed since.
-    let mut child = std::process::Command::new("git")
+    use std::io::{Read, Write};
+    let pipe = || std::io::pipe().map_err(|e| format!("making a pipe to git update-ref: {e}"));
+    let (stdin, mut input) = pipe()?;
+    let (mut errors, stderr) = pipe()?;
+    let mut command = std::process::Command::new("git");
+    command
         .envs(git_env())
         .args(["-C", git_dir, "update-ref", "--stdin"])
-        .stdin(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("starting git update-ref: {e}"))?;
-    let written = match child.stdin.take() {
-        Some(mut stdin) => {
-            use std::io::Write;
-            stdin.write_all(stale.as_bytes())
-        }
-        None => Err(std::io::Error::other("no pipe to its stdin")),
-    };
-    // Waited for even after a failed write: git's stderr says why.
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("waiting for git update-ref: {e}"))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
+        .stdin(stdin)
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr);
+    // Both pipes are served from threads, so that a git that stops reading or
+    // never finishes cannot hold this one past the deadline.
+    let writer = std::thread::spawn(move || input.write_all(stale.as_bytes()));
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        errors.read_to_end(&mut text).map(|_| text)
+    });
+    let status = compute::ref_write_within(&mut command, SWEEP_GIT_TIMEOUT);
+    // It holds this process's copies of git's ends: neither thread ends first.
+    drop(command);
+    // Returning here leaves the threads to end when the pipes close. Joining
+    // them could wait on a process git started and left behind.
+    let status = status
+        .map_err(|e| format!("running git update-ref: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "git update-ref stopped after {}s without finishing",
+                SWEEP_GIT_TIMEOUT.as_secs()
+            )
+        })?;
+    let written = writer.join().expect("ref writer");
+    let stderr = reader
+        .join()
+        .expect("stderr reader")
+        .map_err(|e| format!("reading git update-ref's stderr: {e}"))?;
+    let stderr = String::from_utf8_lossy(&stderr);
     let stderr = stderr.trim();
     if let Err(e) = written {
         return Err(format!(
-            "writing to git update-ref: {e} ({}: {stderr})",
-            output.status
+            "writing to git update-ref: {e} ({status}: {stderr})"
         ));
     }
-    if !output.status.success() {
-        return Err(format!(
-            "git update-ref exited with {}: {stderr}",
-            output.status
-        ));
+    if !status.success() {
+        return Err(format!("git update-ref exited with {status}: {stderr}"));
     }
     // A warning from a successful run still reaches the log.
     if !stderr.is_empty() {
@@ -1561,6 +1578,29 @@ mod tests {
         assert!(!dir.join(refs[1]).exists());
         assert!(dir.join(refs[2]).exists());
         assert!(lock.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_sweep_whose_git_hangs_is_stopped_and_the_next_one_prunes() {
+        use crate::locator::tests::{assert_stopped_at_deadline, hang_ref_writes};
+        let refs = ["refs/caos/req/a", "refs/caos/res/b"];
+        let dir = repo_with_refs("sweep-hung-test", &refs);
+        let path = dir.to_str().unwrap();
+        // git takes each ref's lock first, then waits on this one.
+        let held = hang_ref_writes(&dir, "packed-refs");
+
+        let started = std::time::Instant::now();
+        let error = sweep_request_refs(path, Duration::ZERO).unwrap_err();
+        assert!(error.contains("without finishing"), "{error}");
+        assert_stopped_at_deadline(started);
+        assert!(refs.iter().all(|name| dir.join(name).exists()));
+        for name in refs {
+            assert!(!dir.join(format!("{name}.lock")).exists(), "{name}");
+        }
+
+        std::fs::remove_file(held).unwrap();
+        assert_eq!(sweep_request_refs(path, Duration::ZERO), Ok(2));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

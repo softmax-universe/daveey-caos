@@ -133,13 +133,7 @@ fn resolve_with(
     // The ref is only a memo: the tree is already stored and known, so a failed
     // write costs the next caller a fetch and this one nothing.
     let memo = format!("{TREE_REF_PREFIX}{rev}");
-    if let Err(error) = crate::run_required_git(&[
-        "--git-dir",
-        &config.git_dir,
-        "update-ref",
-        &memo,
-        &tree.to_string(),
-    ]) {
+    if let Err(error) = crate::compute::write_memo_ref(&config.git_dir, &memo, &tree.to_string()) {
         eprintln!("cannot remember the locator tree at {memo}: {error}");
     }
     Ok(tree)
@@ -332,6 +326,23 @@ impl Drop for Staging {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_hung_tree_memo_write_still_resolves() {
+        let fixture = Fixture::new("locator-hung");
+        let rev = "a".repeat(40);
+        let memo = format!("{TREE_REF_PREFIX}{rev}");
+        hang_ref_writes(Path::new(&fixture.config.git_dir), &memo);
+        let locator = format!("git+file:///unused?rev={rev}");
+        let git_ref = git_locator::parse_git_ref(&locator).unwrap();
+        let fetched = gix::ObjectId::from_hex(fixture.tree.as_bytes()).unwrap();
+        let started = std::time::Instant::now();
+        let tree = resolve_with(&fixture.config, &git_ref, None, |_, _, _, _| Ok(fetched));
+        assert_eq!(tree, Ok(fetched));
+        assert_stopped_at_deadline(started);
+        assert!(!Path::new(&fixture.config.git_dir).join(memo).exists());
+    }
 
     /// A server store that is also a checkout, with one commit tracking a file
     /// its own `.gitignore` matches. The unit-test sandbox has no `timeout`, so
@@ -402,6 +413,33 @@ pub(crate) mod tests {
             fs::create_dir_all(lock.parent().unwrap()).unwrap();
             fs::write(lock, "").unwrap();
         }
+    }
+
+    /// Hold `lock` in `git_dir` and have git wait on it forever, so a ref
+    /// write that needs it never returns. No hook does this: the unit-test
+    /// sandbox has no shell to run one. Returns the lock file.
+    pub(crate) fn hang_ref_writes(git_dir: &Path, lock: &str) -> PathBuf {
+        use std::io::Write;
+        let mut config = OpenOptions::new()
+            .append(true)
+            .open(git_dir.join("config"))
+            .unwrap();
+        config
+            .write_all(b"[core]\n\tfilesRefLockTimeout = -1\n\tpackedRefsTimeout = -1\n")
+            .unwrap();
+        let lock = git_dir.join(format!("{lock}.lock"));
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        fs::write(&lock, "").unwrap();
+        lock
+    }
+
+    /// Stopped at its deadline, not before the hang began nor after it ended.
+    pub(crate) fn assert_stopped_at_deadline(started: std::time::Instant) {
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(25),
+            "{elapsed:?}"
+        );
     }
 
     impl Drop for Fixture {
