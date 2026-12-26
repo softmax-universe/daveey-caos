@@ -3083,20 +3083,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     }
     let manifest: serde_json::Value = serde_json::from_slice(resp.as_bytes())
         .map_err(|e| format!("parsing base manifest: {e}"))?;
-    let layers = manifest["layers"]
-        .as_array()
-        .ok_or("base manifest has no layers")?
-        .iter()
-        .map(|l| {
-            let media = l["mediaType"]
-                .as_str()
-                .unwrap_or(OCI_LAYER_MEDIA_TYPE)
-                .to_string();
-            let digest = l["digest"].as_str().unwrap_or_default().to_string();
-            let size = l["size"].as_u64().unwrap_or_default();
-            (media, digest, size)
-        })
-        .collect::<Vec<_>>();
+    let layers = base_layers(base_ref, &manifest)?;
     let config_digest = manifest["config"]["digest"]
         .as_str()
         .ok_or("base manifest has no config digest")?;
