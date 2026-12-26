@@ -21,6 +21,7 @@ in
       pkgs.age
       pkgs.awscli2
       pkgs.diffutils
+      pkgs.e2fsprogs
       pkgs.findutils
       pkgs.gawk
       pkgs.gitMinimal
