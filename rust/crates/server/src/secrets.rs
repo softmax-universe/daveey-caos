@@ -281,6 +281,11 @@ fn records_key(scope: &str) -> String {
 
 /// The records of `scope`, loading them from redis the first time. A failed
 /// read is an error (503, so the caller may retry), never an empty list.
+///
+/// An entry that does not parse is logged and skipped, so it grants nothing.
+/// Failing instead would stop every dispatch of the scope for as long as the
+/// entry is stored, and [`record_grant`], which reads first, could never
+/// record that grant again.
 fn records(config: &Config, scope: &str) -> Result<Vec<Record>, HttpError> {
     if let Some(hit) = RECORDS
         .lock()
