@@ -32,7 +32,7 @@ func stage(s, id string) string {
 }
 
 // The two values that are no run's ArgTree, both new with each id.
-func malformed(id string) string { return "not-a-hash-" + id }
+func malformed(id string) string  { return "not-a-hash-" + id }
 func unrecorded(id string) string { return fmt.Sprintf("%x", sha1.Sum([]byte("unrecorded "+id))) }
 
 func says(what, path string, phrases ...string) {
