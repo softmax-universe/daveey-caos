@@ -557,6 +557,9 @@ struct Owner {
     key: String,
     /// The owner is gone if its lease is not renewed by then.
     lease_until: Instant,
+    /// Whether it has renewed its lease yet. Until then its container may be
+    /// starting, and only the runner of its first job can say that it is there.
+    renewed: bool,
     /// Keyed jobs waiting for the owner, in arrival order. The next one handed
     /// out is chosen by [`dispatch_order`] when it is handed out, not kept in
     /// order here: aging moves effective priorities while jobs wait.
@@ -1813,6 +1816,7 @@ fn create_owner(st: &mut State, id: u64, key: String) {
         Owner {
             key: key.clone(),
             lease_until: Instant::now() + first_lease,
+            renewed: false,
             queue: waiting.into_iter().map(|(_, other)| other).collect(),
             current: Some(id),
             parked: None,
@@ -1999,6 +2003,7 @@ fn renew(st: &mut State, tenure: &str, now: Instant) -> bool {
     let until = now + lease_ttl();
     if let Some(owner) = st.owners.get_mut(tenure) {
         owner.lease_until = until;
+        owner.renewed = true;
         return true;
     }
     let Some(id) = given_up_job(st, tenure) else {
@@ -2090,6 +2095,10 @@ fn sweep_silent(st: &mut State, now: Instant) {
         let id = st.by_nonce[&nonce];
         let job = st.jobs.get_mut(&id).expect("job present under lock");
         let arg_tree = job.arg_tree.clone();
+        let starting = job.tenure.clone().filter(|tenure| {
+            let owner = st.owners.get(tenure);
+            owner.is_some_and(|owner| !owner.renewed)
+        });
         if !heard {
             eprintln!("caos-server: no runner accepted job {arg_tree}; offering it again");
             if let Some(tenure) = job.tenure.take() {
@@ -2099,8 +2108,11 @@ fn sweep_silent(st: &mut State, now: Instant) {
         } else if job.tenure.is_none() {
             eprintln!("caos-server: no word from the runner of job {arg_tree}; failing it");
             fail_unheard(st, id, "the runner of this job is gone");
+        } else if let Some(tenure) = starting {
+            eprintln!("caos-server: owner {tenure} is gone before its first renewal");
+            lapse_owner(st, &tenure);
         }
-        // The lease watches a job of an instance.
+        // From its first renewal on, the lease watches a job of an instance.
     }
 }
 
@@ -2714,6 +2726,7 @@ mod tests {
                 Owner {
                     key: format!("base/affinity/{}", pool_oid(&good)),
                     lease_until: Instant::now() + Duration::from_secs(60),
+                    renewed: false,
                     queue: VecDeque::new(),
                     current: None,
                     parked: None,
@@ -3344,6 +3357,38 @@ mod tests {
         assert!(next.try_recv().is_err(), "nobody else got it");
         assert!(!heard(&mut st, &nonce, now), "it must stop");
         assert!(st.watched.is_empty());
+    }
+
+    /// A machine died while it started the container of a new instance. The long
+    /// first lease does not hold the job, nor those that wait for the instance.
+    /// Once the instance renews its lease, only that says whether it is there.
+    #[test]
+    fn an_instance_whose_machine_dies_at_its_start_is_given_up_early() {
+        for renews in [false, true] {
+            let mut st = State::default();
+            let now = Instant::now();
+            let first = park_generic(&mut st);
+            let (job, events) = submit(&mut st, keyed("a"), "one");
+            let nonce = take_renewing(&mut st, &first, now);
+            assert!(heard(&mut st, &nonce, now));
+            let tenure = st.jobs[&job].tenure.clone().expect("a keyed job");
+            if renews {
+                assert!(renew(&mut st, &tenure, now));
+            }
+            let (behind, _behind_events) = submit(&mut st, keyed("a"), "two");
+            let next = park_generic(&mut st);
+
+            sweep_silent(&mut st, now + job_silence());
+            assert!(st.jobs.contains_key(&job), "not before");
+            sweep_silent(&mut st, now + job_silence() + Duration::from_secs(1));
+            assert_eq!(st.jobs.contains_key(&job), renews);
+            assert_eq!(inflight(&st, behind), !renews);
+            assert_eq!(next.try_recv().is_ok(), !renews);
+            match failure(&events) {
+                Some(message) => assert!(message.contains("stopped renewing"), "{message}"),
+                None => assert!(renews),
+            }
+        }
     }
 
     /// A runner from before `renews` is not held to anything.
