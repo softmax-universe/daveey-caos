@@ -159,13 +159,8 @@ fn flat(cmd: &str) -> Result<(), String> {
     }
     caos(["get", "-r", &tree])?; // the whole source tree, in full
 
-    // fmt reads the TREE, not the baked workspace root. It needs no deps and
-    // no target/, and the baked root is not a clean checkout: materialize
-    // copies the tree over it without pruning, so crane's dummy sources from
-    // the bake survive underneath. One of those — crates/runnerd/src/lib.rs,
-    // a crate that has only a main.rs — is invisible to check/build/test
-    // (an empty lib compiles fine) but `cargo fmt --all` autodiscovers it as
-    // a lib target and reports a diff in a file the tree does not contain.
+    // fmt reads the TREE, not the baked workspace root: it needs no deps and
+    // no target/.
     let ws = if cmd == "fmt" {
         tree.clone()
     } else {
@@ -311,10 +306,20 @@ fn stage_binaries(
 
 /// Copy the fetched source tree into the workspace root as real, writable
 /// files with fresh mtimes. The root itself already exists (it holds the
-/// baked `target/`); a top-level `target` entry in the input is skipped —
-/// it's build output (gitignored in any sane workspace), and letting it
-/// shadow the baked artifacts would defeat the image.
+/// baked `target/`, the only thing the image puts there); a top-level `target`
+/// entry in the input is skipped — it's build output (gitignored in any sane
+/// workspace), and letting it shadow the baked artifacts would defeat the
+/// image.
+///
+/// Everything else at the root is removed first: a warm runner keeps its
+/// filesystem between jobs, and a file left by an earlier tree is one cargo
+/// would autodiscover.
 pub(crate) fn materialize(src: &Path, ws: &Path) -> Result<(), String> {
+    for entry in entries(path(ws))? {
+        if file_name(&entry) != "target" {
+            remove(&entry)?;
+        }
+    }
     for entry in entries(path(src))? {
         if file_name(&entry) == "target" {
             continue;
@@ -322,6 +327,17 @@ pub(crate) fn materialize(src: &Path, ws: &Path) -> Result<(), String> {
         copy_into(&entry, &ws.join(file_name(&entry)))?;
     }
     Ok(())
+}
+
+/// Delete a file, symlink (not what it points at) or directory tree.
+fn remove(entry: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(entry).map_err(|e| format!("{}: {e}", entry.display()))?;
+    if meta.is_dir() {
+        fs::remove_dir_all(entry)
+    } else {
+        fs::remove_file(entry)
+    }
+    .map_err(|e| format!("removing {}: {e}", entry.display()))
 }
 
 pub(crate) fn copy_into(src: &Path, dst: &Path) -> Result<(), String> {
@@ -386,6 +402,43 @@ mod tests {
         fs::write(src.join("d/f"), b"hi").unwrap();
         copy_into(&src, &dst).unwrap();
         assert_eq!(fs::read(dst.join("d/f")).unwrap(), b"hi");
+    }
+
+    /// A warm runner hands one workspace root to job after job.
+    #[test]
+    fn materialize_drops_the_previous_tree_and_keeps_target() {
+        let root = PathBuf::from("/tmp/wc-test-materialize");
+        let _ = fs::remove_dir_all(&root);
+        let (a, b, ws) = (root.join("a"), root.join("b"), root.join("ws"));
+        for dir in [
+            "a/crates/x/src",
+            "a/crates/x/tests",
+            "b/crates/x/src",
+            "ws/target",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(ws.join("target/baked"), b"dep").unwrap();
+        fs::write(a.join("crates/x/src/lib.rs"), b"").unwrap();
+        fs::write(a.join("crates/x/tests/only_a.rs"), b"").unwrap();
+        fs::write(a.join("only_a"), b"").unwrap();
+        fs::write(b.join("crates/x/src/main.rs"), b"fn main() {}").unwrap();
+        symlink("crates", a.join("link")).unwrap();
+        symlink("crates", b.join("link")).unwrap();
+
+        materialize(&a, &ws).unwrap();
+        materialize(&b, &ws).unwrap();
+
+        for gone in ["crates/x/src/lib.rs", "crates/x/tests", "only_a"] {
+            assert!(
+                !ws.join(gone).exists(),
+                "{gone} leaked from the earlier tree"
+            );
+        }
+        assert!(ws.join("crates/x/src/main.rs").exists());
+        assert_eq!(fs::read_link(ws.join("link")).unwrap(), Path::new("crates"));
+        assert_eq!(fs::read(ws.join("target/baked")).unwrap(), b"dep");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
