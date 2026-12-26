@@ -1582,6 +1582,28 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_whose_git_hangs_is_stopped_and_the_next_one_prunes() {
+        use crate::locator::tests::{assert_stopped_at_deadline, hang_ref_writes};
+        let refs = ["refs/caos/req/a", "refs/caos/res/b"];
+        let dir = repo_with_refs("sweep-hung-test", &refs);
+        let path = dir.to_str().unwrap();
+        hang_ref_writes(&dir);
+
+        let started = std::time::Instant::now();
+        let error = sweep_request_refs(path, Duration::ZERO).unwrap_err();
+        assert!(error.contains("without finishing"), "{error}");
+        assert_stopped_at_deadline(started);
+        assert!(refs.iter().all(|name| dir.join(name).exists()));
+        for lock in ["packed-refs", refs[0], refs[1]] {
+            assert!(!dir.join(format!("{lock}.lock")).exists(), "{lock}");
+        }
+
+        std::fs::remove_file(dir.join("hooks/reference-transaction")).unwrap();
+        assert_eq!(sweep_request_refs(path, Duration::ZERO), Ok(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_sweep_that_git_refuses_is_an_error_not_a_prune() {
         let refs = ["refs/caos/req/a", "refs/caos/res/b"];
         let dir = repo_with_refs("sweep-locked-test", &refs);
