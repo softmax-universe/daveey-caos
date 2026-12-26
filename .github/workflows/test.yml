@@ -141,6 +141,21 @@ jobs:
       # imports the module beside it by its bare name.
       - run: python3 -m unittest discover -v -s integrations/hermes/tests
       - run: python3 -m unittest discover -v -s integrations/delta/protocol
+      # The Go version of the `go` job, so both read the code the same way.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: std/go/prelude/go.mod
+          cache: false
+      # `gofmt -l` exits 0 when it lists files, so the list is the verdict.
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          files="$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
+          if [ -n "$files" ]; then
+            echo "::error::not gofmt-formatted (fix with gofmt -w):"
+            echo "$files"
+            exit 1
+          fi
 
   test:
     name: ${{ github.repository == 'softmax-universe/caos' && 'host-test' || 'test' }}
