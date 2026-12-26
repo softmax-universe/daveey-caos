@@ -9,7 +9,8 @@
 //!
 //! where `<path>` is relative to the DEPS file's OWN directory (so `../foo`
 //! reaches out of the subtree) and `<name>` is what the dependency is mounted
-//! under. The output mirrors the input tree, but every directory is "deepened":
+//! under: a single path component, so not empty, `.`, `..` or anything with a
+//! `/`. The output mirrors the input tree, but every directory is "deepened":
 //! its `DEPS` is replaced by a `DEEP-DEPS/` subtree whose children are the named
 //! dependencies, each ITSELF deepened.
 //!
@@ -297,7 +298,8 @@ fn reach_into_mount(base: &str, mount: &str, target: &str) -> Result<String, Str
 // ---- helpers -------------------------------------------------------------------
 
 /// The `(path, name)` pairs in a `DEPS` file: one per non-empty, non-`#` line,
-/// each two whitespace-separated fields.
+/// each two whitespace-separated fields. A name is joined onto `DEEP-DEPS/`, so
+/// one that is not a single path component is refused.
 fn parse_deps(deps: &Path) -> Result<Vec<(String, String)>, String> {
     let text = fs::read_to_string(deps).map_err(|e| format!("reading DEPS: {e}"))?;
     let mut out = Vec::new();
@@ -313,6 +315,13 @@ fn parse_deps(deps: &Path) -> Result<Vec<(String, String)>, String> {
                 "malformed DEPS line {line:?}: expected `<path> <name>`"
             ));
         };
+        // Whitespace splitting never yields an empty name; checked anyway so
+        // the rule does not rest on how the fields are split.
+        if matches!(name, "" | "." | "..") || name.contains('/') {
+            return Err(format!(
+                "bad DEPS line {line:?}: name {name:?} must be a single path component"
+            ));
+        }
         out.push((dep_path.to_string(), name.to_string()));
     }
     Ok(out)
@@ -367,4 +376,39 @@ fn copy_staged(from: &Path, to: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(name: &str, text: &str) -> Result<Vec<(String, String)>, String> {
+        let file =
+            std::env::temp_dir().join(format!("deep-deps-{name}-{}", std::process::id()));
+        fs::write(&file, text).unwrap();
+        let parsed = parse_deps(&file);
+        fs::remove_file(&file).unwrap();
+        parsed
+    }
+
+    #[test]
+    fn parse_deps_accepts_single_component_names() {
+        let names = ["foo", "Cargo.toml", ".hidden", "..x", "x..", "..."];
+        let text: String = names.iter().map(|n| format!("../lib/a {n}\n")).collect();
+        let want: Vec<_> = names
+            .iter()
+            .map(|n| ("../lib/a".to_string(), n.to_string()))
+            .collect();
+        assert_eq!(parse("good", &format!("# comment\n\n{text}")), Ok(want));
+    }
+
+    #[test]
+    fn parse_deps_refuses_other_names_and_names_the_line() {
+        for name in [".", "..", "../x", "a/b", "x/", "./x", "/", "/tmp/x"] {
+            let line = format!("../lib/a {name}");
+            let err = parse("bad", &format!("../lib/ok ok\n{line}\n")).expect_err(name);
+            assert!(err.contains(&format!("{line:?}")), "{err}");
+            assert!(err.contains("single path component"), "{err}");
+        }
+    }
 }
