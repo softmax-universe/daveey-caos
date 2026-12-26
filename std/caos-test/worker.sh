@@ -47,15 +47,16 @@ fi
 
 # `root` is the tree to test (design/tool-contract.md): a source tree's commit
 # resolves to its code tree, which is what the daemon is keyed by.
+# In a pipe, so the `exit` is the caller's: here it would only end the pipe.
 answer() {
   local res=/tmp/caos-test-answer
   rm -rf "$res"; mkdir -p "$res"
   cat > "$res/stdout"
   caos put "$res" /cas/out
-  exit 0
 }
 if [ ! -e /cas/args/root ] && [ ! -L /cas/args/root ]; then
   echo "caos-test: nothing is at the root path: root is the source tree to test, such as sources/caos/02-layer" | answer
+  exit 0
 fi
 caos resolve "$(caos hash /cas/args/root)" "" /cas/caos-test-tree
 in=/cas/caos-test-tree
@@ -76,6 +77,7 @@ if [ ! -f "$in/flake.nix" ] || [ ! -e "$in/dev/stack-up" ]; then
     echo "so there is nothing here for it to test."
     echo "caos-test is specific to the caos codebase; run it there."
   } | answer
+  exit 0
 fi
 
 tree=$(caos hash "$in")

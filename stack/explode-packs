@@ -4,7 +4,9 @@
 #
 # The server keeps every object loose and writes no packs
 # (design/loose-object-store.md); a pack in its repo predates that, or came
-# from a server of an older build sharing the repo. Exploding is a REWRITE of
+# from a server of an older build sharing the repo. One with a `.keep` beside it
+# stays: a host that packs old objects on purpose marks its packs so
+# (prod/caosd-fork/pack.sh). Exploding is a REWRITE of
 # the object store, so the caller runs this only when nothing can be reading
 # the repo: `caosd up` with the stack removed and no worker alive, `dev/stack-up`
 # holding the dev repo's lock exclusively.
@@ -31,7 +33,10 @@ for repo in "$@"; do
   rm -rf "$repo"/explode.*
 
   shopt -s nullglob
-  packs=("$repo"/objects/pack/*.pack)
+  packs=()
+  for pack in "$repo"/objects/pack/*.pack; do
+    if [ ! -e "${pack%.pack}.keep" ]; then packs+=("$pack"); fi
+  done
   shopt -u nullglob
   [ "${#packs[@]}" -gt 0 ] || continue
   echo "==> exploding $repo: ${#packs[@]} pack(s) into loose objects" >&2

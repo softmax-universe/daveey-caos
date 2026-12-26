@@ -18,6 +18,10 @@
 //! message carrying its `tool_use`), runs it, and answers with the call's record.
 //! Nothing here writes a session.
 //!
+//! `cancel` is for the harness and in no list: it ends the running call that
+//! `caos_session` and `caos_tool_use_id` name, whose ticket the harness of a
+//! `run` does not have ([`cancel`]).
+//!
 //! WHAT A REQUEST CARRIES, as headers, because a request is all a stateless
 //! server has: `X-Caos-Step` names the step that runs the tools (a git locator,
 //! or a bare 40-hex hash), and `X-Caos-Secret-Readers` the reader keys, as
@@ -33,6 +37,7 @@ use session_protocol::v3::refs;
 
 use caos_world::mcp::{fail, initialize, reply, tools, INSTRUCTIONS, SESSION_ARG};
 
+use crate::cancel::CallName;
 use crate::{compute, storage, Config};
 
 /// Session ids for recorded sessions live under one component so they are
@@ -158,6 +163,9 @@ fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, 
             .ok_or_else(|| "result needs the `ticket` start returned".to_string())?;
         return tool_result(config, ticket.trim(), caller.max_result_chars);
     }
+    if name == "cancel" {
+        return cancel(config, caller, claude_session, &args);
+    }
     let step_name = step_tool(name).ok_or_else(|| format!("unknown tool {name:?}"))?;
     let session = session_id_for(claude_session)?;
     let secrets = crate::secrets::Context::admit(config, &caller.readers, Some(&session))
@@ -170,9 +178,8 @@ fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, 
         // The ticket goes back at once, and the job declares its call and runs it
         // whenever it gets there. The model may end its turn first: a turn's end
         // is one more fact in the transcript, and closes nothing the call needs.
-        let ticket = compute::start_expression(config, "run", &params, &secrets)
+        let ticket = compute::start_call(config, &params, &secrets, call_name(&session, &args))
             .map_err(|e| e.message().to_string())?;
-        let ticket = String::from_utf8_lossy(&ticket).trim().to_string();
         record_call(config, &session, &args, &ticket);
         return Ok(text_result(
             format!(
@@ -189,9 +196,8 @@ fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, 
     // only the tool. The difference between the two is the overhead a slow
     // call is otherwise silent about.
     let started = std::time::Instant::now();
-    let ticket = compute::start_expression(config, "run", &params, &secrets)
+    let ticket = compute::start_call(config, &params, &secrets, call_name(&session, &args))
         .map_err(|e| e.message().to_string())?;
-    let ticket = String::from_utf8_lossy(&ticket).trim().to_string();
     record_call(config, &session, &args, &ticket);
     let answer = compute::wait_ticket(config, &ticket).map_err(|e| e.message().to_string())?;
     let stepped = started.elapsed().as_secs_f64();
@@ -206,6 +212,34 @@ fn call(config: &Arc<Config>, caller: &Caller, params: &Value) -> Result<Value, 
     eprintln!("mcp {name}: {timing}");
     append_text(&mut result, timing);
     Ok(result)
+}
+
+/// The call's name, if the harness gave it an id.
+fn call_name(session: &str, args: &Value) -> Option<CallName> {
+    let id = args.get("caos_tool_use_id").and_then(Value::as_str)?;
+    Some(CallName {
+        session: session.to_string(),
+        tool_use_id: id.to_string(),
+    })
+}
+
+/// End the call of this session and id, and answer with the outcome's word
+/// (spec/http-api.md). A caller at its limit may still give work up, so this is
+/// not `admitted`.
+fn cancel(
+    config: &Config,
+    caller: &Caller,
+    claude_session: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let session = session_id_for(claude_session)?;
+    let name = call_name(&session, args)
+        .ok_or_else(|| "cancel needs the `caos_tool_use_id` of the call to end".to_string())?;
+    let secrets = crate::secrets::Context::admit(config, &caller.readers, Some(&session))
+        .map_err(|e| e.message().to_string())?;
+    let outcome =
+        compute::cancel_named(config, &name, &secrets).map_err(|e| e.message().to_string())?;
+    Ok(text_result(outcome.word().to_string(), false))
 }
 
 /// Hang a started call off its session's trace, so `caos-cli watch` on the

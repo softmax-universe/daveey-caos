@@ -73,6 +73,20 @@ sleep 1.1
 "$tool" restore "$dir/old.git" > /dev/null || fail "a second restore onto it"
 listing "$dir/old.git" | cmp - "$dir/want" || fail "other refs in the older store"
 
+# The same with only the copies since then. A store that lacks more than it says is seen.
+have=$(ls "$dir/bucket" | sort | sed -n 6p)
+OFFSITE_HAVE=${have:0:15}
+"$tool" restore "$dir/part.git" "$OFFSITE_HAVE" > /dev/null
+export OFFSITE_HAVE
+"$tool" restore "$dir/part.git" > "$dir/log" || fail "with only the copies since then"
+listing "$dir/part.git" | cmp - "$dir/want" || fail "other refs with only the copies since then"
+[ "$(sort <(cd "$dir/part.git/objects" && find . -type f) | wc -l)" = \
+  "$(cd "$OFFSITE_GIT/objects" && find . -type f | wc -l)" ] || fail "objects are missing"
+if "$tool" restore "$dir/none.git" > /dev/null 2>&1; then fail "into nothing"; fi
+cp -a "$dir/r1.git" "$dir/less.git"
+if "$tool" restore "$dir/less.git" > /dev/null 2>&1; then fail "a store that lacks more went unseen"; fi
+unset OFFSITE_HAVE
+
 # A copy that could not be sent is in the next one.
 sleep 1.1
 step refs/heads/late late
@@ -92,7 +106,7 @@ cp "$dir/bucket"/* "$dir/holes/"
 rm "$dir/holes/$(ls "$dir/holes" | sort | sed -n 3p)"
 if OFFSITE_TARGET=$dir/holes "$tool" restore "$dir/h.git" > /dev/null 2>&1; then fail "a missing part went unseen"; fi
 
-# After three days, a new chain that does not need the old one.
+# After a week, a new chain that does not need the old one.
 echo 0 > "$OFFSITE_STATE/full"
 sleep 1.1
 "$tool" once > /dev/null
@@ -108,6 +122,34 @@ sleep 1.1
 "$tool" once > /dev/null
 [[ "$(newest)" == *-full.tar.zst.age ]] || fail "no full copy with the new key"
 "$tool" restore "$dir/new.git" > /dev/null
+
+# A pack is copied once, however often git gives it a new time. Another one is copied, and
+# a copy that could not be sent takes neither for copied. The store comes back with both.
+packs() { age --decrypt -i "$OFFSITE_KEY" "$dir/bucket/$1" | zstd -qdc | tar -tf - | grep -c '\.pack$' || true; }
+pack() { g rev-list --objects --all | cut -d' ' -f1 | g pack-objects -q "$OFFSITE_GIT/objects/pack/pack" > /dev/null; }
+pack
+sleep 1.1
+if OFFSITE_TARGET=$dir/nowhere "$tool" once 2>/dev/null; then fail "a pack sent to nowhere"; fi
+"$tool" once > /dev/null
+[ "$(packs "$(newest)")" = 1 ] || fail "a new pack is not in the copy"
+touch "$OFFSITE_GIT"/objects/pack/*
+: > "$OFFSITE_STATE/seen" # as when the pack is older than the minute that copies overlap
+sleep 1.1
+step refs/heads/packed four
+"$tool" once > /dev/null
+[ "$(packs "$(newest)")" = 0 ] || fail "a pack was copied twice"
+pack
+sleep 1.1
+"$tool" once > /dev/null
+[ "$(packs "$(newest)")" = 1 ] || fail "the second pack is not alone in the copy"
+g prune-packed
+"$tool" restore "$dir/packed.git" > /dev/null || fail "holes with packs"
+(cd "$OFFSITE_GIT/objects/pack" && sha256sum -- *) | (cd "$dir/packed.git/objects/pack" && sha256sum -c --quiet) ||
+  fail "a pack is missing or different"
+echo 0 > "$OFFSITE_STATE/full"
+sleep 1.1
+"$tool" once > /dev/null
+[ "$(packs "$(newest)")" = 2 ] || fail "a full copy without all packs"
 
 # A badly formed tree is no hole. A lost object is one, also beside such a tree.
 blob=$(echo twice | g hash-object -w --stdin)

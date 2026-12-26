@@ -54,6 +54,8 @@ pub(crate) struct Context {
     clients: Vec<String>,
     /// The request's place among those that wait (`runner::admit`).
     admission: Option<Arc<crate::runner::Admission>>,
+    /// The started call this is the work of (`mod cancel`).
+    call: Option<Arc<crate::cancel::Call>>,
 }
 
 /// How far back a SecretReaderKey still counts as active.
@@ -163,6 +165,7 @@ impl Context {
             priority: 0,
             clients,
             admission: None,
+            call: None,
         })
     }
 
@@ -203,6 +206,25 @@ impl Context {
 
     pub(crate) fn admission(&self) -> Option<Arc<crate::runner::Admission>> {
         self.admission.clone()
+    }
+
+    /// The same context, for the work of `call`.
+    pub(crate) fn of_call(mut self, call: Arc<crate::cancel::Call>) -> Context {
+        self.call = Some(call);
+        self
+    }
+
+    /// A context that counts against `clients` and holds nothing.
+    #[cfg(test)]
+    pub(crate) fn of_clients(clients: &[&str]) -> Context {
+        Context {
+            clients: clients.iter().map(|key| key.to_string()).collect(),
+            ..Context::default()
+        }
+    }
+
+    pub(crate) fn call(&self) -> Option<&Arc<crate::cancel::Call>> {
+        self.call.as_ref()
     }
 
     pub(crate) fn is_empty(&self) -> bool {

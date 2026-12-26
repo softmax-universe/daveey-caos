@@ -73,8 +73,12 @@ pub(crate) fn metrics() -> String {
 
 /// Serve a git smart-HTTP request by delegating to `git http-backend` (CGI), then
 /// translating its CGI response back into an HTTP one. Consumes the request: it
-/// reads the body and sends the response itself.
-pub(crate) fn serve(config: &Config, mut request: Request) -> std::io::Result<()> {
+/// reads the body and sends the response itself. `status` is set to the answer's.
+pub(crate) fn serve(
+    config: &Config,
+    mut request: Request,
+    status: &mut u16,
+) -> std::io::Result<()> {
     let url = request.url().to_string();
     let (path, query) = match url.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
@@ -118,6 +122,7 @@ pub(crate) fn serve(config: &Config, mut request: Request) -> std::io::Result<()
         // Git compresses upload-pack negotiation, not receive-pack requests.
         // Refuse an encoded push rather than bypassing boundary validation.
         if !content_encoding.is_empty() && content_encoding != "identity" {
+            *status = 415;
             return request.respond(
                 Response::from_string("encoded Git pushes are not supported")
                     .with_status_code(StatusCode(415)),
@@ -126,12 +131,15 @@ pub(crate) fn serve(config: &Config, mut request: Request) -> std::io::Result<()
         match read_push_commands(request.as_reader()) {
             Ok(PushPrefix::Ready(prefix)) => prefix,
             Ok(PushPrefix::Rejected { message, sideband }) => {
-                return respond_push_error(request, &message, sideband)
+                // With a sideband the refusal goes out as a 200; it is one all the same.
+                *status = 400;
+                return respond_push_error(request, &message, sideband);
             }
             Err(error) => {
+                *status = 400;
                 return request.respond(
                     Response::from_string(error.to_string()).with_status_code(StatusCode(400)),
-                )
+                );
             }
         }
     } else {
@@ -180,9 +188,10 @@ pub(crate) fn serve(config: &Config, mut request: Request) -> std::io::Result<()
     // (e.g. the `rustc` image's std closure) — buffering it whole here OOM-killed
     // the server. `data_length = None` makes tiny_http chunk the response, which
     // git's HTTP clients accept.
-    let (status, headers, leftover) = read_cgi_headers(&mut stdout)?;
+    let (code, headers, leftover) = read_cgi_headers(&mut stdout)?;
+    *status = code;
     let body = std::io::Cursor::new(leftover).chain(stdout);
-    let result = request.respond(Response::new(StatusCode(status), headers, body, None, None));
+    let result = request.respond(Response::new(StatusCode(code), headers, body, None, None));
     let _ = child.wait();
     result
 }
