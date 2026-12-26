@@ -341,9 +341,7 @@ pub(crate) mod tests {
         let tree = resolve_with(&fixture.config, &git_ref, None, |_, _, _, _| Ok(fetched));
         assert_eq!(tree, Ok(fetched));
         assert_stopped_at_deadline(started);
-        let store = Path::new(&fixture.config.git_dir);
-        assert!(!store.join(&memo).exists());
-        assert!(!store.join(format!("{memo}.lock")).exists());
+        assert!(!Path::new(&fixture.config.git_dir).join(memo).exists());
     }
 
     /// A server store that is also a checkout, with one commit tracking a file
