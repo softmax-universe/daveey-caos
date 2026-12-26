@@ -1141,6 +1141,9 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
 /// How often stale request refs are swept, and how long one is kept.
 const REQ_REF_SWEEP: std::time::Duration = std::time::Duration::from_secs(120);
 const REQ_REF_KEEP: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long a sweep's git may run. Generous, because a sweep stopped short
+/// deletes nothing and the next one has at least as much to do.
+const SWEEP_GIT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
 
 /// Sweep old `refs/caos/req/<hash>` refs in the background.
 ///
