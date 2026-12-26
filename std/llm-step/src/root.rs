@@ -320,7 +320,10 @@ mod tests {
             Some((Mode::Commit, layer.clone()))
         );
         assert_eq!(
-            resolve_object(&store, &layer, &path("README.md")).unwrap().unwrap().0,
+            resolve_object(&store, &layer, &path("README.md"))
+                .unwrap()
+                .unwrap()
+                .0,
             Mode::Blob
         );
     }

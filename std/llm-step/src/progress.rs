@@ -151,7 +151,10 @@ impl State<CasGit> {
     /// parents the server lacks. So there is nothing to publish; a ref is
     /// what makes a commit reachable ([`State::push_code`]).
     pub fn publish_code(&mut self, commit: &Oid) -> Result<(), String> {
-        self.store.read_commit(commit).map(|_| ()).map_err(String::from)
+        self.store
+            .read_commit(commit)
+            .map(|_| ())
+            .map_err(String::from)
     }
 
     /// Same as [`State::publish_code`], for a commit the caller minted.
@@ -216,12 +219,15 @@ impl State<CasGit> {
         }
 
         let push_error = pushed.unwrap_err();
-        let observed_parent = self.store.fetch_ref_value(&self.refname).map_err(|read_error| {
-            format!(
+        let observed_parent = self
+            .store
+            .fetch_ref_value(&self.refname)
+            .map_err(|read_error| {
+                format!(
                 "atomic spawn push failed ({push_error}); rereading {} also failed: {read_error}",
                 self.refname
             )
-        })?;
+            })?;
         let observed_child = self.store.fetch_ref_value(&child_ref).map_err(|read_error| {
             format!(
                 "atomic spawn push failed ({push_error}); rereading {child_ref} also failed: {read_error}"
@@ -492,15 +498,13 @@ impl<S: RefStore> State<S> {
             }
             Transition::ToolStart { record, payloads } => {
                 let directory = paths::call_payload_dir(&record.id);
-                view.tool(&record.id)?.as_ref()
-                    == Some(record)
+                view.tool(&record.id)?.as_ref() == Some(record)
                     && payloads.iter().all(|(name, bytes)| {
                         view.payload(&format!("{directory}/{name}")).as_ref() == Ok(bytes)
                     })
             }
             Transition::ToolComplete { record, .. } => {
-                view.tool(&record.id)?.as_ref()
-                    == Some(record)
+                view.tool(&record.id)?.as_ref() == Some(record)
             }
             _ => false,
         };

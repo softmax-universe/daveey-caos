@@ -57,8 +57,7 @@ fn failed(message: &str) -> Result<(), String> {
     let dir = scratch("grep-out")?;
     fs::write(dir.join("stdout"), format!("grep: {message}\n"))
         .map_err(|e| format!("writing stdout: {e}"))?;
-    fs::write(dir.join("failed"), "grep failed\n")
-        .map_err(|e| format!("writing failed: {e}"))?;
+    fs::write(dir.join("failed"), "grep failed\n").map_err(|e| format!("writing failed: {e}"))?;
     caos(["put", path(&dir), "/cas/out"])
 }
 
