@@ -100,8 +100,8 @@ Nothing enforces these today. Reviewers check them by hand.
 - **Go and Swift.** `tests/go-vet` runs `go vet` over `std/go/prelude` and the
   Go workers under `std/`; `test.yml` also vets the Go modules under `prod/`,
   `integrations/delta/connector` and the single-file Go scripts (not
-  `tests/put-over/worker.go` or `tests/go-build/multi`). Neither the suite nor
-  CI runs the Swift tests in `apps/macos-runner`.
+  `tests/go-build/multi`). Neither the suite nor CI runs the Swift tests in
+  `apps/macos-runner`.
 - **Ownership and change kinds.** No check covers the ownership rules or a PR's
   declared kind.
 - **Fault injection.** [design/liveness-paths.md](design/liveness-paths.md)

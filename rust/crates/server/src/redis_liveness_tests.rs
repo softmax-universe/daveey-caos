@@ -387,3 +387,62 @@ fn redis_liveness_a_named_call_is_cancelled_by_its_own_key_only() {
     assert_eq!(result_of(&fixture, &our_ticket), answer);
     assert_eq!(result_of(&fixture, &their_ticket), "pending\n");
 }
+
+fn trace_read(args: &[String]) -> bool {
+    args[0] == "LRANGE" && args[1].starts_with("caos:trace:")
+}
+
+#[test]
+fn redis_liveness_hung_trace_read_does_not_delay_session_call() {
+    let fixture = Fixture::with_faults(|args| trace_read(args).then_some(Fault::Hangs));
+    let began = Instant::now();
+    crate::status::session_call(&fixture.config, &"1".repeat(40), "call", &"2".repeat(40));
+    let waited = began.elapsed();
+    assert!(waited < REDIS_TIMEOUT, "session_call took {waited:?}");
+}
+
+#[test]
+fn redis_liveness_hung_trace_read_does_not_delay_phase() {
+    let fixture = Fixture::with_faults(|args| trace_read(args).then_some(Fault::Hangs));
+    let began = Instant::now();
+    crate::status::phase(&fixture.config, &"3".repeat(40), Some("build"));
+    let waited = began.elapsed();
+    assert!(waited < REDIS_TIMEOUT, "phase took {waited:?}");
+}
+
+#[test]
+fn redis_liveness_failed_trace_read_does_not_fail_session_call_or_phase() {
+    let fixture = Fixture::with_faults(|args| trace_read(args).then_some(Fault::Fails));
+    crate::status::session_call(&fixture.config, &"4".repeat(40), "call", &"5".repeat(40));
+    crate::status::phase(&fixture.config, &"6".repeat(40), Some("build"));
+}
+
+fn kinds(record: &crate::status::Record) -> Vec<&str> {
+    record.events.iter().map(|e| e.kind.as_str()).collect()
+}
+
+/// Calls made back to back, so that later ones are queued before earlier ones
+/// have run.
+#[test]
+fn redis_liveness_session_and_phase_events_are_written_in_order() {
+    let fixture = Fixture::with_faults(|_| None);
+    let config = &fixture.config;
+
+    let session = "7".repeat(40);
+    crate::status::session_call(config, &session, "first", &"8".repeat(40));
+    crate::status::session_call(config, &session, "second", &"9".repeat(40));
+    let record = crate::status::read(config, &session);
+    assert_eq!(kinds(&record), ["requested", "started", "child", "child"]);
+
+    let parent = "a".repeat(40);
+    crate::status::phase(config, &parent, Some("one"));
+    crate::status::phase(config, &parent, Some("two"));
+    crate::status::phase(config, &parent, None);
+    let phases = crate::status::read(config, &parent).children();
+    let names: Vec<&str> = phases.iter().map(|(_, name, _)| name.as_str()).collect();
+    assert_eq!(names, ["one", "two"]);
+    for (_, name, id) in &phases {
+        let record = crate::status::read(config, id);
+        assert_eq!(kinds(&record), ["requested", "started", "ended"], "{name}");
+    }
+}
