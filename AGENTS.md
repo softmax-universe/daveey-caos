@@ -382,7 +382,8 @@ concurrency.
     workspace (on the glibc host target, not the musl one the suite builds);
     `go vet` and `go test` of the Go modules (`std/go/prelude`,
     `prod/watchdog`, `prod/caosd/deploy`, `integrations/delta/connector`);
-    `go vet` of the single-file Go scripts; `tests/lint`'s two scripts; the
+    `go vet` of the single-file Go scripts; `gofmt -l` of every tracked `.go`
+    file; `tests/lint`'s two scripts; the
     Python tests of `integrations/hermes/tests` and
     `integrations/delta/protocol`.
   - Not covered: every other `tests/<name>`, which needs a stack; `unit-clippy`
