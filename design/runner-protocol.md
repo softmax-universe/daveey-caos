@@ -91,7 +91,9 @@ The job payload is the rendezvous ids plus only what the runner can't derive:
 **A runner that dies.** To a poll that says `renews`, the payload adds `"renew":
 true`. Its runner then posts `/runner/lease {nonce}` before it starts anything, and
 every few seconds until it posts the result. 410 means that the job is no longer its
-own: it must not start it, or stop it. A job whose runner says nothing within
+own: it must not start it, or stop it. With the text `job cancelled` its caller gave
+it up (`POST /cancel/<ticket>`, spec/http-api.md): `runnerd` then also removes the
+container, and a `caos runner` in it takes no further job. A job whose runner says nothing within
 `CAOS_LEASE_SECS` (15s) was never started, for example because a machine died with its
 poll parked, and is offered again. One whose runner was heard and is then silent for
 `CAOS_JOB_SILENCE_SECS` (120s) fails and does not run again by itself: what it did
