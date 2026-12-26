@@ -3123,7 +3123,7 @@ fn base_layers(base_ref: &str, manifest: &serde_json::Value) -> Result<Vec<Manif
         .enumerate()
         .map(|(i, l)| {
             let missing =
-                |field| format!("base image {base_ref}: manifest has no layers[{i}].{field}");
+                |field: &str| format!("base image {base_ref}: manifest has no layers[{i}].{field}");
             let media = l["mediaType"]
                 .as_str()
                 .unwrap_or(OCI_LAYER_MEDIA_TYPE)
