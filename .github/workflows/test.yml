@@ -114,6 +114,34 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+  # The unit tests of the Rust crates under std/, which are outside the rust/
+  # workspace. The script lays each one out as tests/llm-step-unit does.
+  std:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        working-directory: rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target/std-crates
+          key: test-std-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: test-std-
+      - name: test
+        run: bash tests/llm-step-unit/host.sh
+
   go:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -190,7 +218,7 @@ jobs:
 
   test:
     name: ${{ github.repository == 'softmax-universe/caos' && 'host-test' || 'test' }}
-    needs: [changes, rust, clippy, go, lint]
+    needs: [changes, rust, clippy, std, go, lint]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
