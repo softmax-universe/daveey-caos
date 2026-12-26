@@ -44,6 +44,19 @@ pack
 all "$store" | LC_ALL=C comm -13 - "$dir/want" | grep -q . && fail "lost with the files"
 g fsck --full --no-dangling 2>&1 | grep -v '^notice' && fail "fsck"
 
+# More than one run may take: the rest goes in the next.
+write 211 260
+age
+left=$(files)
+PACK_MOST=30 pack
+PACK_MOST=30 pack
+[ "$(files)" = $((left - 30)) ] || fail "$(files) of $left files are left after packs of 30"
+all "$store" > "$dir/want"
+pack
+pack
+[ "$(files)" -lt 40 ] || fail "files stay beside the packs"
+all "$store" | cmp - "$dir/want" || fail "packs in portions have other objects"
+
 # Read and written without a break, over many runs.
 export OFFSITE_TARGET=$dir/bucket OFFSITE_STATE=$dir/state OFFSITE_GIT=$store OFFSITE_KEY=$dir/key
 age-keygen -o "$OFFSITE_KEY" 2>/dev/null

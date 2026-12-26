@@ -25,6 +25,7 @@ set -euo pipefail
 git=${1:?the git directory}
 minutes=${PACK_AGE_MINUTES:-60} # younger files stay as they are: they are read most
 least=${PACK_LEAST:-300000}      # fewer files are not worth a pack: a reader looks into each
+most=${PACK_MOST:-500000}        # one pack: a run that is stopped loses all its reading
 objects=$git/objects
 # Where the pack is built: best on another disk. The server waits for each file it writes
 # until the file system's journal is on the disk, and that waits for whatever else was
@@ -97,13 +98,18 @@ sed "s|^\(..\)|$objects/\1/|" "$build/twice" | tr '\n' '\0' |
   xargs -0 -r -n 500 "$BASH" -c 'rm -f -- "$@" && sleep 0.5' rm
 say "$(wc -l < "$build/twice") files removed that are in a pack too"
 
-comm -23 "$build/old" "$build/twice" > "$build/ids"
-count=$(wc -l < "$build/ids")
+comm -23 "$build/old" "$build/twice" > "$build/new"
+count=$(wc -l < "$build/new")
 if [ "$count" -lt "$least" ]; then
   say "$count old files: no new pack"
   rm -rf "$work" "$build"
   exit 0
 fi
+
+# After a time without packing there are more than one run can read. The next takes the rest.
+head -n "$most" "$build/new" > "$build/ids"
+if [ "$count" -gt "$most" ]; then say "$((count - most)) old files are left for the next run"; fi
+count=$(wc -l < "$build/ids")
 
 # Large files are compressed already, and comparing them costs the most. Short chains of
 # differences: a read of the last one in a chain reads them all.
