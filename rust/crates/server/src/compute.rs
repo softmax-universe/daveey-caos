@@ -2869,17 +2869,78 @@ pub(crate) fn status_within(
     limit: Duration,
 ) -> std::io::Result<Option<ExitStatus>> {
     let mut child = command.spawn()?;
+    if let Some(status) = exit_within(&mut child, limit)? {
+        return Ok(Some(status));
+    }
+    child.kill()?;
+    child.wait()?;
+    Ok(None)
+}
+
+/// [`status_within`] for a git that writes refs: at `limit` it is sent SIGTERM,
+/// on which git removes its lock files, and killed only if that does not end
+/// it. SIGKILL leaves the locks, and a left-over `packed-refs.lock` refuses
+/// every later ref deletion.
+pub(crate) fn ref_write_within(
+    command: &mut Command,
+    limit: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, signum: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGTERM: std::ffi::c_int = 15;
+    let mut child = command.spawn()?;
+    if let Some(status) = exit_within(&mut child, limit)? {
+        return Ok(Some(status));
+    }
+    // The child is not reaped yet, so its pid is still its own.
+    let signalled = unsafe { kill(child.id() as std::ffi::c_int, SIGTERM) } == 0;
+    if !signalled || exit_within(&mut child, Duration::from_secs(1))?.is_none() {
+        child.kill()?;
+        child.wait()?;
+    }
+    Ok(None)
+}
+
+/// The child's status, or `None` if it is still running after `limit`.
+fn exit_within(
+    child: &mut std::process::Child,
+    limit: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
     let deadline = Instant::now() + limit;
+    // Short at first: most commands here finish in milliseconds.
+    let mut pause = Duration::from_millis(1);
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
         if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
             return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(100));
+    }
+}
+
+/// How long a request waits on the `git update-ref` that records a memo.
+const MEMO_REF_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+/// Point `memo` at `oid`, giving up at [`MEMO_REF_TIMEOUT`]. git's own message
+/// goes to the inherited stderr: a pipe would have to be drained alongside.
+pub(crate) fn write_memo_ref(git_dir: &str, memo: &str, oid: &str) -> Result<(), String> {
+    let mut command = Command::new("git");
+    command
+        .args(["--git-dir", git_dir, "update-ref", memo, oid])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    match ref_write_within(&mut command, MEMO_REF_TIMEOUT) {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(format!("git update-ref exited with {status}")),
+        Ok(None) => Err(format!(
+            "git update-ref stopped after {}s without finishing",
+            MEMO_REF_TIMEOUT.as_secs()
+        )),
+        Err(e) => Err(format!("running git update-ref: {e}")),
     }
 }
 
