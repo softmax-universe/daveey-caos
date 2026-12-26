@@ -159,7 +159,8 @@ The deadline on the approved tool memo covers its ref write only. The
 reads the memo have none.
 
 `secrets::records`, which reads the grant records back, is not optional. A
-failed read there is remembered as "no records".
+failed read there is a 503 and is not remembered. A record that does not parse
+is logged and skipped, so it grants nothing.
 
 ## Git transfers and secrets pushes
 
