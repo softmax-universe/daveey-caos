@@ -332,6 +332,28 @@ mod tests {
     }
 
     #[test]
+    fn a_hung_approval_memo_write_still_answers() {
+        use crate::locator::tests::{assert_stopped_at_deadline, hang_ref_writes, Fixture};
+        let fixture = Fixture::new("approval-hung");
+        let store = Path::new(&fixture.config.git_dir);
+        hang_ref_writes(store);
+        let started = std::time::Instant::now();
+        let answer = tool_tree_endpoint(
+            &fixture.config,
+            &format!("locator=git+file:///unused?rev={}", fixture.rev),
+            &crate::secrets::Context::default(),
+            None,
+        );
+        let answer = answer.unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(answer, format!("{}\n", fixture.tree).into_bytes());
+        assert_stopped_at_deadline(started);
+        // Neither the memo nor its lock is left.
+        let memos = store.join(APPROVED_REF_PREFIX).join(&fixture.rev);
+        let left = std::fs::read_dir(memos).map(|entries| entries.count());
+        assert_eq!(left.unwrap_or(0), 0);
+    }
+
+    #[test]
     fn first_parent_back_to_since() {
         let dir = std::env::temp_dir().join(format!(
             "caos-grant-history-{}-{:?}",
