@@ -71,7 +71,8 @@ in
       ${config.caos.runner.irohVhost}/bin/iroh-vhost pin \
         127.0.0.1:5000=/run/caos-secrets/runner-ticket-registry &
       gateway=$!
-      trap 'kill "$gateway" 2>/dev/null || true' EXIT
+      # The runner container wants the port right after this.
+      trap 'kill "$gateway" 2>/dev/null && wait "$gateway" || true' EXIT
       until curl -sf --max-time 5 -o /dev/null http://127.0.0.1:5000/v2/; do
         kill -0 "$gateway"
         sleep 1
