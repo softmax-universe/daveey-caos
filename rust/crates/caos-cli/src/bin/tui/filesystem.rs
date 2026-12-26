@@ -310,7 +310,12 @@ impl App {
                     self.preview_browser_selection();
                 }
             }
-            _ => return MouseAction::Ignored,
+            MouseEventKind::Down(_)
+            | MouseEventKind::Up(_)
+            | MouseEventKind::Drag(_)
+            | MouseEventKind::Moved
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => return MouseAction::Ignored,
         }
         MouseAction::Redraw
     }

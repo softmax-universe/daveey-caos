@@ -241,7 +241,7 @@ fn replayed_activities(events: &[TurnEvent]) -> Vec<Activity> {
                     });
                 }
             }
-            _ => {}
+            TurnEvent::PhaseStarted(_) | TurnEvent::PhaseComplete { .. } | TurnEvent::Status(_) => {}
         }
     }
     activities
@@ -2017,7 +2017,14 @@ impl App {
                     .map(MouseAction::Copy)
                     .unwrap_or(MouseAction::Redraw)
             }
-            _ => MouseAction::Ignored,
+            MouseEventKind::Down(_)
+            | MouseEventKind::Up(_)
+            | MouseEventKind::Drag(_)
+            | MouseEventKind::Moved
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => MouseAction::Ignored,
         }
     }
 
