@@ -1078,7 +1078,9 @@ fn run_dispatch_inner(
             },
             |sub_request| start_sub_run(config, sub_request, &child_stack, secrets),
             |note| match note {
-                crate::runner::Note::Started => crate::status::started(config, arg_tree),
+                crate::runner::Note::Started { behind_owner } => {
+                    crate::status::claimed(config, arg_tree, behind_owner)
+                }
                 crate::runner::Note::OutTrace(oid) => {
                     crate::status::out_trace(config, arg_tree, &oid)
                 }

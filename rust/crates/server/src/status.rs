@@ -77,6 +77,10 @@ pub(crate) struct Event {
     /// the case the live view is for, would have no type to consult.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) via: Option<String>,
+    /// `started`: how long the job waited behind the busy owner of its key, in
+    /// microseconds. The rest of its wait was for a runner. Absent if none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) behind_owner: Option<u64>,
 }
 
 impl Event {
@@ -89,6 +93,7 @@ impl Event {
             arg_tree: None,
             oid: None,
             via: None,
+            behind_owner: None,
         }
     }
 }
@@ -270,9 +275,17 @@ pub(crate) fn requested(config: &Config, arg_tree: &str) {
     record(config, arg_tree, Event::new("requested"));
 }
 
-/// A runner claimed the job and the work is now under way.
+/// The work is now under way.
 pub(crate) fn started(config: &Config, arg_tree: &str) {
     record(config, arg_tree, Event::new("started"));
+}
+
+/// A runner claimed the job, which had waited `behind_owner` for the owner of its
+/// key, a resident worker busy with other jobs.
+pub(crate) fn claimed(config: &Config, arg_tree: &str, behind_owner: Duration) {
+    let mut event = Event::new("started");
+    event.behind_owner = Some(behind_owner.as_micros() as u64).filter(|us| *us > 0);
+    record(config, arg_tree, event);
 }
 
 /// The whole request finished — CONTINUATION RESOLUTION INCLUDED.
@@ -459,6 +472,12 @@ impl Record {
         self.last("started").map(|e| e.ts)
     }
 
+    /// How long the current attempt waited behind its key's owner, in milliseconds.
+    fn behind_owner_ms(&self) -> Option<u64> {
+        let us = self.last("started")?.behind_owner?;
+        Some(us / 1000)
+    }
+
     /// `(time, ok)` of the last completion, or None while the work is in flight.
     pub(crate) fn ended(&self) -> Option<(u64, bool)> {
         self.last("ended").map(|e| (e.ts, e.ok.unwrap_or(true)))
@@ -571,6 +590,11 @@ pub(crate) struct Node {
     /// parked job that otherwise produces no container and no log line at all.
     #[serde(skip_serializing_if = "Option::is_none")]
     started: Option<i64>,
+    /// How much of `started - requested` the job waited behind the owner of its
+    /// key, a resident worker busy with other jobs, in milliseconds. The rest is
+    /// the wait for a runner. Absent if it never queued for an owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    behind_owner_ms: Option<u64>,
     /// Finished at, same units as `requested` — CONTINUATION RESOLUTION
     /// INCLUDED (see [`ended`]). Absent while the work is still going.
     ///
@@ -949,6 +973,7 @@ fn leaf(
         name,
         requested: record.requested_at().map(|ts| rebase(ts, baseline)),
         started: record.started_at().map(|ts| rebase(ts, baseline)),
+        behind_owner_ms: record.behind_owner_ms(),
         ended: record.ended().map(|(ts, _)| rebase(ts, baseline)),
         out_trace: record.out_traces(),
         reused,
@@ -1165,6 +1190,24 @@ mod tests {
         assert_eq!(record.started_at(), Some(35));
         assert_eq!(record.ended(), Some((40, true)));
         assert!(record.done());
+    }
+
+    /// The wait behind an owner is the current attempt's, and a record written
+    /// before the field existed has none.
+    #[test]
+    fn reads_the_wait_behind_an_owner() {
+        let mut first = event("started", 15);
+        first.behind_owner = Some(9_000_000);
+        let mut second = event("started", 700_000_000);
+        second.behind_owner = Some(634_000_000);
+        let mut record = Record {
+            events: vec![event("requested", 10), first, event("requested", 30)],
+        };
+        assert_eq!(record.behind_owner_ms(), None);
+        record.events.push(second);
+        assert_eq!(record.behind_owner_ms(), Some(634_000));
+        let old: Event = serde_json::from_str(r#"{"kind":"started","ts":5}"#).unwrap();
+        assert_eq!(old.behind_owner, None);
     }
 
     #[test]

@@ -403,8 +403,9 @@ fn is_object_hash(value: &str) -> bool {
 pub(crate) enum Note {
     /// A runner claimed the job and the work is now under way. A requeued job
     /// claims again and says so again: that is two real starts, and the record
-    /// keeps the latest.
-    Started,
+    /// keeps the latest. `behind_owner` is how much of the wait before it the
+    /// job spent in the mailbox of its key's owner.
+    Started { behind_owner: Duration },
     /// The worker left perf data at `/cas/out-trace`, by hash. Deliberately NOT
     /// part of the result: a result is content-addressed and keys everything
     /// downstream of it, so timings and cache statistics inside one would make
@@ -535,6 +536,8 @@ struct Job {
     clients: Vec<String>,
     /// When it last began to wait (enqueued, or requeued) or to run (claimed).
     since: Instant,
+    /// Its time in the mailbox of its key's owner.
+    behind_owner: BehindOwner,
     /// The request it serves came from a prober, so its times are kept apart.
     probe: bool,
     /// The digests of the SecretReaderKeys its work counts for (`mod usage`).
@@ -555,6 +558,36 @@ struct Job {
     machine: Option<String>,
     /// The started call it is a part of (`mod cancel`).
     call: Option<Arc<Call>>,
+}
+
+/// How long a job has been [`Phase::Queued`], over all its stays there. The rest
+/// of a job's wait is for a runner that can take it.
+#[derive(Debug, Default)]
+struct BehindOwner {
+    past: Duration,
+    since: Option<Instant>,
+}
+
+impl BehindOwner {
+    fn enter(&mut self, now: Instant) {
+        self.since.get_or_insert(now);
+    }
+
+    /// The stay is over, if there was one. Returns the total.
+    fn leave(&mut self, now: Instant) -> Duration {
+        if let Some(since) = self.since.take() {
+            self.past += now.saturating_duration_since(since);
+        }
+        self.past
+    }
+}
+
+impl Job {
+    /// Into the mailbox of its key's owner.
+    fn queue(&mut self) {
+        self.phase = Phase::Queued;
+        self.behind_owner.enter(Instant::now());
+    }
 }
 
 /// The runner that owns one key: the only one that is ever handed a job for it.
@@ -1229,6 +1262,7 @@ pub(crate) fn dispatch(
                 priority: request.priority,
                 clients: request.clients,
                 since: Instant::now(),
+                behind_owner: BehindOwner::default(),
                 probe: request.probe,
                 reader_digests: request.reader_digests,
                 started: false,
@@ -1854,11 +1888,14 @@ fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>, machine: Opti
     job.machine = machine.map(|m| m.id.clone());
     QUEUE_SECONDS.observe(job.probe, job.since.elapsed());
     job.since = Instant::now();
+    let behind_owner = job.behind_owner.leave(job.since);
     if !job.started {
         job.started = true;
         st.usage.started(&job.reader_digests);
     }
-    let _ = job.events.send(DispatchEvent::Note(Note::Started));
+    let _ = job
+        .events
+        .send(DispatchEvent::Note(Note::Started { behind_owner }));
     let body = payload(job);
     let _ = reply.send(PollReply::Job(body));
 }
@@ -1894,7 +1931,7 @@ fn create_owner(st: &mut State, id: u64, key: String) {
         st.jobs
             .get_mut(other)
             .expect("job present under lock")
-            .phase = Phase::Queued;
+            .queue();
     }
     st.owners.insert(
         tenure.clone(),
@@ -1917,7 +1954,10 @@ fn create_owner(st: &mut State, id: u64, key: String) {
 /// Put keyed job `id` in `tenure`'s mailbox, and hand it over now if the owner
 /// is waiting for work.
 fn enqueue_for_owner(st: &mut State, id: u64, tenure: &str) {
-    st.jobs.get_mut(&id).expect("job present under lock").phase = Phase::Queued;
+    st.jobs
+        .get_mut(&id)
+        .expect("job present under lock")
+        .queue();
     st.owners
         .get_mut(tenure)
         .expect("owner present under lock")
@@ -2022,6 +2062,7 @@ fn release_owner(st: &mut State, tenure: &str) {
                 deadline: Instant::now() + pending_timeout(),
                 defer_generic_until: None,
             };
+            job.behind_owner.leave(now);
             job.tenure = None;
         }
         offer_job(st, id);
@@ -3060,6 +3101,7 @@ mod tests {
                 priority,
                 clients: Vec::new(),
                 since: Instant::now(),
+                behind_owner: BehindOwner::default(),
                 probe: false,
                 reader_digests: Vec::new(),
                 started: false,
@@ -3242,6 +3284,40 @@ mod tests {
             [j2]
         );
         assert!(matches!(st.jobs[&j1].phase, Phase::Inflight));
+    }
+
+    /// The start of a job says how much of its wait was behind the owner of its
+    /// key: nothing for the first message, and a stay behind an owner that has
+    /// left since still counts.
+    #[test]
+    fn a_start_says_how_long_the_job_was_behind_its_owner() {
+        fn started(events: &mpsc::Receiver<DispatchEvent>) -> Duration {
+            events
+                .try_iter()
+                .find_map(|event| match event {
+                    DispatchEvent::Note(Note::Started { behind_owner }) => Some(behind_owner),
+                    _ => None,
+                })
+                .expect("the job started")
+        }
+        fn waited(st: &mut State, id: u64, secs: u64) {
+            let stay = &mut st.jobs.get_mut(&id).unwrap().behind_owner;
+            *stay.since.as_mut().expect("the job is queued") -= Duration::from_secs(secs);
+        }
+        let mut st = State::default();
+        let _owner = park_generic(&mut st);
+        let (_j1, r1) = submit(&mut st, keyed("a"), "one");
+        assert_eq!(started(&r1), Duration::ZERO);
+
+        let (j2, r2) = submit(&mut st, keyed("a"), "two");
+        waited(&mut st, j2, 600);
+        let gone = tenure_of(&st, &job_key(&keyed("a")).unwrap());
+        release_owner(&mut st, &gone);
+        assert!(matches!(st.jobs[&j2].phase, Phase::Pending { .. }));
+        let _next = park_generic(&mut st);
+        offer_job(&mut st, j2);
+        let behind = started(&r2).as_secs();
+        assert!((600..610).contains(&behind), "{behind} s");
     }
 
     /// The owner is handed its queue one job at a time, in arrival order, and
@@ -3825,6 +3901,7 @@ mod tests {
                 priority: 0,
                 clients: Vec::new(),
                 since: Instant::now(),
+                behind_owner: BehindOwner::default(),
                 probe: false,
                 reader_digests: Vec::new(),
                 started: false,
@@ -3948,6 +4025,7 @@ mod tests {
                 priority: 0,
                 clients: Vec::new(),
                 since: now,
+                behind_owner: BehindOwner::default(),
                 probe: false,
                 reader_digests: Vec::new(),
                 started: false,
@@ -3977,6 +4055,7 @@ mod tests {
                 priority: 0,
                 clients: Vec::new(),
                 since: now,
+                behind_owner: BehindOwner::default(),
                 probe: false,
                 reader_digests: Vec::new(),
                 started: false,
@@ -4006,6 +4085,7 @@ mod tests {
                 priority: 0,
                 clients: Vec::new(),
                 since: now,
+                behind_owner: BehindOwner::default(),
                 probe: false,
                 reader_digests: Vec::new(),
                 started: false,
@@ -4057,6 +4137,7 @@ mod tests {
             priority: 0,
             clients: Vec::new(),
             since: now,
+            behind_owner: BehindOwner::default(),
             probe: false,
             reader_digests: Vec::new(),
             started: false,
@@ -4113,6 +4194,7 @@ mod tests {
                 priority: 0,
                 clients: Vec::new(),
                 since: now - Duration::from_secs(35),
+                behind_owner: BehindOwner::default(),
                 probe: false,
                 reader_digests: Vec::new(),
                 started: false,
@@ -4155,6 +4237,7 @@ mod tests {
                 priority: 0,
                 clients: Vec::new(),
                 since: now - Duration::from_secs(10),
+                behind_owner: BehindOwner::default(),
                 probe: false,
                 reader_digests: Vec::new(),
                 started: false,
@@ -4191,6 +4274,7 @@ mod tests {
             priority: 0,
             clients: Vec::new(),
             since: now - Duration::from_secs(35),
+            behind_owner: BehindOwner::default(),
             probe: false,
             reader_digests: Vec::new(),
             started: false,

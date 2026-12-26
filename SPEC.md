@@ -683,7 +683,7 @@ Run `time result/bin/caos-cli run-tool caos-test`
 
 For any run, the server records the following in redis, in a single entry that is keyed off the hash of the ArgTree and is an append-only array of typed json fields:
 - requested: with a time
-- started: with a time
+- started: with a time, and how much of the wait before it was behind a busy resident worker (the owner of the job's key), if any
 - ended: with a time and result (not the value, just success or failure)
 - child: a named child arg tree that was requested (one for a run-then, 0 or more for map-then, etc)
 - continuation: the continuation promise type (run, map, eval, etc) the arg tree of the continuation handler
@@ -717,7 +717,7 @@ A name is qualified by a prefix, `<prefix>: <name>`:
 
 Names are for display and may be truncated to fit; the arg trees are what forensics reads
 
-Each rendered node reports its `requested` and `started` times in milliseconds relative to the root request's `requested` time -- the root reads 0, every other node reads how long after the run began it reached that state, and work reused from an earlier run reads negative. The stored record keeps absolute times (they are compared across runs and processes); the relative ms are a rendering of them, for a human reading one run's tree
+Each rendered node reports its `requested` and `started` times in milliseconds relative to the root request's `requested` time -- the root reads 0, every other node reads how long after the run began it reached that state, and work reused from an earlier run reads negative. A node that queued behind a busy resident worker also has `behind_owner_ms`: that part of `started - requested`; the rest was the wait for a free runner. The stored record keeps absolute times (they are compared across runs and processes); the relative ms are a rendering of them, for a human reading one run's tree
 
 `GET /status/<arg tree hash>?all=1` asks what HAPPENED rather than what is happening:
 - Nothing is skipped for being finished, and a completion arg tree is rendered as a CHILD of the node that promised it rather than replacing it. The shape is then the run's actual structure, which is what one run is diffed against another
