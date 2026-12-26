@@ -30,6 +30,14 @@
 //! ticket durable: a new one would invalidate every remote URL already in
 //! someone's `.git/config`.
 
+// A new variant of a closed enum must be handled where it is matched
+// (ENGINEERING.md, "Enforcement layers"). These lints do not reach every match;
+// see "Gaps" there.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
