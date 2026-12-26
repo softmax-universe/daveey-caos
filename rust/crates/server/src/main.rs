@@ -1281,9 +1281,7 @@ fn sweep_request_refs(git_dir: &str, keep: Duration) -> Result<usize, String> {
     let stderr = String::from_utf8_lossy(&stderr);
     let stderr = stderr.trim();
     if let Err(e) = written {
-        return Err(format!(
-            "writing to git update-ref: {e} ({status}: {stderr})"
-        ));
+        return Err(format!("writing to git update-ref: {e} ({status}: {stderr})"));
     }
     if !status.success() {
         return Err(format!("git update-ref exited with {status}: {stderr}"));
