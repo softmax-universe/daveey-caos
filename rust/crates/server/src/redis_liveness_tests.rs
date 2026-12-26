@@ -107,7 +107,8 @@ fn redis_liveness_failed_lease_read_does_not_restart_a_ticket() {
     let ticket = "e".repeat(40);
     let (key, pending) = peer_ticket(&fixture, &ticket);
     let config = std::sync::Arc::new(fixture.config.clone());
-    start_work(&config, &ticket, "run".to_string(), |_, _| {
+    let secrets = crate::secrets::Context::default();
+    start_work(&config, &ticket, "run".to_string(), &secrets, |_, _, _| {
         Ok("tree x".to_string())
     })
     .unwrap_or_else(|e| panic!("{}", e.message()));
@@ -279,4 +280,53 @@ fn redis_liveness_connect_to_a_swallowing_address_is_bounded() {
         .recv_timeout(REDIS_TIMEOUT + Duration::from_secs(5))
         .expect("connect did not return");
     assert!(outcome.is_err());
+}
+
+/// A cancelled ticket answers at once, keeps that answer when its work ends, and
+/// is not started again. Only its own caller can cancel it.
+#[test]
+fn redis_liveness_cancelled_ticket_stays_cancelled() {
+    let fixture = Fixture::with_faults(|_| None);
+    let config = Arc::new(fixture.config.clone());
+    let ticket = "f".repeat(40);
+    let ours = crate::secrets::Context::of_clients(&["ours"]);
+    let cancel = |secrets: &crate::secrets::Context| {
+        let word = cancel_ticket(&config, &ticket, secrets);
+        String::from_utf8(word.unwrap_or_else(|e| panic!("{}", e.message()))).unwrap()
+    };
+    assert_eq!(cancel(&ours), "unknown\n");
+
+    let (release, wait) = mpsc::channel::<()>();
+    start_work(
+        &config,
+        &ticket,
+        "run".to_string(),
+        &ours,
+        move |_, _, secrets| {
+            assert!(secrets.call().is_some(), "the work knows its call");
+            let _ = wait.recv();
+            Ok("tree late".to_string())
+        },
+    )
+    .unwrap_or_else(|e| panic!("{}", e.message()));
+    let theirs = crate::secrets::Context::of_clients(&["theirs"]);
+    assert_eq!(cancel(&theirs), "not-yours\n");
+    assert_eq!(result_of(&fixture, &ticket), "pending\n");
+    assert_eq!(cancel(&ours), "cancelled\n");
+    let answer = format!("{}\n", cancelled_state());
+    assert_eq!(result_of(&fixture, &ticket), answer);
+
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live_tickets().lock().unwrap().contains_key(&ticket) {
+        assert!(Instant::now() < deadline, "the ticket's thread never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(result_of(&fixture, &ticket), answer);
+    start_work(&config, &ticket, "run".to_string(), &ours, |_, _, _| {
+        panic!("a cancelled ticket must not start again")
+    })
+    .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert!(!live_tickets().lock().unwrap().contains_key(&ticket));
+    assert_eq!(cancel(&ours), "ended\n");
 }

@@ -32,6 +32,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
+use crate::cancel::{cancelled_error, same_call, Call, CancelOutcome};
 use crate::histogram::ByProbe;
 use crate::HttpError;
 
@@ -368,6 +369,8 @@ enum Outcome {
     Done(String),
     /// The runner reported failure.
     Failed(String),
+    /// The caller of the job's call cancelled it (`mod cancel`).
+    Cancelled,
 }
 
 /// Messages delivered to the compute thread that owns an in-flight job. A
@@ -496,6 +499,8 @@ struct Job {
     /// slowly (SIGTERM, then a grace period), and the job is still pending
     /// when the second parks.
     kicked: bool,
+    /// The started call it is a part of (`mod cancel`).
+    call: Option<Arc<Call>>,
 }
 
 /// The runner that owns one key: the only one that is ever handed a job for it.
@@ -556,6 +561,9 @@ struct State {
     /// Jobs in flight whose runner says that it is still there, by nonce
     /// ([`watch`]).
     watched: HashMap<String, Watch>,
+    /// Nonces of cancelled jobs whose runner has not reported yet, and since
+    /// when: [`lease`] tells it to stop.
+    cancelled: HashMap<String, Instant>,
     /// How long an owner must have been idle before a waiting job may evict
     /// it ([`evict_after_idle`] in the server; zero in a `State::default()`,
     /// which unit tests use to evict at once).
@@ -1021,6 +1029,8 @@ pub(crate) struct RequestMeta {
     pub(crate) clients: Vec<String>,
     /// The request's place among those that wait, until it has its first job.
     pub(crate) admission: Option<Arc<Admission>>,
+    /// The started call the job is a part of (`mod cancel`).
+    pub(crate) call: Option<Arc<Call>>,
 }
 
 /// A deduped request joined the run of `arg_tree`: every live job for it takes
@@ -1131,6 +1141,10 @@ pub(crate) fn dispatch(
     let (event_tx, event_rx) = mpsc::channel();
     let id = {
         let mut st = lock();
+        // Under the lock that [`cancel`] holds, so no job of the call slips by it.
+        if request.call.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(cancelled_error());
+        }
         if image_ref.starts_with(caos_eval::HOST_SCHEME) {
             st.known_host_oids
                 .insert(pool_oid(image_ref), image_ref.to_string());
@@ -1165,6 +1179,7 @@ pub(crate) fn dispatch(
                 key,
                 tenure: None,
                 kicked: false,
+                call: request.call,
             },
         );
         // From here on the job itself is counted.
@@ -1212,6 +1227,7 @@ pub(crate) fn dispatch(
             Ok(DispatchEvent::Outcome(Outcome::Failed(message))) => {
                 return Err(HttpError::new(500, message))
             }
+            Ok(DispatchEvent::Outcome(Outcome::Cancelled)) => return Err(cancelled_error()),
             Ok(DispatchEvent::SubRun { arg_tree, reply }) => {
                 let outcome = start_sub_run(&arg_tree)
                     .map_err(|error| (error.status(), error.message().to_string()));
@@ -1423,6 +1439,69 @@ fn usage_of(st: &State, digests: &[String]) -> serde_json::Value {
         (job.reader_digests.as_slice(), live)
     });
     st.usage.report(digests, live)
+}
+
+/// How long the runner of a cancelled job is told to stop it. Far longer than one
+/// that cannot reach the server keeps a job (90 s).
+const CANCELLED_KEPT: Duration = Duration::from_secs(60 * 60);
+
+/// End `call` for a caller with the keys `clients`: its waiting jobs go, and the
+/// runners of its running ones are told to stop when they next renew.
+pub(crate) fn cancel(call: &Arc<Call>, clients: &[String]) -> CancelOutcome {
+    cancel_in(&mut lock(), call, clients, Instant::now())
+}
+
+fn cancel_in(st: &mut State, call: &Arc<Call>, clients: &[String], now: Instant) -> CancelOutcome {
+    let ids: Vec<u64> = st
+        .jobs
+        .iter()
+        .filter(|(_, job)| same_call(job.call.as_ref(), Some(call)))
+        .map(|(id, _)| *id)
+        .collect();
+    let obstacle = ids.iter().find_map(|id| obstacle(st, &st.jobs[id]));
+    let outcome = call.cancel(clients, obstacle);
+    if outcome != CancelOutcome::Cancelled {
+        return outcome;
+    }
+    st.cancelled
+        .retain(|_, since| now.duration_since(*since) < CANCELLED_KEPT);
+    let jobs: Vec<Job> = ids.iter().map(|id| remove_job(st, *id)).collect();
+    for owner in st.owners.values_mut() {
+        owner.queue.retain(|id| !ids.contains(id));
+    }
+    for job in jobs {
+        eprintln!("caos-server: job {} cancelled by its caller", job.arg_tree);
+        if matches!(job.phase, Phase::Inflight) {
+            st.cancelled.insert(job.nonce, now);
+        }
+        offer_held(st, &job.clients);
+        let _ = job.events.send(DispatchEvent::Outcome(Outcome::Cancelled));
+    }
+    outcome
+}
+
+/// What keeps `job` from being cancelled.
+fn obstacle(st: &State, job: &Job) -> Option<CancelOutcome> {
+    if !job.allow_generic || valid_native_image(&job.image_ref) {
+        return Some(CancelOutcome::HostJob);
+    }
+    match job.phase {
+        Phase::Pending { .. } | Phase::Queued => None,
+        Phase::Inflight if job.tenure.is_some() => Some(CancelOutcome::Instance),
+        Phase::Inflight if !st.watched.contains_key(&job.nonce) => {
+            Some(CancelOutcome::RunnerNotListening)
+        }
+        Phase::Inflight => None,
+    }
+}
+
+/// 410 to a runner whose nonce names no job of its own (any more).
+fn gone(st: &State, nonce: &str) -> HttpError {
+    let why = match st.cancelled.contains_key(nonce) {
+        true => caos_world::JOB_CANCELLED,
+        false => "unknown or consumed nonce",
+    };
+    HttpError::new(410, why)
 }
 
 /// Put job `id` back in Pending under a fresh nonce (result-deadline miss, or
@@ -2080,7 +2159,7 @@ fn sweeper_tick(st: &mut State, evict: impl FnOnce(&mut State)) {
 /// which is how a runner learns it was presumed dead and must stop.
 ///
 /// With a `nonce` instead, the runner of that job says that it is there ([`heard`]).
-/// 410 if the job is no longer its own.
+/// 410 if the job is no longer its own ([`gone`]).
 pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, HttpError> {
     check_auth(authorization)?;
     let v: serde_json::Value = serde_json::from_str(body)
@@ -2090,7 +2169,7 @@ pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, 
     if let Some(nonce) = v["nonce"].as_str() {
         return match heard(&mut st, nonce, Instant::now()) {
             true => Ok(b"{}".to_vec()),
-            false => Err(HttpError::new(410, "unknown or consumed nonce")),
+            false => Err(gone(&st, nonce)),
         };
     }
     if v["release"].as_bool() == Some(true) {
@@ -2522,7 +2601,10 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
 
     let mut st = lock();
     let Some(&id) = st.by_nonce.get(nonce) else {
-        return Err(HttpError::new(410, "unknown or consumed nonce"));
+        let error = gone(&st, nonce);
+        // Its runner has nothing left to stop.
+        st.cancelled.remove(nonce);
+        return Err(error);
     };
     if st.jobs[&id].arg_tree != arg_tree {
         return Err(HttpError::new(410, "nonce does not belong to this req"));
@@ -2899,6 +2981,7 @@ mod tests {
                 events,
                 tenure: None,
                 kicked: false,
+                call: None,
             },
         );
         offer_job(st, id);
@@ -3203,6 +3286,119 @@ mod tests {
         assert!(st.watched.is_empty());
     }
 
+    fn of_call(st: &mut State, id: u64, call: &Arc<Call>) {
+        st.jobs.get_mut(&id).expect("job present").call = Some(Arc::clone(call));
+    }
+
+    fn was_cancelled(events: &mpsc::Receiver<DispatchEvent>) -> bool {
+        events
+            .try_iter()
+            .any(|event| matches!(event, DispatchEvent::Outcome(Outcome::Cancelled)))
+    }
+
+    /// Every job of a cancelled call goes, wherever it stands, and no other. The
+    /// runner of the running one is told so.
+    #[test]
+    fn cancelling_a_call_ends_its_jobs_and_no_others() {
+        let mut st = State::default();
+        let now = Instant::now();
+        let keys = ["key".to_string()];
+        let call = Call::new(&keys);
+
+        let poll = park_generic(&mut st);
+        let (running, running_events) = submit(&mut st, args(&[("base", "b")]), "running");
+        let nonce = take_renewing(&mut st, &poll, now);
+        // An instance busy for someone else, with a job of the call and one of
+        // another's behind it.
+        let poll = park_generic(&mut st);
+        let (busy, _busy_events) = submit(&mut st, keyed("a"), "busy");
+        let _ = answered_job(&poll);
+        let (queued, queued_events) = submit(&mut st, keyed("a"), "queued");
+        let (behind, behind_events) = submit(&mut st, keyed("a"), "behind");
+        let (pending, pending_events) = submit(&mut st, args(&[("base", "c")]), "pending");
+        for id in [running, queued, pending] {
+            of_call(&mut st, id, &call);
+        }
+        let other = Call::new(&keys);
+        of_call(&mut st, behind, &other);
+
+        let outcome = cancel_in(&mut st, &call, &keys, now);
+        assert_eq!(outcome, CancelOutcome::Cancelled);
+        for events in [&running_events, &queued_events, &pending_events] {
+            assert!(was_cancelled(events));
+        }
+        assert!(!was_cancelled(&behind_events));
+        let mut left: Vec<u64> = st.jobs.keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!(left, [busy, behind]);
+        let tenure = st.by_key.values().next().expect("an owner").clone();
+        assert_eq!(st.owners[&tenure].queue, [behind]);
+
+        assert!(!heard(&mut st, &nonce, now));
+        assert_eq!(gone(&st, &nonce).message(), caos_world::JOB_CANCELLED);
+        assert_ne!(gone(&st, "other").message(), caos_world::JOB_CANCELLED);
+    }
+
+    /// What cannot be stopped is not half stopped: the call goes on whole.
+    #[test]
+    fn a_call_with_a_job_that_cannot_be_stopped_goes_on() {
+        let now = Instant::now();
+        let keys = ["key".to_string()];
+        for expected in [
+            CancelOutcome::HostJob,
+            CancelOutcome::Instance,
+            CancelOutcome::RunnerNotListening,
+        ] {
+            let mut st = State::default();
+            let call = Call::new(&keys);
+            let poll = park_generic(&mut st);
+            let entries = match expected {
+                CancelOutcome::Instance => keyed("a"),
+                _ => args(&[("base", "b")]),
+            };
+            let (job, _events) = submit(&mut st, entries, "one");
+            if expected == CancelOutcome::RunnerNotListening {
+                let _ = answered_job(&poll);
+            } else {
+                take_renewing(&mut st, &poll, now);
+            }
+            if expected == CancelOutcome::HostJob {
+                st.jobs.get_mut(&job).expect("job present").allow_generic = false;
+            }
+            let (waiting, waiting_events) = submit(&mut st, args(&[("base", "c")]), "two");
+            of_call(&mut st, job, &call);
+            of_call(&mut st, waiting, &call);
+            assert_eq!(cancel_in(&mut st, &call, &keys, now), expected);
+            assert!(!call.is_cancelled());
+            assert_eq!(st.jobs.len(), 2);
+            assert!(!was_cancelled(&waiting_events));
+        }
+    }
+
+    /// A cancelled call starts nothing more, also not what a step of it that
+    /// was already under way asks for afterwards.
+    #[test]
+    fn a_cancelled_call_dispatches_nothing() {
+        let keys = ["key".to_string()];
+        let call = Call::new(&keys);
+        assert_eq!(cancel(&call, &keys), CancelOutcome::Cancelled);
+        let request = RequestMeta {
+            call: Some(call),
+            ..RequestMeta::default()
+        };
+        let entries = args(&[("base", "cancelled-call")]);
+        let error = dispatch(
+            "tree",
+            entries,
+            "image",
+            Vec::new(),
+            request,
+            |_| Ok(()),
+            |_| (),
+        );
+        assert_eq!(error.unwrap_err().status(), 499);
+    }
+
     /// A runner from before `renews` is not held to anything.
     #[test]
     fn a_runner_that_promised_nothing_may_be_silent() {
@@ -3431,6 +3627,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                call: None,
             },
         );
         offer_job(&mut st, job_id);
@@ -3549,6 +3746,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                call: None,
             },
         );
         let (jtx2, _jrx2) = mpsc::channel();
@@ -3576,6 +3774,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                call: None,
             },
         );
         let (jtx3, _jrx3) = mpsc::channel();
@@ -3603,6 +3802,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                call: None,
             },
         );
 
@@ -3652,6 +3852,7 @@ mod tests {
             key: None,
             tenure: None,
             kicked: false,
+            call: None,
         };
         let limit = Duration::from_secs(2100);
         assert!(!host_job_inflight_expired(
@@ -3706,6 +3907,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                call: None,
             },
         );
         // Parked generic Linux runner (required: {}) must NOT count as capacity for host://.
@@ -3746,6 +3948,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                call: None,
             },
         );
         assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
@@ -3780,6 +3983,7 @@ mod tests {
             key: None,
             tenure: None,
             kicked: false,
+            call: None,
         }
     }
 

@@ -20,6 +20,7 @@ POST /start/<verb>?<params>   -> <ticket>        an expression (a .caos-expr lin
 POST /start  (JSON body)      -> <ticket>        a bundled request (what `caos-cli run` sends)
 GET  /result/<ticket>         -> pending | ok <kind> <hash> | failed <status> <message>
 GET  /wait/<ticket>           -> <kind> <hash>   blocks until the ticket has an answer
+POST /cancel/<ticket>         -> cancelled | why not   the caller gives the call up
 GET|POST /eval/<verb>?<params> = POST /start/<verb> followed by GET /wait/<ticket>
 ```
 
@@ -69,6 +70,36 @@ with its recorded status code and message as the HTTP status and body (500 if
 the recorded status is unusable). Nothing is dispatched, so a client can
 `/start`, go away, and `/wait` later or from somewhere else. Unknown and
 malformed tickets are `404` and `400`, as for `/result`.
+
+### `POST /cancel/<ticket>`
+
+Ends a running call for the caller that started it, named by the same
+SecretReaderKeys. It answers 200 with one word. Only `cancelled` changes
+anything; with every other word the call goes on as if nothing was asked.
+
+| body | meaning |
+|---|---|
+| `cancelled` | waiting jobs are gone, running ones are being stopped, nothing more starts. Also the answer to a repeat while the work winds down |
+| `ended` | it was over already, or the server that ran it is gone |
+| `unknown` | no call has this ticket |
+| `elsewhere` | another server of the same redis runs it |
+| `not-yours` | it was started with other keys, or with none |
+| `shared` | it was started more than once, or another call waits for a run of it |
+| `host-job` | it has a job for a Mac or another device |
+| `instance` | a long-lived instance (`affinity`) runs a job of it |
+| `runner-not-listening` | a runner that never asks whether the job is still its own has it |
+
+The ticket then reads `failed 499 …` at once, for 24 hours, and starting the
+same call in that time does not run it: a late repeat of the start must not
+bring it back. A ticket is named by its content, so **a caller that cancels must
+put an id of its own into each call** (an argument the worker ignores), or it
+cancels that call for everyone who asks the same. For the same reason a second
+start counts as a second caller, also when it was a retry.
+
+A runner hears of it when it next renews, within about 5 seconds. What the job
+had done outside by then stays done. Not ended: what a job asked for in requests
+of its own (a worker's own `/run` or `/start`), and an image conversion under
+way. A server from before this route answers 404.
 
 ### `GET /status/<ticket>`
 
