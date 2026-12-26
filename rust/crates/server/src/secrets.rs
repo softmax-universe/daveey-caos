@@ -303,7 +303,21 @@ fn records(config: &Config, scope: &str) -> Result<Vec<Record>, HttpError> {
             HttpError::new(503, message)
         })?
         .iter()
-        .filter_map(|text| serde_json::from_str(text).ok())
+        .enumerate()
+        .filter_map(|(index, text)| match serde_json::from_str(text) {
+            Ok(record) => Some(record),
+            // Not the error's own message, which can quote the record.
+            Err(e) => {
+                log_line!(
+                    "secrets: skipping entry {index} of {key}, which does not parse: \
+                     {:?} error at line {} column {}",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                );
+                None
+            }
+        })
         .collect();
     let mut guard = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
