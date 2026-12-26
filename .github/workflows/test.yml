@@ -114,6 +114,37 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+  # What `tests/unit-doc` rejects (any rustdoc warning, such as a broken
+  # intra-doc link), on the host target instead of musl. A job of its own, for
+  # the same reason as `clippy`.
+  doc:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTDOCFLAGS: -D warnings
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: test-doc-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: test-doc-
+      - name: doc
+        run: cargo doc --locked --workspace --no-deps
+
   # The unit tests of the Rust crates under std/, which are outside the rust/
   # workspace. The script lays each one out as tests/llm-step-unit does.
   std:
@@ -218,7 +249,7 @@ jobs:
 
   test:
     name: ${{ github.repository == 'softmax-universe/caos' && 'host-test' || 'test' }}
-    needs: [changes, rust, clippy, std, go, lint]
+    needs: [changes, rust, clippy, doc, std, go, lint]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

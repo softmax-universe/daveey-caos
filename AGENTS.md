@@ -375,12 +375,14 @@ concurrency.
 - **A green `test` check on a pull request is NOT the suite.**
   `.github/workflows/test.yml` runs on a plain GitHub runner with no stack, so
   run `caos-test` as above for what it leaves out. A pull request that changes
-  only `*.md` and `LICENSE` skips the `rust`, `clippy`, `std`, `go` and `lint` jobs. In
+  only `*.md` and `LICENSE` skips the `rust`, `clippy`, `doc`, `std`, `go` and `lint` jobs. In
   `softmax-universe/caos` this check is named `host-test`, and `test` is the
   suite.
-  - Covered: `cargo fmt --check`, `cargo test --locked` and
-    `cargo clippy --locked --all-targets -- -D warnings` of the `rust/`
-    workspace (on the glibc host target, not the musl one the suite builds);
+  - Covered: `cargo fmt --check`, `cargo test --locked`,
+    `cargo clippy --locked --all-targets -- -D warnings` and
+    `cargo doc --locked --no-deps` with `RUSTDOCFLAGS='-D warnings'` of the
+    `rust/` workspace (on the glibc host target, not the musl one the suite
+    builds);
     `go vet` and `go test` of the Go modules (`std/go/prelude`,
     `prod/watchdog`, `prod/caosd/deploy`, `integrations/delta/connector`);
     `go vet` of the single-file Go scripts; `gofmt -l` of every tracked `.go`
@@ -388,7 +390,7 @@ concurrency.
     Python tests of `integrations/hermes/tests` and
     `integrations/delta/protocol`; `cargo test` of the Rust crates under `std/`
     that have tests (`tests/llm-step-unit/host.sh`, on the glibc host target).
-  - Not covered: every other `tests/<name>`, which needs a stack; `unit-doc`;
+  - Not covered: every other `tests/<name>`, which needs a stack;
     `go vet` of the `tests/go-build/multi` fixture; `nix build`;
     the Rust under `tools/` and `ios/`; Swift.
   - The unit tests of the Rust crates under `std/` are in `tests/llm-step-unit`
