@@ -514,3 +514,151 @@ fn redis_liveness_session_and_phase_events_are_written_in_order() {
         assert_eq!(kinds(&record), ["requested", "started", "ended"], "{name}");
     }
 }
+
+fn layer_memo(args: &[String]) -> bool {
+    matches!(args[0].as_str(), "GET" | "SET") && args[1].starts_with("caos:layer:")
+}
+
+/// Convert a one-file layer that no other test converts, so that none shares its
+/// per-key lock.
+fn convert_layer(fixture: &Fixture) {
+    let mut config = fixture.config.clone();
+    config.registry_push_url = empty_registry();
+    let blob = store_git_blob(&config, config.cache_namespace.as_bytes()).unwrap();
+    let file = named_entry("file", gix::objs::tree::EntryKind::Blob.into(), blob);
+    let layer = store_git_tree(&config, vec![file]).unwrap().to_string();
+    let (digest, size) = ensure_layer(&config, &layer).unwrap();
+    assert!(digest.starts_with("sha256:"), "{digest}");
+    assert!(size > 0);
+}
+
+#[test]
+fn redis_liveness_failed_layer_memo_is_logged_and_the_layer_converts() {
+    let log = log_of(
+        "redis_liveness_failed_layer_memo_is_logged_and_the_layer_converts",
+        || {
+            let fixture = Fixture::with_faults(|args| layer_memo(args).then_some(Fault::Fails));
+            convert_layer(&fixture);
+        },
+    );
+    let Some(log) = log else { return };
+    // Read once before the key's lock and once under it.
+    assert_eq!(warnings(&log, "read", "caos:layer:"), 2, "{log}");
+    assert_eq!(warnings(&log, "write", "caos:layer:"), 1, "{log}");
+}
+
+/// Two reads and one write, each given up after its timeout.
+#[test]
+fn redis_liveness_hung_layer_memo_delays_the_layer_by_three_timeouts() {
+    let fixture = Fixture::with_faults(|args| layer_memo(args).then_some(Fault::Hangs));
+    let began = Instant::now();
+    convert_layer(&fixture);
+    let waited = began.elapsed();
+    assert!(waited >= REDIS_TIMEOUT * 3, "no fault: {waited:?}");
+    assert!(waited < REDIS_TIMEOUT * 4, "conversion took {waited:?}");
+}
+
+fn expression_memo(args: &[String]) -> bool {
+    matches!(args[0].as_str(), "HGET" | "HSET") && args[1].starts_with("caos:eval:")
+}
+
+/// Walk a tree whose one expression dispatches nothing.
+fn walk_one_expression(fixture: &Fixture) {
+    let config = &fixture.config;
+    let tree = |name: &str, content: &str| {
+        let blob = store_git_blob(config, content.as_bytes()).unwrap();
+        let entry = named_entry(name, gix::objs::tree::EntryKind::Blob.into(), blob);
+        store_git_tree(config, vec![entry]).unwrap().to_string()
+    };
+    let root = tree(".caos-expr", "graft --in:@=. --x=y\n");
+    let secrets = crate::secrets::Context::default();
+    let answer = evaluate(config, &root, "", &secrets, None, None)
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert_eq!(answer, format!("tree {}", tree("x", "y")));
+}
+
+#[test]
+fn redis_liveness_failed_expression_memo_is_logged_and_the_walk_answers() {
+    let log = log_of(
+        "redis_liveness_failed_expression_memo_is_logged_and_the_walk_answers",
+        || {
+            let fixture =
+                Fixture::with_faults(|args| expression_memo(args).then_some(Fault::Fails));
+            walk_one_expression(&fixture);
+        },
+    );
+    let Some(log) = log else { return };
+    for action in ["reading", "recording"] {
+        let start = format!("eval cache: {action} ");
+        let logged = log
+            .lines()
+            .filter(|line| line.starts_with(&start) && line.contains("ERR injected"))
+            .count();
+        assert_eq!(logged, 1, "{action}: {log}");
+    }
+}
+
+/// One read and one write, each given up after its timeout.
+#[test]
+fn redis_liveness_hung_expression_memo_delays_the_walk_by_two_timeouts() {
+    let fixture = Fixture::with_faults(|args| expression_memo(args).then_some(Fault::Hangs));
+    let began = Instant::now();
+    walk_one_expression(&fixture);
+    let waited = began.elapsed();
+    assert!(waited >= REDIS_TIMEOUT * 2, "no fault: {waited:?}");
+    assert!(waited < REDIS_TIMEOUT * 3, "the walk took {waited:?}");
+}
+
+fn keys_in_use_write(args: &[String]) -> bool {
+    args[0] == "ZADD" && args[1].starts_with("caos:secret-readers:active:")
+}
+
+/// Admit a request whose reader key holds an empty store, which is what makes
+/// the key one to record.
+fn admit_held_key(fixture: &Fixture) {
+    let config = &fixture.config;
+    let key = "a".repeat(64);
+    let tree = store_git_tree(config, Vec::new()).unwrap().to_string();
+    let updated = Command::new("git")
+        .arg("--git-dir")
+        .arg(&config.secrets_git)
+        .args(["update-ref", &format!("refs/keys/{key}"), &tree])
+        .status()
+        .unwrap();
+    assert!(updated.success());
+    let context = crate::secrets::Context::admit(config, &key, None)
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    assert_eq!(
+        context.reader_digests(),
+        [crate::blacklist::key_digest(&key)]
+    );
+}
+
+#[test]
+fn redis_liveness_failed_keys_in_use_write_is_logged_and_the_request_is_admitted() {
+    let log = log_of(
+        "redis_liveness_failed_keys_in_use_write_is_logged_and_the_request_is_admitted",
+        || {
+            let fixture =
+                Fixture::with_faults(|args| keys_in_use_write(args).then_some(Fault::Fails));
+            admit_held_key(&fixture);
+        },
+    );
+    let Some(log) = log else { return };
+    let logged = log
+        .lines()
+        .filter(|line| line.starts_with("secrets: cannot record the reader keys in use: "))
+        .filter(|line| line.contains("ERR injected"))
+        .count();
+    assert_eq!(logged, 1, "{log}");
+}
+
+#[test]
+fn redis_liveness_hung_keys_in_use_write_delays_admission_by_one_timeout() {
+    let fixture = Fixture::with_faults(|args| keys_in_use_write(args).then_some(Fault::Hangs));
+    let began = Instant::now();
+    admit_held_key(&fixture);
+    let waited = began.elapsed();
+    assert!(waited >= REDIS_TIMEOUT, "no fault: {waited:?}");
+    assert!(waited < REDIS_TIMEOUT * 2, "admission took {waited:?}");
+}

@@ -176,10 +176,10 @@ in
   # the bake's build scripts and proc macros linked under, so everything
   # resolves against one glibc), the musl cross cc, and git (the workspace's
   # git-spawning unit tests) — all riding the image closure via these
-  # references. /bin is where each consumer's caos (and, for the D2 image, its
-  # shell) lives.
+  # references. GNU tar is there for the unit tests that tar a layer. /bin is
+  # where each consumer's caos (and, for the D2 image, its shell) lives.
   env = [
-    "PATH=${toolchain}/bin:${pkgs.stdenv.cc}/bin:${muslCrossCC}/bin:${pkgs.gitMinimal}/bin:/bin"
+    "PATH=${toolchain}/bin:${pkgs.stdenv.cc}/bin:${muslCrossCC}/bin:${pkgs.gitMinimal}/bin:${pkgs.gnutar}/bin:/bin"
     # A writable home; the worker copies the vendor config here.
     "CARGO_HOME=/tmp/cargo"
     "CAOS_VENDOR_CONFIG=${vendor}/config.toml"
