@@ -166,10 +166,8 @@ pub(crate) fn tool_tree_endpoint(
     };
     if secrets.is_empty() {
         // Only a memo: a failed write costs the next caller the walk again.
-        if let Err(error) = git(
-            git_dir,
-            &["update-ref", &memo, tree.as_deref().unwrap_or(absent)],
-        ) {
+        let oid = tree.as_deref().unwrap_or(absent);
+        if let Err(error) = crate::compute::write_memo_ref(&config.git_dir, &memo, oid) {
             eprintln!("cannot remember the approved tool at {memo}: {error}");
         }
     }
