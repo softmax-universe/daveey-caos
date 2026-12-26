@@ -4,14 +4,15 @@
 # The image this client test runs in, with the client-repo setup as its
 # /worker: a dependency, not a harness.
 ../../dev/cli-test cli-test
-# What rustc splices into llm-step when it builds it (std/llm-step/.caos-expr:
-# --dep0, --dep1, and worker-common). Here they are copied beside its
-# source, because `cargo test` needs the same layout rustc makes. model-http, the
-# model worker llm-step runs, is tested the same way, with llm-client and
-# worker-common beside it.
+# The std crates worker.sh runs `cargo test` of, and the path dependencies their
+# builds put beside their source, because `cargo test` needs the same layout.
 ../../std/llm-step llm-step
 ../../std/model-http model-http
+../../std/run-and-update-ref run-and-update-ref
+../../std/files files
+../../std/llm-call llm-call
 ../../std/llm-client llm-client
+../../std/llm-test-tool llm-test-tool
 ../../rust/crates/session-protocol session-protocol
 ../../rust/crates/git-locator git-locator
 ../../rust/crates/worker-common worker-common
