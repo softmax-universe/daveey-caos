@@ -430,7 +430,10 @@ mod tests {
         materialize(&b, &ws).unwrap();
 
         for gone in ["crates/x/src/lib.rs", "crates/x/tests", "only_a"] {
-            assert!(!ws.join(gone).exists(), "{gone} leaked from the earlier tree");
+            assert!(
+                !ws.join(gone).exists(),
+                "{gone} leaked from the earlier tree"
+            );
         }
         assert!(ws.join("crates/x/src/main.rs").exists());
         assert_eq!(fs::read_link(ws.join("link")).unwrap(), Path::new("crates"));
