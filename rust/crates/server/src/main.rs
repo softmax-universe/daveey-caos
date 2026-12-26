@@ -1593,11 +1593,11 @@ mod tests {
         assert!(error.contains("without finishing"), "{error}");
         assert_stopped_at_deadline(started);
         assert!(refs.iter().all(|name| dir.join(name).exists()));
-        for lock in ["packed-refs", refs[0], refs[1]] {
-            assert!(!dir.join(format!("{lock}.lock")).exists(), "{lock}");
+        for name in refs {
+            assert!(!dir.join(format!("{name}.lock")).exists(), "{name}");
         }
 
-        std::fs::remove_file(dir.join("hooks/reference-transaction")).unwrap();
+        std::fs::remove_file(held).unwrap();
         assert_eq!(sweep_request_refs(path, Duration::ZERO), Ok(2));
         std::fs::remove_dir_all(dir).unwrap();
     }
