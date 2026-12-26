@@ -104,8 +104,11 @@ fn run() -> Result<(), String> {
     // while this is presentation — and presentation duplicated across callers
     // is how one tool ends up reading two ways depending on who ran it.
     // llm-step used to re-render exactly this from `exit`/`stdout`/`stderr`.
-    fs::write(res.join("stdout"), report(exit, &out.stdout, &out.stderr, &denied))
-        .map_err(|e| format!("writing stdout: {e}"))?;
+    fs::write(
+        res.join("stdout"),
+        report(exit, &out.stdout, &out.stderr, &denied),
+    )
+    .map_err(|e| format!("writing stdout: {e}"))?;
     // NO `failed` FOR A NON-ZERO EXIT. Under the root contract `failed` means
     // nothing is applied, and what a command wrote is saved even when it then
     // exits non-zero (a build's output, a half-finished edit to look at). The

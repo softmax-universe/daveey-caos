@@ -386,7 +386,8 @@ concurrency.
     `go vet` and `go test` of the Go modules (`std/go/prelude`,
     `prod/watchdog`, `prod/caosd/deploy`, `integrations/delta/connector`);
     `go vet` of the single-file Go scripts; `gofmt -l` of every tracked `.go`
-    file; `tests/lint`'s two scripts; the
+    file; `rustfmt --check` of every tracked `.rs` file outside `rust/` and
+    `vendor/`; `tests/lint`'s two scripts; the
     Python tests of `integrations/hermes/tests` and
     `integrations/delta/protocol`; `cargo test` of the Rust crates under `std/`
     that have tests (`tests/llm-step-unit/host.sh`, on the glibc host target);
@@ -394,8 +395,7 @@ concurrency.
     of `tools/iroh-vhost` and `ios/caos-iroh-ffi`, on Linux (in the `std` job).
   - Not covered: every other `tests/<name>`, which needs a stack;
     `go vet` of the `tests/go-build/multi` fixture; `nix build`;
-    `cargo fmt` of `tools/iroh-vhost` and `ios/caos-iroh-ffi`; the xcframework
-    build; Swift.
+    the xcframework build; Swift.
   - The unit tests of the Rust crates under `std/` are in `tests/llm-step-unit`
     (all of them, despite the name). The `test` check runs them too, on every pull
     request that changes more than documents, and a failing one fails it. The

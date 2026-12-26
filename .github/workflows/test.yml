@@ -239,8 +239,8 @@ jobs:
           go vet ./s/...
 
   # The repository's checks that need only the tree: the two scripts `tests/lint`
-  # also runs in the suite, and gofmt and the Python tests, which the suite does
-  # not run.
+  # also runs in the suite, and gofmt, rustfmt outside rust/ and the Python
+  # tests, which the suite does not run.
   lint:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -254,6 +254,16 @@ jobs:
       # imports the module beside it by its bare name.
       - run: python3 -m unittest discover -v -s integrations/hermes/tests
       - run: python3 -m unittest discover -v -s integrations/delta/protocol
+      # The `rust` job's `cargo fmt` sees the rust/ workspace only. File by
+      # file, so one that is in no crate (a test's worker) is checked too.
+      # Every crate out here is edition 2021.
+      - name: rustfmt outside rust/
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install stable --profile minimal
+          rustup component add rustfmt
+          git ls-files -z '*.rs' ':(exclude)rust/*' ':(exclude,glob)**/vendor/**' |
+            xargs -0 rustfmt --edition 2021 --check
       # The Go version of the `go` job, so both read the code the same way.
       - uses: actions/setup-go@v5
         with:

@@ -84,16 +84,21 @@ fn run() -> Result<(), String> {
     // derived from `flake.nix`, and is what a build actually consumes — an
     // input that vanished from `flake.nix` is dropped from the lock too.
     if !in_dir.join("flake.nix").exists() {
-        return Err("no flake.nix in --in; this loads a flake INPUT, so the consumer must be a flake"
-            .to_string());
+        return Err(
+            "no flake.nix in --in; this loads a flake INPUT, so the consumer must be a flake"
+                .to_string(),
+        );
     }
     let lock_path = in_dir.join("flake.lock");
     if !lock_path.exists() {
-        return Err("no flake.lock in --in; the input is not pinned, so there is nothing to check against"
-            .to_string());
+        return Err(
+            "no flake.lock in --in; the input is not pinned, so there is nothing to check against"
+                .to_string(),
+        );
     }
     caos(["get", path(&lock_path)])?;
-    let lock = std::fs::read_to_string(&lock_path).map_err(|e| format!("reading flake.lock: {e}"))?;
+    let lock =
+        std::fs::read_to_string(&lock_path).map_err(|e| format!("reading flake.lock: {e}"))?;
 
     let (url, rev) = locked_input(&lock, &input)?;
     check_expr(&expr, &input, &url, &rev)?;
@@ -216,7 +221,12 @@ fn record_mounts(
         caos(["get", path(&existing)])?;
         let text = std::fs::read_to_string(&existing)
             .map_err(|e| format!("reading {MOUNTS_FILE}: {e}"))?;
-        listed.extend(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from));
+        listed.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from),
+        );
     }
     listed.extend(mounts.iter().map(|(_, to)| to.join("/")));
     let at = out.join(MOUNTS_FILE);
@@ -250,8 +260,7 @@ fn splice(src: Option<PathBuf>, dst: &Path, plan: &[(&[String], &Path)]) -> Resu
     }
 
     for head in heads {
-        let here: Vec<&(&[String], &Path)> =
-            plan.iter().filter(|(to, _)| to[0] == head).collect();
+        let here: Vec<&(&[String], &Path)> = plan.iter().filter(|(to, _)| to[0] == head).collect();
         if let Some((_, tree)) = here.iter().find(|(to, _)| to.len() == 1) {
             // Refuse to overwrite. The mount point is meant to be absent from
             // the tree (gitignored in the consumer), so a collision means the

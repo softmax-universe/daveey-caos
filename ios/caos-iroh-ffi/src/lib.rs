@@ -159,14 +159,20 @@ fn new_runtime() -> Result<Runtime, String> {
 }
 
 impl CaosIrohClient {
-    fn connect(url: &str, cancel: &CancellationToken, timeout: Duration) -> Result<Self, (c_int, String)> {
+    fn connect(
+        url: &str,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<Self, (c_int, String)> {
         let addr = parse_ticket(url).map_err(|e| (CAOS_IROH_BAD_TICKET, e))?;
         let runtime = new_runtime().map_err(|e| (CAOS_IROH_CONNECT_FAILED, e))?;
         let dial = async {
-            let endpoint = endpoint_builder(&addr)
-                .bind()
-                .await
-                .map_err(|e| (CAOS_IROH_CONNECT_FAILED, format!("binding an endpoint: {e}")))?;
+            let endpoint = endpoint_builder(&addr).bind().await.map_err(|e| {
+                (
+                    CAOS_IROH_CONNECT_FAILED,
+                    format!("binding an endpoint: {e}"),
+                )
+            })?;
             let connection = endpoint.connect(addr.clone(), ALPN).await.map_err(|e| {
                 (
                     CAOS_IROH_CONNECT_FAILED,
@@ -424,7 +430,15 @@ pub unsafe extern "C" fn caos_iroh_request(
             Some(std::slice::from_raw_parts(body, body_len))
         };
         let cancel = cancel_of(cancel);
-        let response = run_request(client, method, path, &headers, body, limit(timeout_ms), &cancel)?;
+        let response = run_request(
+            client,
+            method,
+            path,
+            &headers,
+            body,
+            limit(timeout_ms),
+            &cancel,
+        )?;
         Ok(response)
     }));
     match outcome {
@@ -465,10 +479,7 @@ unsafe fn c_str<'a>(text: *const c_char, what: &str) -> Result<&'a str, (c_int, 
 /// A null token is a token nobody will cancel. A real one is cloned, so the
 /// caller's `free` cannot dangle under a request.
 unsafe fn cancel_of(token: *const CaosIrohCancelToken) -> CancellationToken {
-    token
-        .as_ref()
-        .map(|t| t.token.clone())
-        .unwrap_or_default()
+    token.as_ref().map(|t| t.token.clone()).unwrap_or_default()
 }
 
 fn limit(timeout_ms: u64) -> Duration {
@@ -681,7 +692,11 @@ fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
     raw.windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|at| (at, at + 4))
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|at| (at, at + 2)))
+        .or_else(|| {
+            raw.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|at| (at, at + 2))
+        })
 }
 
 /// Undo `Transfer-Encoding: chunked`. `Ok(None)` means "incomplete, read more";
@@ -734,7 +749,8 @@ mod tests {
     #[test]
     fn chunked_framing_beats_a_content_length_beside_it() {
         let head =
-            decode_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5").unwrap();
+            decode_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5")
+                .unwrap();
         assert!(head.chunked);
         assert_eq!(head.content_length, None);
     }
@@ -773,7 +789,10 @@ mod tests {
             caos_iroh_cancel_token_cancel(a);
             caos_iroh_cancel_token_cancel(a);
             assert!(cancel_of(a).is_cancelled());
-            assert!(!cancel_of(b).is_cancelled(), "cancelling one token must not touch another");
+            assert!(
+                !cancel_of(b).is_cancelled(),
+                "cancelling one token must not touch another"
+            );
             // Null is accepted everywhere.
             caos_iroh_cancel_token_cancel(ptr::null());
             assert!(!cancel_of(ptr::null()).is_cancelled());
@@ -789,7 +808,8 @@ mod tests {
             let url = CString::new("caos://not-a-ticket").unwrap();
             let mut status = -1;
             let mut error: *mut c_char = ptr::null_mut();
-            let client = caos_iroh_client_connect(url.as_ptr(), 1000, ptr::null(), &mut status, &mut error);
+            let client =
+                caos_iroh_client_connect(url.as_ptr(), 1000, ptr::null(), &mut status, &mut error);
             assert!(client.is_null());
             assert_eq!(status, CAOS_IROH_BAD_TICKET);
             assert!(!error.is_null());
@@ -797,8 +817,13 @@ mod tests {
             caos_iroh_string_free(error);
 
             let mut status = -1;
-            let client =
-                caos_iroh_client_connect(ptr::null(), 1000, ptr::null(), &mut status, ptr::null_mut());
+            let client = caos_iroh_client_connect(
+                ptr::null(),
+                1000,
+                ptr::null(),
+                &mut status,
+                ptr::null_mut(),
+            );
             assert!(client.is_null());
             assert_eq!(status, CAOS_IROH_BAD_ARGUMENT);
         }
@@ -834,8 +859,12 @@ mod tests {
         rt.spawn(async move {
             while let Some(incoming) = listener.accept().await {
                 tokio::spawn(async move {
-                    let Ok(connecting) = incoming.accept() else { return };
-                    let Ok(connection) = connecting.await else { return };
+                    let Ok(connecting) = incoming.accept() else {
+                        return;
+                    };
+                    let Ok(connection) = connecting.await else {
+                        return;
+                    };
                     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                         tokio::spawn(async move {
                             let mut hello = [0u8; 5];
@@ -869,7 +898,13 @@ mod tests {
         unsafe {
             let mut status = -1;
             let mut error: *mut c_char = ptr::null_mut();
-            let client = caos_iroh_client_connect(url.as_ptr(), 15_000, ptr::null(), &mut status, &mut error);
+            let client = caos_iroh_client_connect(
+                url.as_ptr(),
+                15_000,
+                ptr::null(),
+                &mut status,
+                &mut error,
+            );
             assert!(!client.is_null(), "connect failed: status {status}");
             let client = &*client as *const CaosIrohClient;
 
@@ -877,8 +912,18 @@ mod tests {
             let ok_path = CString::new("/ok").unwrap();
             let mut response: *mut CaosIrohResponse = ptr::null_mut();
             let code = caos_iroh_request(
-                client, get.as_ptr(), ok_path.as_ptr(), ptr::null(), ptr::null(), 0,
-                ptr::null(), 0, 10_000, ptr::null(), &mut response, &mut error,
+                client,
+                get.as_ptr(),
+                ok_path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                10_000,
+                ptr::null(),
+                &mut response,
+                &mut error,
             );
             assert_eq!(code, CAOS_IROH_OK);
             assert_eq!((*response).status, 200);
@@ -897,8 +942,18 @@ mod tests {
             let started = std::time::Instant::now();
             let mut response: *mut CaosIrohResponse = ptr::null_mut();
             let code = caos_iroh_request(
-                client, get.as_ptr(), hang.as_ptr(), ptr::null(), ptr::null(), 0,
-                ptr::null(), 0, 0, token, &mut response, &mut error,
+                client,
+                get.as_ptr(),
+                hang.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                0,
+                token,
+                &mut response,
+                &mut error,
             );
             assert_eq!(code, CAOS_IROH_CANCELLED);
             assert!(response.is_null());
@@ -910,8 +965,18 @@ mod tests {
             let mut response: *mut CaosIrohResponse = ptr::null_mut();
             let mut error: *mut c_char = ptr::null_mut();
             let code = caos_iroh_request(
-                client, get.as_ptr(), ok_path.as_ptr(), ptr::null(), ptr::null(), 0,
-                ptr::null(), 0, 10_000, token, &mut response, &mut error,
+                client,
+                get.as_ptr(),
+                ok_path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                10_000,
+                token,
+                &mut response,
+                &mut error,
             );
             assert_eq!(code, CAOS_IROH_CANCELLED);
             caos_iroh_string_free(error);
@@ -920,10 +985,23 @@ mod tests {
             let mut response: *mut CaosIrohResponse = ptr::null_mut();
             let mut error: *mut c_char = ptr::null_mut();
             let code = caos_iroh_request(
-                client, get.as_ptr(), ok_path.as_ptr(), ptr::null(), ptr::null(), 0,
-                ptr::null(), 0, 10_000, ptr::null(), &mut response, &mut error,
+                client,
+                get.as_ptr(),
+                ok_path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                10_000,
+                ptr::null(),
+                &mut response,
+                &mut error,
             );
-            assert_eq!(code, CAOS_IROH_OK, "the client survives a cancelled request");
+            assert_eq!(
+                code, CAOS_IROH_OK,
+                "the client survives a cancelled request"
+            );
             caos_iroh_response_free(response);
 
             caos_iroh_client_free(client as *mut CaosIrohClient);

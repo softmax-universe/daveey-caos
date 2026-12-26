@@ -75,7 +75,6 @@ fn input(name: &str) -> Result<Option<String>, Failure> {
         .map_err(|e| User(format!("`{name}` is not UTF-8 text: {e}")))
 }
 
-
 /// The commit of the source tree the call names as `root` (design/tool-contract.md):
 /// the harness binds the gitlink's commit itself.
 fn source_commit() -> Result<Oid, Failure> {

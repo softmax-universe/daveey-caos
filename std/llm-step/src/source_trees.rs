@@ -52,10 +52,7 @@ pub(super) fn context(view: &Session<'_>) -> Result<String, String> {
 /// re-keying the prompt mid-run; a repository tool is reached by path instead,
 /// through `tool_help` and `run_tool` (SPEC, "CaosTools"). What a repository
 /// says about its own tools belongs in the `AGENTS.md` this does carry.
-pub(super) fn repository_context(
-    view: &Session<'_>,
-    roots: &[String],
-) -> Result<String, String> {
+pub(super) fn repository_context(view: &Session<'_>, roots: &[String]) -> Result<String, String> {
     let mut context = String::new();
     for ((name, _), root) in view.source_trees()?.iter().zip(roots) {
         let rules = Path::new(root).join("AGENTS.md");

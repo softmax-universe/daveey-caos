@@ -119,8 +119,9 @@ fn writer(op: &str, outcome: Result<(New, String), Fail>) -> Result<(), String> 
         Ok((new, out)) => {
             fs::write(dir.join("stdout"), out).map_err(|e| format!("writing stdout: {e}"))?;
             match new {
-                New::Content(bytes) => fs::write(dir.join("root"), bytes)
-                    .map_err(|e| format!("writing root: {e}"))?,
+                New::Content(bytes) => {
+                    fs::write(dir.join("root"), bytes).map_err(|e| format!("writing root: {e}"))?
+                }
                 New::Object(object) => link(&object, dir.join("root"))?,
                 New::Deleted => fs::write(dir.join("deleted"), format!("{op}\n"))
                     .map_err(|e| format!("writing deleted: {e}"))?,
@@ -238,10 +239,7 @@ fn resolve_failure(relative: &str, stderr: &str) -> String {
 /// The root, or the model's mistake when nothing is there.
 fn present(root: Option<&str>) -> Result<&str, Fail> {
     root.ok_or_else(|| {
-        User(
-            "nothing is at the root path. Check it with ls on the directory above it"
-                .to_string(),
-        )
+        User("nothing is at the root path. Check it with ls on the directory above it".to_string())
     })
 }
 
@@ -382,7 +380,10 @@ fn edit(root: Option<&str>) -> Result<Written, Fail> {
 }
 
 fn copy(root: Option<&str>) -> Result<Written, Fail> {
-    let dir = directory(root, "copy works inside the directory that holds both paths")?;
+    let dir = directory(
+        root,
+        "copy works inside the directory that holds both paths",
+    )?;
     let from = components("from")?;
     let to = components("to")?;
     reject_protocol(&to)?;
@@ -392,7 +393,10 @@ fn copy(root: Option<&str>) -> Result<Written, Fail> {
 }
 
 fn move_entry(root: Option<&str>) -> Result<Written, Fail> {
-    let dir = directory(root, "move works inside the directory that holds both paths")?;
+    let dir = directory(
+        root,
+        "move works inside the directory that holds both paths",
+    )?;
     let from = components("from")?;
     let to = components("to")?;
     reject_protocol(&from)?;

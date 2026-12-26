@@ -28,6 +28,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use serde_json::{json, Value};
 use session_protocol::v3::apply::{apply, inherited_signature, mint, Transition};
 use session_protocol::v3::canonical::canonical_bytes;
 use session_protocol::v3::ids;
@@ -38,7 +39,6 @@ use session_protocol::v3::{
     FilesOutcome, Identity, IdentityKind, Mode, ObjectStore, Oid, Owner, Role,
     SourceTreeResolution, SpawnIntent, TaskStatus, ToolResult, TranscriptEntry,
 };
-use serde_json::{json, Value};
 use worker_common::{
     arg, caos, caos_curry, caos_recurry, cas_hash, cas_kind, eval_then_catching, link,
     own_args_tree, path, prepare_request, read_arg, read_arg_opt, run_request_then_catching,
@@ -295,7 +295,10 @@ impl Config {
             },
             model_request,
             // A listing describes tools, which no session owns.
-            session: match (read_arg_opt("session")?.or(read_arg_opt("conversation")?), list_tools) {
+            session: match (
+                read_arg_opt("session")?.or(read_arg_opt("conversation")?),
+                list_tools,
+            ) {
                 (Some(session), _) => session,
                 (None, true) => String::new(),
                 (None, false) => return Err("llm-step requires --session".to_string()),
@@ -724,8 +727,7 @@ fn close_pending_call(
                 Target::Files => None,
             },
         );
-    let stub =
-        existing.unwrap_or_else(|| CallSite::new(request, declaration, call).stub(target));
+    let stub = existing.unwrap_or_else(|| CallSite::new(request, declaration, call).stub(target));
     let record = completed_record(&stub, result(&stub), None);
     let expected = state.head().clone();
     let _ = state.try_append_at(
@@ -741,10 +743,7 @@ fn close_pending_call(
 /// declared: a harness that drives the model itself (Claude Code, through
 /// `caos mcp`) can move a slow call to the background and declare more calls
 /// while it runs.
-fn working_declaration(
-    cfg: &Config,
-    view: &Session<'_>,
-) -> Result<Option<Declaration>, String> {
+fn working_declaration(cfg: &Config, view: &Session<'_>) -> Result<Option<Declaration>, String> {
     if let Some(call) = &cfg.tools_only {
         return Ok(declaration_of(view, call)?.map(|mut declaration| {
             declaration.pending.retain(|pending| pending.id == *call);
@@ -880,8 +879,7 @@ fn context_messages(view: &Session<'_>) -> Result<Vec<Value>, String> {
                         results.push(error_block(id, "this call did not finish"));
                         continue;
                     };
-                    let observation =
-                        format!("{}/observation.json", paths::call_payload_dir(id));
+                    let observation = format!("{}/observation.json", paths::call_payload_dir(id));
                     let observation: Value =
                         serde_json::from_slice(&view.payload(&observation)?)
                             .map_err(|error| format!("parsing {observation}: {error}"))?;
@@ -1217,7 +1215,11 @@ fn declare_requested_call(
 ///   blob's hash, on two lines. `observation` is still the whole of it; deciding
 ///   what a reader is shown instead is the caller's.
 /// - `session`: the session as it now stands.
-fn forward_tool_result(cfg: &Config, state: &mut progress::State, call: &str) -> Result<(), String> {
+fn forward_tool_result(
+    cfg: &Config,
+    state: &mut progress::State,
+    call: &str,
+) -> Result<(), String> {
     let view = state.session()?;
     let tool = view
         .tool(call)?
@@ -1235,8 +1237,10 @@ fn forward_tool_result(cfg: &Config, state: &mut progress::State, call: &str) ->
         "complete" => spill_oversized(cfg, state, call, &observation),
         _ => None,
     };
-    let mut files: Vec<(&str, &[u8])> =
-        vec![("status", status.as_bytes()), ("observation", observation.as_slice())];
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("status", status.as_bytes()),
+        ("observation", observation.as_slice()),
+    ];
     if let Some(spilled) = &spilled {
         files.push(("spilled", spilled.as_bytes()));
     }
@@ -1391,10 +1395,7 @@ fn op_marker(call: &Call, op: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
 
 /// Where a started operation names itself, for the ones that pin nothing else.
 fn op_marker_path(site: &CallSite<'_>) -> String {
-    format!(
-        "{}/op.json",
-        paths::call_payload_dir(&site.call.id)
-    )
+    format!("{}/op.json", paths::call_payload_dir(&site.call.id))
 }
 
 /// The operation a STARTED `run_tool` call is in the middle of, as the marker in
@@ -1417,10 +1418,7 @@ fn drive_call(
     call: &Call,
 ) -> Result<bool, String> {
     let site = CallSite::new(request, declaration, call);
-    if let Some(existing) = state
-        .session()?
-        .tool(&call.id)?
-    {
+    if let Some(existing) = state.session()?.tool(&call.id)? {
         if existing.status == CallStatus::Started {
             // A subagent join spans step invocations by design: the step
             // dispatches a join on the child's relay and is called back when
@@ -1504,14 +1502,7 @@ fn drive_call(
         scoped_call.input["path"] = json!(tool_path_in_scope(call, name.as_deref())?);
     }
     let session = state.session()?.tree().clone();
-    match prepare_compute(
-        &scoped,
-        &scoped_call,
-        &ws,
-        &wc,
-        session.as_str(),
-        request,
-    )? {
+    match prepare_compute(&scoped, &scoped_call, &ws, &wc, session.as_str(), request)? {
         Prepared::Result(block) => {
             site.complete(state, block, name.map(|name| (name, commit)), None, None)?;
             Ok(true)
@@ -1998,9 +1989,7 @@ fn launch_resolved_tool(
         },
     )? {
         progress::TryAppend::HeadChanged(_) => resume(cfg, state, turn),
-        progress::TryAppend::Appended(_) => {
-            dispatch_started(&turn.request, &call, &started)
-        }
+        progress::TryAppend::Appended(_) => dispatch_started(&turn.request, &call, &started),
     }
 }
 
@@ -2694,7 +2683,8 @@ fn completed_record(
 }
 
 /// What a call left started by a step that stopped is answered with.
-const UNFINISHED: &str = "this call did not finish: the step running it stopped before it completed. \
+const UNFINISHED: &str =
+    "this call did not finish: the step running it stopped before it completed. \
 It was not run again. Call it again if you still need its result; for anything that changes \
 something outside caos (a push, an import, a GitHub request), look at the remote first.";
 
@@ -2748,10 +2738,7 @@ fn complete_started_failed(
 }
 
 fn observation_path(record: &CallRecord) -> String {
-    format!(
-        "{}/observation.json",
-        paths::call_payload_dir(&record.id)
-    )
+    format!("{}/observation.json", paths::call_payload_dir(&record.id))
 }
 
 #[allow(clippy::type_complexity)]
@@ -3254,11 +3241,9 @@ fn harvest_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Resul
     if let Some(paths) = &selected {
         for path in paths {
             let before =
-                session_protocol::v3::tree::Snapshot::new(state.store(), base.clone())
-                    .entry(path);
-            let after =
-                session_protocol::v3::tree::Snapshot::new(state.store(), result.clone())
-                    .entry(path);
+                session_protocol::v3::tree::Snapshot::new(state.store(), base.clone()).entry(path);
+            let after = session_protocol::v3::tree::Snapshot::new(state.store(), result.clone())
+                .entry(path);
             match (before, after) {
                 (Ok(None), Ok(None)) => {
                     return site.fail(state, &format!("no child content at {path:?}"))
@@ -3442,15 +3427,10 @@ fn reconcile_background_tasks(state: &mut progress::State) -> Result<(), String>
     Ok(())
 }
 
-fn announce_background_tasks(
-    session_id: &str,
-    state: &mut progress::State,
-) -> Result<(), String> {
+fn announce_background_tasks(session_id: &str, state: &mut progress::State) -> Result<(), String> {
     loop {
         let view = state.session()?;
-        let notice = pending_task_notices(session_id, &view)?
-            .into_iter()
-            .next();
+        let notice = pending_task_notices(session_id, &view)?.into_iter().next();
         drop(view);
         let Some(entry) = notice else {
             return Ok(());
@@ -4437,10 +4417,7 @@ mod tests {
             "first",
             "read",
             ToolResult::Complete {
-                observation: format!(
-                    "{}/observation.json",
-                    paths::call_payload_dir("first")
-                ),
+                observation: format!("{}/observation.json", paths::call_payload_dir("first")),
                 proposal: None,
             },
             first_block.clone(),
@@ -4473,10 +4450,7 @@ mod tests {
             "second",
             "ls",
             ToolResult::Complete {
-                observation: format!(
-                    "{}/observation.json",
-                    paths::call_payload_dir("second")
-                ),
+                observation: format!("{}/observation.json", paths::call_payload_dir("second")),
                 proposal: None,
             },
             second_block.clone(),
@@ -4601,12 +4575,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(pending_task_notices(
-            SESSION,
-            &Session::open(&store, &announced).unwrap()
-        )
-        .unwrap()
-        .is_empty());
+        assert!(
+            pending_task_notices(SESSION, &Session::open(&store, &announced).unwrap())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -4684,14 +4657,24 @@ mod tests {
         );
 
         // A system notice does not answer a prompt.
-        append_text(&mut golden, "33333333333333333333333333333333", Role::System, "notice");
+        append_text(
+            &mut golden,
+            "33333333333333333333333333333333",
+            Role::System,
+            "notice",
+        );
         let view = Session::open(&golden.store, &golden.head).unwrap();
         assert!(!answered(&view, 0).unwrap());
         // A message with no call does, until a newer prompt arrives.
         append_answer(&mut golden, "44444444444444444444444444444444");
         let view = Session::open(&golden.store, &golden.head).unwrap();
         assert!(answered(&view, 0).unwrap());
-        append_text(&mut golden, "55555555555555555555555555555555", Role::User, "and more");
+        append_text(
+            &mut golden,
+            "55555555555555555555555555555555",
+            Role::User,
+            "and more",
+        );
         let view = Session::open(&golden.store, &golden.head).unwrap();
         assert!(!answered(&view, 0).unwrap());
         // An interruption after the prompt stops the turn; one before it does not.
@@ -4703,7 +4686,12 @@ mod tests {
         );
         let view = Session::open(&golden.store, &golden.head).unwrap();
         assert!(interrupted(&view, &turn).unwrap());
-        append_text(&mut golden, "77777777777777777777777777777777", Role::User, "go on");
+        append_text(
+            &mut golden,
+            "77777777777777777777777777777777",
+            Role::User,
+            "go on",
+        );
         let view = Session::open(&golden.store, &golden.head).unwrap();
         let later = Turn {
             request: golden.request.clone(),
@@ -5016,12 +5004,8 @@ mod tests {
                     },
                     None,
                 );
-                tool_complete_transition(
-                    record,
-                    &result_block("first", "done", false),
-                    Vec::new(),
-                )
-                .unwrap()
+                tool_complete_transition(record, &result_block("first", "done", false), Vec::new())
+                    .unwrap()
             });
             let store = ImportStore {
                 objects,
@@ -5029,12 +5013,9 @@ mod tests {
                 race,
                 lost_ack: false,
             };
-            let mut state = progress::State::from_store(
-                store,
-                "refs/conversations/session/head".into(),
-                head,
-            )
-            .unwrap();
+            let mut state =
+                progress::State::from_store(store, "refs/conversations/session/head".into(), head)
+                    .unwrap();
             close_unfinished(&mut state, &started).unwrap();
             state.reload().unwrap();
             let record = state.session().unwrap().tool("first").unwrap().unwrap();

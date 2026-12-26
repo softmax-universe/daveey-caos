@@ -1,9 +1,9 @@
 //! Read-only history tools over the existing Git store. They run IN-PROCESS
 //! against the session's own store (`execute` takes it directly).
 
+use serde_json::Value;
 use session_protocol::v3::git_store::HistoryQuery;
 use session_protocol::v3::{GitStore, ObjectStore, Oid};
-use serde_json::Value;
 
 use crate::tools::{builtin_tool, tree_tool_declaration, TreeTool};
 
