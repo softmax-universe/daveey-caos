@@ -71,6 +71,8 @@ in
     caos.runner.ticketPrefix = "daveey-caos/runner-ticket";
     caos.runner.token = true;
     caos.runner.nixSlots = lib.mkDefault 3;
+    # Of the disk's 500 (tofu/main.tf), so that container starts keep some.
+    caos.runner.nixDiskMegabytes = 300;
 
     assertions = [
       {

@@ -163,8 +163,12 @@ let
       "-e CAOS_RUNNER_REQUIRE=required-nix=true"
       "-e CAOS_RUNNER_SLOTS=${toString cfg.nixSlots}"
       "-e CAOS_DOCKER_NETWORK=caos-nix-net"
-    ];
+    ]
+    ++ lib.optional (cfg.nixDiskMegabytes != null) "-e CAOS_DOCKER_CGROUP_PARENT=${nixSlice}.slice";
   };
+
+  # systemd takes a dash in a slice's name for the slice above it.
+  nixSlice = "caosnix";
 
   service = name: script: {
     wantedBy = [ "multi-user.target" ];
@@ -228,6 +232,15 @@ in
         Concurrent nix jobs on this host, beside `slots`. A second runner takes them,
         with the persistent volumes that only nix jobs get, on this host's own disk.
         For a host that is not a nix runner alone (`require`, prod/nix).
+      '';
+    };
+    nixDiskMegabytes = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = ''
+        How many megabytes a second all nix jobs together may write to the disk, and
+        read from it. Every start of a container waits for the same disk, so without a
+        limit one job that fills it holds up all the others.
       '';
     };
     namePrefix = lib.mkOption {
@@ -309,6 +322,13 @@ in
         description = "caos nix runner: takes the jobs that carry required-nix=true";
       }
     );
+
+    systemd.slices.${nixSlice} = lib.mkIf (cfg.nixDiskMegabytes != null) {
+      sliceConfig = {
+        IOWriteBandwidthMax = "/var/lib/docker ${toString cfg.nixDiskMegabytes}M";
+        IOReadBandwidthMax = "/var/lib/docker ${toString cfg.nixDiskMegabytes}M";
+      };
+    };
 
     users.users.ssm-user.extraGroups = [ "docker" ];
   };
