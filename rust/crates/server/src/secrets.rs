@@ -248,7 +248,8 @@ impl Context {
 const MEMORY_CAP: usize = 1_000_000;
 
 /// A granted image's entries and the names granted, by scope. In front of a
-/// redis list per scope; a scope present here holds everything redis does.
+/// redis list per scope; a scope present here holds everything redis does, so
+/// only a successful read may put one here.
 type Record = (BTreeMap<String, String>, Vec<String>);
 static RECORDS: Mutex<Option<HashMap<String, Vec<Record>>>> = Mutex::new(None);
 
@@ -256,21 +257,23 @@ fn records_key(scope: &str) -> String {
     format!("caos:secrets:records:{}", blob_oid(scope.as_bytes()))
 }
 
-/// The records of `scope`, loading them from redis the first time.
-fn records(config: &Config, scope: &str) -> Vec<Record> {
+/// The records of `scope`, loading them from redis the first time. A failed
+/// read is an error (503, so the caller may retry), never an empty list.
+fn records(config: &Config, scope: &str) -> Result<Vec<Record>, HttpError> {
     if let Some(hit) = RECORDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|r| r.get(scope).cloned())
     {
-        return hit;
+        return Ok(hit);
     }
     let loaded: Vec<Record> = list_read(&config.redis_addr, &records_key(scope))
-        .unwrap_or_else(|e| {
-            eprintln!("secrets: reading the records of a scope: {e}");
-            Vec::new()
-        })
+        .map_err(|e| {
+            let message = format!("secrets: reading the records of a scope: {e}");
+            eprintln!("{message}");
+            HttpError::new(503, message)
+        })?
         .iter()
         .filter_map(|text| serde_json::from_str(text).ok())
         .collect();
@@ -279,24 +282,28 @@ fn records(config: &Config, scope: &str) -> Vec<Record> {
     if map.len() >= MEMORY_CAP {
         map.clear();
     }
-    map.entry(scope.to_string()).or_insert(loaded).clone()
+    Ok(map.entry(scope.to_string()).or_insert(loaded).clone())
 }
 
-fn record_grant(config: &Config, scope: &str, record: Record) {
-    if records(config, scope).iter().any(|(e, _)| *e == record.0) {
-        return;
+fn record_grant(config: &Config, scope: &str, record: Record) -> Result<(), HttpError> {
+    if records(config, scope)?.iter().any(|(e, _)| *e == record.0) {
+        return Ok(());
     }
     let text = serde_json::to_string(&record).expect("a record serializes");
-    RECORDS
+    // Only onto a scope still held: one made here, after another thread cleared
+    // the map, would hold this record alone.
+    if let Some(held) = RECORDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .entry(scope.to_string())
-        .or_default()
-        .push(record);
+        .as_mut()
+        .and_then(|r| r.get_mut(scope))
+    {
+        held.push(record);
+    }
     if let Err(e) = list_append_many(&config.redis_addr, &[(records_key(scope), text)]) {
         eprintln!("secrets: recording a grant: {e}");
     }
+    Ok(())
 }
 
 // ---- granting ---------------------------------------------------------------
@@ -338,6 +345,7 @@ pub(crate) fn evaluated(
     if existing.contains_key(caos_world::SECRET_HASH_ARG) {
         names.extend(
             records(config, &context.scope)
+                .map_err(|e| e.message().to_string())?
                 .into_iter()
                 .filter(|(recorded, _)| *recorded == existing)
                 .flat_map(|(_, names)| names),
@@ -362,7 +370,8 @@ pub(crate) fn evaluated(
     let marked = caos_eval::curry(host, &image, vec![entry])?.to_string();
     let entries =
         crate::compute::image_entries(config, &marked).map_err(|e| e.message().to_string())?;
-    record_grant(config, &context.scope, (entries, names.clone()));
+    record_grant(config, &context.scope, (entries, names.clone()))
+        .map_err(|e| e.message().to_string())?;
     eprintln!("secrets: granted {names:?} to {marked}");
     Ok(("tree".to_string(), marked))
 }
@@ -373,8 +382,8 @@ pub(crate) fn grant(
     config: &Config,
     context: &Context,
     arg_entries: &BTreeMap<String, String>,
-) -> Vec<(String, String)> {
-    let names = granted_names(config, context, arg_entries);
+) -> Result<Vec<(String, String)>, HttpError> {
+    let names = granted_names(config, context, arg_entries)?;
     let out: Vec<(String, String)> = context
         .stored
         .iter()
@@ -384,7 +393,7 @@ pub(crate) fn grant(
     for (name, _) in &out {
         eprintln!("secret {name}: granted to this job");
     }
-    out
+    Ok(out)
 }
 
 /// The names [`grant`] would inject, sorted.
@@ -392,19 +401,19 @@ pub(crate) fn granted_names(
     config: &Config,
     context: &Context,
     arg_entries: &BTreeMap<String, String>,
-) -> Vec<String> {
+) -> Result<Vec<String>, HttpError> {
     if context.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut names = HashSet::new();
-    for (entries, granted) in records(config, &context.scope) {
+    for (entries, granted) in records(config, &context.scope)? {
         if entries.iter().all(|(k, v)| arg_entries.get(k) == Some(v)) {
             names.extend(granted);
         }
     }
     let mut names: Vec<String> = names.into_iter().collect();
     names.sort();
-    names
+    Ok(names)
 }
 
 /// The tree of the session's head commit, or `None` with no head yet.
@@ -436,7 +445,77 @@ fn blob_oid(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::clients_of;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::{clients_of, granted_names, record_grant, records_key, Context, Record};
+    use crate::compute::list_append_many;
+    use crate::compute::native_identity_tests::{Fault, Faults, Fixture};
+    use crate::secret_store::Stored;
+
+    fn record(name: &str) -> Record {
+        let entries = BTreeMap::from([("base".to_string(), name.to_string())]);
+        (entries, vec![name.to_string()])
+    }
+
+    /// A redis holding one record, "stored", of the returned context's scope.
+    fn stored_grant(faults: Faults) -> (Fixture, Context) {
+        let fixture = Fixture::with_faults(faults);
+        // The records in memory are process-wide, so each test needs its own.
+        let scope = fixture.config.cache_namespace.clone();
+        let text = serde_json::to_string(&record("stored")).unwrap();
+        list_append_many(&fixture.config.redis_addr, &[(records_key(&scope), text)]).unwrap();
+        let secret = Stored {
+            name: "stored".into(),
+            entropy: String::new(),
+            value: String::new(),
+            readers: Vec::new(),
+            trees: Vec::new(),
+        };
+        let context = Context {
+            stored: Arc::new(vec![secret]),
+            scope,
+            ..Context::default()
+        };
+        (fixture, context)
+    }
+
+    /// The names a job carrying the entries of both records would get.
+    fn names(fixture: &Fixture, context: &Context, job: &str) -> Result<Vec<String>, u16> {
+        granted_names(&fixture.config, context, &record(job).0).map_err(|e| e.status())
+    }
+
+    #[test]
+    fn a_failed_read_of_the_records_is_an_error_and_is_not_remembered() {
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let (fixture, context) = stored_grant(|args| {
+            (args[0] == "LRANGE" && READS.fetch_add(1, Ordering::SeqCst) == 0)
+                .then_some(Fault::Fails)
+        });
+        assert_eq!(names(&fixture, &context, "stored"), Err(503));
+        assert_eq!(
+            names(&fixture, &context, "stored"),
+            Ok(vec!["stored".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_grant_recorded_after_a_failed_read_does_not_hide_the_stored_ones() {
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        let (fixture, context) = stored_grant(|args| {
+            (args[0] == "LRANGE" && READS.fetch_add(1, Ordering::SeqCst) < 2)
+                .then_some(Fault::Fails)
+        });
+        let grant = || record_grant(&fixture.config, &context.scope, record("new"));
+        assert_eq!(names(&fixture, &context, "stored"), Err(503));
+        // Its own read fails too: it reports that and holds nothing in memory.
+        assert_eq!(grant().map_err(|e| e.status()), Err(503));
+        grant().unwrap();
+        for job in ["stored", "new"] {
+            assert_eq!(names(&fixture, &context, job), Ok(vec![job.to_string()]));
+        }
+    }
 
     #[test]
     fn a_request_counts_against_its_secret_holding_keys_or_else_all_it_named() {

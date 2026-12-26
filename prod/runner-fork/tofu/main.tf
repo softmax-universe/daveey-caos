@@ -51,6 +51,12 @@ variable "runner_max" {
   default     = 3
 }
 
+variable "runner_coglets" {
+  description = "Whether the container runners run coglets too. They then take no nix jobs, and one is always there (README.md)."
+  type        = bool
+  default     = false
+}
+
 variable "runner_instance_type" {
   description = "8 slots each (prod/runner/configuration.nix), as in production."
   type        = string
@@ -213,14 +219,20 @@ data "aws_iam_policy_document" "ec2" {
 locals {
   kinds = {
     runner = {
-      secrets    = [for s in aws_secretsmanager_secret.runner_ticket : s.arn]
-      parameters = [aws_ssm_parameter.deployed_revision.arn, aws_ssm_parameter.core_revisions.arn]
-      tag        = "caos-leaving"
+      secrets = concat(
+        [for s in aws_secretsmanager_secret.runner_ticket : s.arn],
+        var.runner_coglets ? [for s in aws_secretsmanager_secret.coglet_runner : s.arn] : [],
+      )
+      parameters = concat(
+        [aws_ssm_parameter.deployed_revision.arn, aws_ssm_parameter.core_revisions.arn],
+        var.runner_coglets ? [aws_ssm_parameter.cogorad_release.arn] : [],
+      )
+      tags = concat(["caos-leaving"], var.runner_coglets ? ["caos-coglets"] : [])
     }
     coglet-runner = {
       secrets    = [for s in aws_secretsmanager_secret.coglet_runner : s.arn]
       parameters = [aws_ssm_parameter.deployed_revision.arn, aws_ssm_parameter.cogorad_release.arn]
-      tag        = "caos-coglets"
+      tags       = ["caos-coglets"]
     }
   }
 }
@@ -283,7 +295,7 @@ data "aws_iam_policy_document" "machine" {
     condition {
       test     = "ForAllValues:StringEquals"
       variable = "aws:TagKeys"
-      values   = [each.value.tag]
+      values   = each.value.tags
     }
     # A request to delete tags that names none would delete them all.
     condition {
@@ -385,7 +397,7 @@ locals {
   # Production's has no `caos-give-up`. With it a container runner that cannot join is not
   # paid for longer than an hour; while jobs wait, the alarm asks for another. A
   # coglet runner is replaced instead, because its group must have one.
-  boot = { for kind, role in { runner = "runner-fork", coglet-runner = "coglet-runner-fork" } : kind => <<-EOT
+  boot = { for kind, role in { runner = var.runner_coglets ? "runner-fork-coglets" : "runner-fork", coglet-runner = "coglet-runner-fork" } : kind => <<-EOT
     { config, modulesPath, pkgs, ... }:
     {
       imports = [ "$${modulesPath}/virtualisation/amazon-image.nix" ];
@@ -481,6 +493,11 @@ resource "aws_launch_template" "machine" {
     }
   }
 
+  # The CPU of each minute for the alarm below; without it EC2 reports every five.
+  monitoring {
+    enabled = each.key == "runner"
+  }
+
   # Containers are one hop further away, so they cannot use the machine's role.
   metadata_options {
     http_tokens                 = "required"
@@ -500,7 +517,7 @@ resource "aws_launch_template" "machine" {
 
 resource "aws_autoscaling_group" "runner" {
   name                = "daveey-caos-runner"
-  min_size            = var.runner_min
+  min_size            = var.runner_coglets ? min(max(1, var.runner_min), var.runner_max) : var.runner_min
   max_size            = var.runner_max
   vpc_zone_identifier = [data.aws_subnet.server.id]
 
@@ -568,6 +585,36 @@ resource "aws_cloudwatch_metric_alarm" "waiting_without_machine" {
   threshold           = 1
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_autoscaling_policy.more.arn]
+}
+
+# Heavy jobs fill the processor while slots are still free: then nothing waits, and the
+# alarms above stay quiet while every job gets slower.
+resource "aws_autoscaling_policy" "one_more" {
+  name                   = "cpu"
+  autoscaling_group_name = aws_autoscaling_group.runner.name
+  policy_type            = "StepScaling"
+  adjustment_type        = "ChangeInCapacity"
+  step_adjustment {
+    metric_interval_lower_bound = 0
+    scaling_adjustment          = 1
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "cpu" {
+  alarm_name        = "daveey-caos-runner-cpu"
+  alarm_description = "The container runners' processors are full."
+  namespace         = "AWS/EC2"
+  metric_name       = "CPUUtilization"
+  dimensions        = { AutoScalingGroupName = aws_autoscaling_group.runner.name }
+  statistic         = "Average"
+  # Early, because a new machine takes four minutes. Each minute has a value only with
+  # `monitoring` in the launch template.
+  period              = 60
+  evaluation_periods  = 2
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 65
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_autoscaling_policy.one_more.arn]
 }
 
 # The machines share a fixed set of runtimes out among them (prod/coglet-runner), so one

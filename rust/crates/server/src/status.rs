@@ -5,9 +5,10 @@
 //! which is the point: work runs once, so its record describes that run, and a
 //! later invocation that reuses the work reads the record the run left behind.
 //!
-//! **Nothing here may fail a run.** Every append is best-effort and warns on
-//! failure — the reliability principle ("die when unexpected things happen")
-//! is about the work, and a lost trace event is not a reason to lose the work.
+//! **Nothing here may fail or stall a run.** Every append is best-effort, is
+//! written by a thread of its own ([`writer`]) and warns on failure — the
+//! reliability principle ("die when unexpected things happen") is about the
+//! work, and a lost trace event is not a reason to lose the work.
 //!
 //! Three things follow from choosing a LIST over a rewritten blob:
 //!
@@ -28,9 +29,12 @@
 //! at the source instead: it is stored as a git object and the event carries
 //! only its hash.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -102,18 +106,145 @@ fn key(arg_tree: &str) -> String {
     format!("caos:trace:{arg_tree}")
 }
 
-/// Append one event, best-effort.
-fn record(config: &Config, arg_tree: &str, event: Event) {
-    let encoded = match serde_json::to_string(&event) {
-        Ok(encoded) => encoded,
-        Err(err) => {
-            eprintln!("warning: cannot encode trace event for {arg_tree}: {err}");
-            return;
-        }
-    };
-    if let Err(err) = crate::compute::list_append(&config.redis_addr, &key(arg_tree), &encoded) {
-        eprintln!("warning: cannot record trace event for {arg_tree}: {err}");
+/// Writer threads for one redis. A key always goes to the same one, so one
+/// ArgTree's events are written in the order they were recorded.
+const WRITERS: usize = 4;
+
+/// Events that can wait for one writer. A redis that has stopped answering fills
+/// this, and further events are then dropped with a warning.
+const QUEUED_EVENTS: usize = 4096;
+
+/// How long a reader waits for the events recorded before it asked.
+const CATCH_UP: Duration = Duration::from_secs(1);
+
+enum Queued {
+    Append {
+        key: String,
+        event: String,
+    },
+    /// Answered once everything queued before it has been written.
+    CaughtUp(SyncSender<()>),
+    /// Open the session `root` if it has no record ([`session_call`]).
+    Open {
+        root: String,
+        ts: u64,
+    },
+    /// End `parent`'s open phase and start `name` ([`phase`]).
+    Phase {
+        parent: String,
+        name: Option<String>,
+        ts: u64,
+    },
+}
+
+/// The queue of the thread that writes `key` to the redis at `addr`, started on
+/// first use.
+///
+/// Trace writes have threads of their own because they are optional work on
+/// paths that others wait on: a redis that never answers must not hold up the
+/// thread that dispatches a job or delivers its result (ENGINEERING.md,
+/// "Optional work stays off liveness paths").
+///
+/// A trace call that has to read a record first is queued here whole, for the
+/// same reason. It writes what it records itself ([`write_now`]): queued, those
+/// events would land behind ones recorded after the call.
+fn writer(addr: &str, key: &str) -> Option<SyncSender<Queued>> {
+    type Writers = Mutex<HashMap<(String, u64), SyncSender<Queued>>>;
+    static STARTED: OnceLock<Writers> = OnceLock::new();
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let slot = (addr.to_string(), hasher.finish() % WRITERS as u64);
+    let mut writers = STARTED
+        .get_or_init(Writers::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(queue) = writers.get(&slot) {
+        return Some(queue.clone());
     }
+    let (queue, queued) = mpsc::sync_channel(QUEUED_EVENTS);
+    let addr = addr.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("trace-writer".to_string())
+        .spawn(move || {
+            for next in queued {
+                match next {
+                    Queued::Append { key, event } => append(&addr, &key, &event),
+                    // A reader that gave up waiting is no error.
+                    Queued::CaughtUp(reader) => {
+                        let _ = reader.send(());
+                    }
+                    Queued::Open { root, ts } => open_session(&addr, &root, ts),
+                    Queued::Phase { parent, name, ts } => {
+                        change_phase(&addr, &parent, name.as_deref(), ts)
+                    }
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => {
+            writers.insert(slot, queue.clone());
+            Some(queue)
+        }
+        Err(err) => {
+            eprintln!("warning: cannot start a trace writer: {err}");
+            None
+        }
+    }
+}
+
+/// Wait, for at most [`CATCH_UP`], until what this process has recorded for
+/// `key` is written, so that a reader sees it.
+fn catch_up(addr: &str, key: &str) {
+    let Some(queue) = writer(addr, key) else {
+        return;
+    };
+    let (done, wait) = mpsc::sync_channel(1);
+    if queue.try_send(Queued::CaughtUp(done)).is_err() || wait.recv_timeout(CATCH_UP).is_err() {
+        eprintln!("warning: trace writes are behind, reading {key} without them");
+    }
+}
+
+/// Queue `next` on the writer of `arg_tree`, without waiting. A full queue
+/// drops it.
+fn enqueue(addr: &str, arg_tree: &str, next: Queued) {
+    let Some(queue) = writer(addr, &key(arg_tree)) else {
+        return;
+    };
+    if let Err(err) = queue.try_send(next) {
+        eprintln!("warning: dropping trace event for {arg_tree}: {err}");
+    }
+}
+
+fn encode(arg_tree: &str, event: &Event) -> Option<String> {
+    serde_json::to_string(event)
+        .map_err(|err| eprintln!("warning: cannot encode trace event for {arg_tree}: {err}"))
+        .ok()
+}
+
+/// Write one encoded event, waiting for redis: for writer threads only.
+fn append(addr: &str, key: &str, event: &str) {
+    if let Err(err) = crate::compute::list_append(addr, key, event) {
+        eprintln!("warning: cannot record trace event in {key}: {err}");
+    }
+}
+
+/// [`record`] for a writer thread: written before it returns.
+fn write_now(addr: &str, arg_tree: &str, event: Event) {
+    if let Some(encoded) = encode(arg_tree, &event) {
+        append(addr, &key(arg_tree), &encoded);
+    }
+}
+
+/// Append one event, best-effort, without waiting for redis.
+fn record(config: &Config, arg_tree: &str, event: Event) {
+    let Some(encoded) = encode(arg_tree, &event) else {
+        return;
+    };
+    let next = Queued::Append {
+        key: key(arg_tree),
+        event: encoded,
+    };
+    enqueue(&config.redis_addr, arg_tree, next);
 }
 
 /// What this node is called, for a node whose content does not say: a ticket
@@ -156,17 +287,22 @@ pub(crate) fn ended(config: &Config, arg_tree: &str, ok: bool) {
     record(config, arg_tree, event);
 }
 
+/// The `child` event for an edge to `child`.
+fn edge(via: &str, name: &str, child: &str) -> Event {
+    let mut event = Event::new("child");
+    event.name = Some(name.to_string());
+    event.arg_tree = Some(child.to_string());
+    event.via = Some(via.to_string());
+    event
+}
+
 /// This run dispatched `child` under `name`.
 ///
 /// The edge is recorded by the PARENT, which is why a cache-hit child is still
 /// reachable: the child writes nothing, but the parent names it, and the child's
 /// own (older) record supplies the times.
 pub(crate) fn child(config: &Config, arg_tree: &str, via: &str, name: &str, child: &str) {
-    let mut event = Event::new("child");
-    event.name = Some(name.to_string());
-    event.arg_tree = Some(child.to_string());
-    event.via = Some(via.to_string());
-    record(config, arg_tree, event);
+    record(config, arg_tree, edge(via, name, child));
 }
 
 /// A tool call joined the session `root`'s trace, as a child named `name`.
@@ -182,18 +318,35 @@ pub(crate) fn child(config: &Config, arg_tree: &str, via: &str, name: &str, chil
 /// so the display names the child by `name` (the call), not by its tool.
 pub(crate) fn session_call(config: &Config, root: &str, name: &str, call: &str) {
     static OPENED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    let opened = OPENED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
-    let first = opened
+    let mut opened = OPENED
+        .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(root.to_string());
-    if first && read(config, root).events.is_empty() {
-        // `started` as well: a node with only `requested` reads as a job
-        // parked for capacity, and `watch` would label the session `queue`.
-        requested(config, root);
-        started(config, root);
+        .unwrap_or_else(|p| p.into_inner());
+    // Queued under the lock, so that the edge of a concurrent call cannot get
+    // ahead of the opening.
+    if opened.insert(root.to_string()) {
+        let open = Queued::Open {
+            root: root.to_string(),
+            ts: now_us(),
+        };
+        enqueue(&config.redis_addr, root, open);
     }
+    drop(opened);
     child(config, root, "eval", name, call);
+}
+
+/// Open the session `root` unless it has a record. On its writer thread.
+fn open_session(addr: &str, root: &str, ts: u64) {
+    if !fetch(addr, root).events.is_empty() {
+        return;
+    }
+    // `started` as well: a node with only `requested` reads as a job parked for
+    // capacity, and `watch` would label the session `queue`.
+    for kind in ["requested", "started"] {
+        let mut event = Event::new(kind);
+        event.ts = ts;
+        write_now(addr, root, event);
+    }
 }
 
 /// `parent`'s worker says it is now doing `name` (`caos trace-phase`), or with
@@ -205,15 +358,36 @@ pub(crate) fn session_call(config: &Config, root: &str, name: &str, call: &str) 
 /// under it. Starting one ends the one before, so a worker marks only where
 /// each begins. One left open by a worker that died reads as in flight, like
 /// any record with a `started` and no `ended`.
+///
+/// The worker waits for this to return, so the work is queued ([`writer`]).
 pub(crate) fn phase(config: &Config, parent: &str, name: Option<&str>) {
-    for (via, _, open) in read(config, parent).children() {
-        if via == "phase" && !read(config, &open).done() {
-            ended(config, &open, true);
+    let next = Queued::Phase {
+        parent: parent.to_string(),
+        name: name.map(str::to_string),
+        ts: now_us(),
+    };
+    enqueue(&config.redis_addr, parent, next);
+}
+
+/// [`phase`], on `parent`'s writer thread, at the time `ts` it was called.
+///
+/// A phase's record is written only here, by its parent's writer, so this reads
+/// all of it without waiting for any other queue.
+fn change_phase(addr: &str, parent: &str, name: Option<&str>, ts: u64) {
+    let at = |mut event: Event| {
+        event.ts = ts;
+        event
+    };
+    for (via, _, open) in fetch(addr, parent).children() {
+        if via == "phase" && !fetch(addr, &open).done() {
+            let mut ended = at(Event::new("ended"));
+            ended.ok = Some(true);
+            write_now(addr, &open, ended);
         }
     }
     let Some(name) = name else { return };
     // Named by the parent, the phase and when: unique, and nothing reads it back.
-    let identity = format!("phase\u{0}{parent}\u{0}{name}\u{0}{}", now_us());
+    let identity = format!("phase\u{0}{parent}\u{0}{name}\u{0}{ts}");
     let id = gix::objs::compute_hash(
         gix::hash::Kind::Sha1,
         gix::objs::Kind::Blob,
@@ -221,9 +395,9 @@ pub(crate) fn phase(config: &Config, parent: &str, name: Option<&str>) {
     )
     .expect("sha1 of a short string")
     .to_string();
-    requested(config, &id);
-    started(config, &id);
-    child(config, parent, "phase", name, &id);
+    write_now(addr, &id, at(Event::new("requested")));
+    write_now(addr, &id, at(Event::new("started")));
+    write_now(addr, parent, at(edge("phase", name, &id)));
 }
 
 /// The promise this run left behind: its type, and the handler ArgTree that ran
@@ -344,9 +518,16 @@ impl Record {
     }
 }
 
-/// Read one ArgTree's record.
+/// Read one ArgTree's record. It waits for redis, so it is not for a liveness
+/// path.
 pub(crate) fn read(config: &Config, arg_tree: &str) -> Record {
-    let raw = match crate::compute::list_read(&config.redis_addr, &key(arg_tree)) {
+    catch_up(&config.redis_addr, &key(arg_tree));
+    fetch(&config.redis_addr, arg_tree)
+}
+
+/// The record as redis has it now.
+fn fetch(addr: &str, arg_tree: &str) -> Record {
+    let raw = match crate::compute::list_read(addr, &key(arg_tree)) {
         Ok(raw) => raw,
         Err(err) => {
             eprintln!("warning: cannot read trace record for {arg_tree}: {err}");

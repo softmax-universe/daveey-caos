@@ -6,12 +6,14 @@
 //! pruned value is gone.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use caos_world::secrets::{self as fmt, Reader};
 use ed25519_dalek::{Signature, VerifyingKey};
 
+use crate::compute::status_within;
 use crate::{Config, HttpError};
 
 /// One push at a time: the sequence check and the ref update are one step.
@@ -80,16 +82,39 @@ pub(crate) fn push_endpoint(
     let secrets = parse_body(&body).map_err(|e| HttpError::new(400, e))?;
 
     let dir = &config.secrets_git;
+    let tree = store(
+        dir,
+        &reader_key,
+        &verifying,
+        &signature,
+        sequence,
+        &secrets,
+        || prune(&mut prune_command(dir), PRUNE_TIMEOUT),
+    )?;
+    Ok(format!("{tree}\n").into_bytes())
+}
+
+/// The part of a push done under the lock: write the tree, check the signature
+/// and sequence, move the key's ref, prune. Returns the tree's oid.
+fn store(
+    dir: &str,
+    reader_key: &str,
+    verifying: &VerifyingKey,
+    signature: &Signature,
+    sequence: u64,
+    secrets: &[(fmt::Spec, String)],
+    mut prune: impl FnMut(),
+) -> Result<String, HttpError> {
     // Held across the write too: a prune must never see another push's
     // objects before its ref does.
     let _guard = PUSH.lock().unwrap_or_else(|e| e.into_inner());
-    let tree = write_tree(dir, &secrets).map_err(|e| HttpError::new(500, e))?;
-    let message = fmt::push_message(&reader_key, &tree, sequence);
-    let verified = verifying.verify_strict(&message, &signature).is_ok();
+    let tree = write_tree(dir, secrets).map_err(|e| HttpError::new(500, e))?;
+    let message = fmt::push_message(reader_key, &tree, sequence);
+    let verified = verifying.verify_strict(&message, signature).is_ok();
     if verified {
-        let last = last_sequence(dir, &reader_key).map_err(|e| HttpError::new(500, e))?;
+        let last = last_sequence(dir, reader_key).map_err(|e| HttpError::new(500, e))?;
         if sequence <= last {
-            prune(dir);
+            prune();
             return Err(HttpError::new(
                 409,
                 format!("sequence {sequence} is not after {last}: an old push cannot be replayed"),
@@ -100,16 +125,16 @@ pub(crate) fn push_endpoint(
             &["update-ref", &format!("refs/keys/{reader_key}"), &tree],
         )
         .map_err(|e| HttpError::new(500, e))?;
-        std::fs::write(sequence_dir(dir).join(&reader_key), format!("{sequence}\n"))
+        std::fs::write(sequence_dir(dir).join(reader_key), format!("{sequence}\n"))
             .map_err(|e| HttpError::new(500, format!("recording the sequence: {e}")))?;
     }
     // Always, so a refused push leaves nothing behind either.
-    prune(dir);
+    prune();
     if !verified {
         return Err(HttpError::new(403, "signature does not verify"));
     }
     eprintln!("secrets: {reader_key} now holds tree {tree}");
-    Ok(format!("{tree}\n").into_bytes())
+    Ok(tree)
 }
 
 /// A SecretReaderKey that holds secrets, and the tree it resolved to.
@@ -289,11 +314,33 @@ fn last_sequence(dir: &str, key: &str) -> Result<u64, String> {
     }
 }
 
-/// Drop every object no key's ref reaches. A failure only delays it to the
-/// next push, so it is logged rather than returned.
-fn prune(dir: &str) {
-    if let Err(e) = git(Some(dir), &["prune", "--expire=now"]) {
-        eprintln!("secrets: prune failed: {e}");
+/// `secrets.git` holds only a few small objects, so a prune still running after
+/// this long is taken to be hung.
+const PRUNE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Drops every object no key's ref reaches. It inherits stderr: a pipe nothing
+/// reads until it exits could fill and stall it.
+fn prune_command(dir: &str) -> Command {
+    let mut command = git_in(dir);
+    command
+        .args(["prune", "--expire=now"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
+/// Run a prune, killing and reaping it at `limit`, so none outlives the push
+/// lock its caller holds. A failure only delays it to the next push, so it is
+/// logged rather than returned.
+fn prune(command: &mut Command, limit: Duration) {
+    match status_within(command, limit) {
+        Ok(Some(status)) if status.success() => {}
+        Ok(Some(status)) => eprintln!("secrets: prune failed: {status}"),
+        Ok(None) => eprintln!(
+            "secrets: prune killed after {}s without finishing",
+            limit.as_secs()
+        ),
+        Err(e) => eprintln!("secrets: prune failed: {e}"),
     }
 }
 
@@ -379,7 +426,7 @@ mod tests {
             &["update-ref", &format!("refs/keys/{key}"), &second],
         )
         .unwrap();
-        prune(dir);
+        prune(&mut prune_command(dir), PRUNE_TIMEOUT);
         assert!(
             read_tree(dir, &first).is_err(),
             "the replaced tree must be gone"
@@ -420,6 +467,64 @@ mod tests {
         // A second boot against the repo that now exists.
         init(dir).unwrap();
         assert!(Path::new(dir).join("caos-sequence").is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    const SLEEPER_ENV: &str = "CAOS_TEST_PRUNE_SLEEPER";
+
+    /// Not a test by itself: the prune that never returns, below.
+    #[test]
+    fn sleeper() {
+        if std::env::var_os(SLEEPER_ENV).is_some() {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+    }
+
+    #[test]
+    fn a_prune_that_hangs_or_fails_does_not_block_pushes() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "caos-secret-prune-{}-{:?}",
+            std::process::id(),
+            std::time::Instant::now()
+        ));
+        let dir = tmp.join("secrets.git");
+        let dir = dir.to_str().unwrap();
+        init(dir).unwrap();
+        let signing = SigningKey::from_bytes(&[7; 32]);
+        let key = "a".repeat(64);
+        let secrets = [spec("gh", "")];
+        let tree = write_tree(dir, &secrets).unwrap();
+        let push = |sequence: u64, mut command: Command, limit: Duration| {
+            let signature = signing.sign(&fmt::push_message(&key, &tree, sequence));
+            store(
+                dir,
+                &key,
+                &signing.verifying_key(),
+                &signature,
+                sequence,
+                &secrets,
+                || prune(&mut command, limit),
+            )
+            .ok()
+        };
+
+        let mut hung = Command::new(std::env::current_exe().unwrap());
+        hung.args(["--exact", "secret_store::tests::sleeper"])
+            .env(SLEEPER_ENV, "1");
+        let started = std::time::Instant::now();
+        assert_eq!(push(1, hung, Duration::from_secs(1)), Some(tree.clone()));
+        let elapsed = started.elapsed();
+        // At least the limit, or the sleeper never ran.
+        assert!(elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(60));
+
+        let failing = prune_command(tmp.join("absent").to_str().unwrap());
+        assert_eq!(push(2, failing, PRUNE_TIMEOUT), Some(tree.clone()));
+        assert_eq!(
+            push(3, prune_command(dir), PRUNE_TIMEOUT),
+            Some(tree.clone())
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

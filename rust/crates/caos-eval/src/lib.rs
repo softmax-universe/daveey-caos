@@ -62,6 +62,14 @@
 //! token parses through [`parse_arg`], the one arg-type vocabulary this crate
 //! owns and the client shares.
 
+// A new variant of a closed enum must be handled where it is matched
+// (ENGINEERING.md, "Enforcement layers"). These lints do not reach every match;
+// see "Gaps" there.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+
 use std::collections::HashMap;
 
 use gix::objs::tree::{Entry, EntryKind, EntryMode};
@@ -1157,7 +1165,7 @@ pub fn lookup_in_tree(
         current = match e.mode.kind() {
             EntryKind::Tree => e.oid.to_string(),
             EntryKind::Commit => commit_tree(host, &e.oid.to_string())?,
-            _ => return Ok(None),
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => return Ok(None),
         };
     }
     unreachable!("loop returns on the last component")
@@ -1355,7 +1363,7 @@ pub fn kind_of_mode(mode: EntryMode) -> &'static str {
     match mode.kind() {
         EntryKind::Tree => "tree",
         EntryKind::Commit => "commit",
-        _ => "blob",
+        EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => "blob",
     }
 }
 

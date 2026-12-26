@@ -1,0 +1,20 @@
+# rules/mac-app: build one macOS app (arm64) from a directory of Swift sources,
+# on Linux (build.sh says how). A script on images/swift, with the default SDK
+# bound. From another repository:
+#
+#   run --base:@@=github:softmax-universe/daveey-caos?rev=<sha>&dir=apple/rules/mac-app --src:@=Sources/MyApp --name=MyApp
+#
+# A curried argument cannot be bound again, so another SDK is another rule:
+# a directory with this expression, `sdk` pointed at another sdks/ entry, and
+# `worker1` at this build.sh through DEPS.
+HELP=<<END
+Build one macOS app bundle (arm64) from a directory of Swift sources, cross-compiled on Linux against the macOS 26.5 SDK with Swift 6.3.2. The entry point must be an `@main` type: the sources are parsed as a library. Returns a tree holding <name>.app, ad-hoc signed by the linker, which runs on your own Mac. A compile error fails the run, with the compiler's errors. Send the result to a Mac with caos' sendme-export, which sends a tree as a tar so the executable keeps its mode.
+@param src A tree of .swift files, searched recursively.
+@param {string} name The app's name: its module, its executable and <name>.app. A Swift identifier.
+@param {string} [bundle-id] CFBundleIdentifier (default dev.caos.<name>).
+@param {string} [min-macos] The minimum macOS version (default 15.0).
+@param {string} [version] The app's version (default 1.0).
+@param [info-plist] A whole Info.plist to use in place of the generated one; it must name the executable <name>.
+@param [resources] A tree copied into Contents/Resources.
+END
+curry --base:@=DEEP-DEPS/swift --worker1:@=build.sh --sdk:@=DEEP-DEPS/sdk --help=$HELP

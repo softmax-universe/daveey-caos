@@ -84,18 +84,27 @@ deleting diagnostics that people rely on.
 
 Nothing enforces these today. Reviewers check them by hand.
 
-- **CI.** `release.yml` runs the suite only in `softmax-universe/caos`, and
-  `caos-iroh.yml` only checks the `caos-iroh` crate, on changes under `rust/`
-  or to the workflow. In any other copy of this repository, run
-  `caos-std/caos-test` with `only` as [AGENTS.md](AGENTS.md#running-the-tests)
-  says, and report in the PR what ran and what did not.
+- **CI.** `release.yml` runs the suite only in `softmax-universe/caos`.
+  `test.yml` runs on every pull request but covers only what needs no stack
+  ([AGENTS.md](AGENTS.md#before-committing) lists it). In any other copy of this
+  repository, run `caos-std/caos-test` with `only` as
+  [AGENTS.md](AGENTS.md#running-the-tests) says, and report in the PR what ran
+  and what did not.
 - **Outcome types.** No check finds an operation that folds outcomes into a
   `bool`, `None`/`nil`, empty value or timeout.
-- **Catch-all arms.** No lint rejects `_ =>` or Swift's `default` over a closed
-  type.
-- **Go and Swift.** The suite does not run `go vet`, and neither the suite nor
-  CI runs the Swift tests in `apps/macos-runner`.
+- **Catch-all arms.** In the `session-protocol`, `caos-eval`, `caos-world` and
+  `git-locator` crates, Clippy rejects a catch-all arm only where the matched
+  value is itself an enum other than `Option` or `Result`. It does not check
+  enums inside a tuple, `Option` or other wrapper, or `matches!`. Other Rust
+  crates and Swift's `default` are unchecked.
+- **Go and Swift.** `tests/go-vet` runs `go vet` over `std/go/prelude` and the
+  Go workers under `std/`; `test.yml` also vets the Go modules under `prod/`,
+  `integrations/delta/connector` and the single-file Go scripts (not
+  `tests/go-build/multi`). Neither the suite nor CI runs the Swift tests in
+  `apps/macos-runner`.
 - **Ownership and change kinds.** No check covers the ownership rules or a PR's
   declared kind.
-- **Fault injection.** There is no list of liveness paths, and existing optional
-  work has not been audited against the rule above.
+- **Fault injection.** [design/liveness-paths.md](design/liveness-paths.md)
+  lists the liveness paths of `rust/crates/server` and audits the optional work
+  on them. Most of that work has no test that injects either fault, nothing
+  checks that the list is current, and other code is not listed.

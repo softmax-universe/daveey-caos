@@ -37,9 +37,11 @@ SYSTEM="You are a coding agent operating on a git source_tree."
 PROMPT="write child-output.txt with the delegated result"
 LLM_TEST_USERNAME=Alice
 CHILD_SYSTEM='You are a focused subagent'
+# No rule answers a child given this prompt, so its model request fails.
+FAIL_PROMPT='fail on purpose'
 # `model` is the scripted model's template (worker-common.sh, `scripted_model`),
 # which the first spawn call passes, renamed, as `model-request`.
-LLM_TEST_CARRY="child inherited model"
+LLM_TEST_CARRY="child inherited model failed failed_head"
 llm_test_setup
 
 # mcp_run <base> <call> <tool path> <arguments json>: the request the MCP
@@ -108,10 +110,10 @@ mkdir -p /tmp/stub
 # requests the model recorded (the model's name, and the parent's system prompt).
 rule 01-child-reports \
   '{"content":[{"text":"child done","type":"text"}],"stop_reason":"end_turn"}' \
-  "$CHILD_SYSTEM" '"tool_use_id":"toolu_child_write"'
+  "$CHILD_SYSTEM" '"tool_use_id":"toolu_child_write"' "!$FAIL_PROMPT"
 rule 02-child-writes \
   '{"content":[{"id":"toolu_child_write","input":{"content":"written by child\n","file-path":"main/child-output.txt"},"name":"write","type":"tool_use"}],"stop_reason":"tool_use"}' \
-  "$CHILD_SYSTEM"
+  "$CHILD_SYSTEM" "!$FAIL_PROMPT"
 scripted_model llm-subagent-mcp /tmp/stub
 
 new_llm_session llm-subagent-mcp scripted "$ws" "$SYSTEM"
@@ -156,6 +158,8 @@ resume_call toolu_wait complete
   || fail "wait names the wrong child: $(cat /tmp/toolu_wait.observation)"
 [ "$(jq -r '.status' /tmp/toolu_wait.observation)" = completed ] \
   || fail "wait did not report the child completed: $(cat /tmp/toolu_wait.observation)"
+jq -e 'has("content") | not' /tmp/toolu_wait.observation >/dev/null \
+  || fail "the wait answer is hidden behind a content field: $(cat /tmp/toolu_wait.observation)"
 
 stage "the child ran as a session of its own and answered its model"
 model_requests /tmp/stub
@@ -225,6 +229,36 @@ inheriting=$(jq -s --arg parent "$SYSTEM" --arg own "$CHILD_SYSTEM" \
   '[.[] | select(.model == "test-model" and (.system | contains($parent)) and (.system | contains($own)))] | length' \
   /tmp/stub/request-*.json) || fail "reading the model's recorded requests"
 [ "$inheriting" -ge 1 ] || fail "no round asked for the parent's model with the parent's system prompt and the child's"
+
+stage "a child whose model request fails"
+run_then "$(mcp_run "$(mcp_step)" toolu_spawn_fail main/tools/agent-spawn \
+  "$(jq -cn --arg prompt "$FAIL_PROMPT" '{prompt:$prompt}')")" failing
+;;
+
+failing)
+resume_call toolu_spawn_fail complete
+failed=$(jq -r '.child // empty' /tmp/toolu_spawn_fail.observation)
+[ -n "$failed" ] || fail "no failing child: $(cat /tmp/toolu_spawn_fail.observation)"
+run_then "$(mcp_run "$(mcp_step)" toolu_wait_fail main/tools/agent-wait \
+  "$(jq -cn --arg child "$failed" '{child:$child}')")" failed-waited
+;;
+
+failed-waited)
+resume_call toolu_wait_fail complete
+jq -e '.status == "failed" and (has("content") | not)' /tmp/toolu_wait_fail.observation >/dev/null \
+  || fail "wait did not report the child failed: $(cat /tmp/toolu_wait_fail.observation)"
+failed_head=$(jq -r '.terminal_head' /tmp/toolu_wait_fail.observation)
+assert_oid "$failed_head" "failed child terminal head"
+# The child has certainly reported by now.
+run_then "$(mcp_run "$(mcp_step)" toolu_wait_fail_again main/tools/agent-wait \
+  "$(jq -cn --arg child "$failed" '{child:$child}')")" failed-waited-again
+;;
+
+failed-waited-again)
+resume_call toolu_wait_fail_again complete
+jq -e --arg head "$failed_head" '.status == "failed" and .terminal_head == $head' \
+  /tmp/toolu_wait_fail_again.observation >/dev/null \
+  || fail "a second wait on a failed child: $(cat /tmp/toolu_wait_fail_again.observation)"
 assert_spine "$head"
 pass llm-subagent-mcp
 ;;

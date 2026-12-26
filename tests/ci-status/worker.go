@@ -22,12 +22,21 @@ type testCase struct {
 	answer string
 	failed bool
 	says   []string
+	not    []string
 }
 
+// results is GitHub's answer with both lists complete.
 func results(runs, statuses string) string {
-	return `[{"op":"api","ok":true,"status":200,"body":{"total_count":1,"check_runs":[` + runs + `]}},` +
-		`{"op":"api","ok":true,"status":200,"body":{"sha":"0123456789abcdef0123","statuses":[` + statuses + `]}}]`
+	return totals(strings.Count(runs, `"name":`), runs, strings.Count(statuses, `"context":`), statuses)
 }
+
+// totals is an answer whose total_counts are given apart from the lists.
+func totals(runTotal int, runs string, statusTotal int, statuses string) string {
+	return `[{"op":"api","ok":true,"status":200,"body":{"total_count":` + strconv.Itoa(runTotal) + `,"check_runs":[` + runs + `]}},` +
+		`{"op":"api","ok":true,"status":200,"body":{"sha":"0123456789abcdef0123","total_count":` + strconv.Itoa(statusTotal) + `,"statuses":[` + statuses + `]}}]`
+}
+
+const passed = `{"name":"build","status":"completed","conclusion":"success"}`
 
 var cases = []testCase{
 	{
@@ -49,6 +58,29 @@ var cases = []testCase{
 		name:   "no checks",
 		answer: results(``, ``),
 		says:   []string{"checks: no checks"},
+	},
+	{
+		name:   "cut-off check runs are not a pass",
+		answer: totals(101, passed, 0, ``),
+		says:   []string{"checks: INCOMPLETE, not a pass: GitHub returned 1 of 101 check runs\n"},
+		not:    []string{"passing"},
+	},
+	{
+		name:   "cut-off commit statuses are not a pass",
+		answer: totals(1, passed, 31, `{"context":"ci/x","state":"success"}`),
+		says:   []string{"checks: INCOMPLETE, not a pass: GitHub returned 1 of 31 commit statuses\n"},
+		not:    []string{"passing"},
+	},
+	{
+		name:   "an empty cut-off list is not no checks",
+		answer: totals(1, ``, 0, ``),
+		says:   []string{"checks: INCOMPLETE, not a pass: GitHub returned 0 of 1 check runs\n"},
+		not:    []string{"no checks", "passing"},
+	},
+	{
+		name:   "a failure in a cut-off list is still failing",
+		answer: totals(2, `{"name":"test","status":"completed","conclusion":"failure"}`, 0, ``),
+		says:   []string{"checks: FAILING: test; incomplete: GitHub returned 1 of 2 check runs\n"},
 	},
 	{
 		name:   "GitHub refused",
@@ -85,6 +117,9 @@ func check(i int) {
 	w.True(failed == c.failed, "case %q: failed is %v: %s", c.name, failed, out)
 	for _, s := range c.says {
 		w.True(strings.Contains(out, s), "case %q does not say %q:\n%s", c.name, s, out)
+	}
+	for _, s := range c.not {
+		w.True(!strings.Contains(out, s), "case %q says %q:\n%s", c.name, s, out)
 	}
 	fmt.Fprintf(os.Stderr, "  ok: %s\n", strings.SplitN(out, "\n", 2)[0])
 }

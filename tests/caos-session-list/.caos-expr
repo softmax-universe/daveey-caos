@@ -1,0 +1,9 @@
+# tests/caos-session-list, as an ENTRY: evaluating this directory yields the
+# test's ARG TREE, which dev/run-test then runs.
+#
+# A WORKER TEST: std/caos-session-list is the subject. The sessions it lists are
+# commits minted with `caos put-commit` and refs set over receive-pack, so no
+# client is needed.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image:@=DEEP-DEPS/go-runtime --worker=$BUILT
+curry --base=$IMAGE --list:@=DEEP-DEPS/caos-session-list

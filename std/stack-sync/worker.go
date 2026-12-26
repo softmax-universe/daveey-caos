@@ -81,17 +81,17 @@ type Layer struct {
 
 // State is what one stage hands the next.
 type State struct {
-	Repository   string   `json:"repository"`
-	Trunk        string   `json:"trunk"`
-	Owner        string   `json:"owner"`
-	Repo         string   `json:"repo"`
-	Base         string   `json:"base"`
-	TrunkHead    string   `json:"trunk_head"`
-	Layers       []Layer  `json:"layers"`
-	Notes        []string `json:"notes"` // per layer, what reading the remote found
-	Checked      []int    `json:"checked"` // the layers whose closed PRs the import batch lists, in op order
-	Imports      int      `json:"imports"`
-	DryRun       bool     `json:"dry_run"`
+	Repository string   `json:"repository"`
+	Trunk      string   `json:"trunk"`
+	Owner      string   `json:"owner"`
+	Repo       string   `json:"repo"`
+	Base       string   `json:"base"`
+	TrunkHead  string   `json:"trunk_head"`
+	Layers     []Layer  `json:"layers"`
+	Notes      []string `json:"notes"`   // per layer, what reading the remote found
+	Checked    []int    `json:"checked"` // the layers whose closed PRs the import batch lists, in op order
+	Imports    int      `json:"imports"`
+	DryRun     bool     `json:"dry_run"`
 }
 
 func header(s *State) string {

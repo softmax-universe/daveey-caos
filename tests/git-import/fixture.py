@@ -18,6 +18,7 @@ import shlex
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,22 @@ def wait_for(predicate):
             return
         time.sleep(0.05)
     raise AssertionError("timed out")
+
+
+def config_and_hooks(repo):
+    """Name, mode and content of `config` and of everything under `hooks/`."""
+    hooks = repo / "hooks"
+    entries = {}
+    for path in [repo / "config", hooks, *sorted(hooks.rglob("*"))]:
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            content = os.readlink(path)
+        elif stat.S_ISREG(mode):
+            content = path.read_bytes()
+        else:
+            content = None
+        entries[str(path.relative_to(repo))] = (mode, content)
+    return entries
 
 
 def main():
@@ -193,8 +210,8 @@ def main():
             if hard != resource.RLIM_INFINITY:
                 soft = min(soft, hard)
             resource.setrlimit(resource.RLIMIT_STACK, (soft, hard))
-        def start():
-            process = subprocess.Popen([binary], env=dict(os.environ, PATH=str(git_bin) + os.pathsep + os.environ["PATH"], SERVER_ADDR=f"127.0.0.1:{port}", CAOS_GIT_DIR=str(odb), GIT_SSL_CAINFO=str(cert)), stdout=log, stderr=log, start_new_session=True, preexec_fn=default_stack)
+        def start(git_dir=odb):
+            process = subprocess.Popen([binary], env=dict(os.environ, PATH=str(git_bin) + os.pathsep + os.environ["PATH"], SERVER_ADDR=f"127.0.0.1:{port}", CAOS_GIT_DIR=str(git_dir), GIT_SSL_CAINFO=str(cert)), stdout=log, stderr=log, start_new_session=True, preexec_fn=default_stack)
             def ready():
                 if process.poll() is not None:
                     raise AssertionError((root / "server.log").read_text())
@@ -261,6 +278,25 @@ def main():
                     raw = response.read()
                 assert hashlib.sha1(raw).hexdigest() == oid
         try:
+            # Servers of different builds share one repository, so starting on
+            # one that exists must write neither its config nor its hooks.
+            existing = root / "existing.git"
+            run("git", "init", "--bare", "-q", str(existing))
+            for key, value in [("caos.custom", "kept"), ("gc.auto", "17"), ("receive.unpackLimit", "1")]:
+                run("git", "--git-dir", str(existing), "config", key, value)
+            (existing / "hooks").mkdir(exist_ok=True)
+            existing_hook = existing / "hooks/pre-receive"
+            existing_hook.write_text("#!/bin/sh\nexit 0\n")
+            existing_hook.chmod(0o750)
+            stored = run("git", "--git-dir", str(existing), "hash-object", "-w", "--stdin", input=b"stored\n")
+            before = config_and_hooks(existing)
+            server = start(existing)
+            assert object_request(stored) == b"blob 7\0stored\n"
+            stop(server); server = None
+            after = config_and_hooks(existing)
+            changed = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
+            assert not changed, f"server start-up changed an existing repository: {changed}"
+
             server = start()
             # Warm the live ODB before fetching a newly packed closure.
             try:

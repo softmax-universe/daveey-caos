@@ -1,0 +1,5 @@
+# The demo app, built by rules/mac-app. Evaluating this directory IS the build:
+# eval-path gives the hash of a tree holding HelloSwiftUI.app, ready for caos'
+# sendme-export. A repository of your own names the rule by locator instead
+# of DEPS (README.md).
+run --base:@=DEEP-DEPS/mac-app --src:@=HelloSwiftUI --name=HelloSwiftUI --bundle-id=dev.caos.demo.HelloSwiftUI

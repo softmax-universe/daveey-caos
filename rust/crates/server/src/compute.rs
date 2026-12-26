@@ -25,11 +25,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -46,7 +46,10 @@ const REGISTRY_REPO: &str = "caos";
 
 #[cfg(test)]
 #[path = "native_identity_tests.rs"]
-mod native_identity_tests;
+pub(crate) mod native_identity_tests;
+#[cfg(test)]
+#[path = "redis_liveness_tests.rs"]
+mod redis_liveness_tests;
 
 /// Prefix marking the `image` parameter as an ordinary docker reference rather
 /// than one of our git images (the default).
@@ -279,7 +282,7 @@ fn evaluate(
     };
     let id = store_git_blob(config, identity.as_bytes()).map_err(|e| HttpError::new(500, e))?;
     let key = result_key(config, &id.to_string());
-    if let Ok(Some(result)) = cache_get(&config.redis_addr, &key) {
+    if let Some(result) = cache_get_logged(&config.redis_addr, &key) {
         return Ok(result);
     }
     let began = Instant::now();
@@ -310,7 +313,7 @@ fn evaluate(
     };
     EVAL_SECONDS.observe(secrets.probe(), began.elapsed());
     let result = result?;
-    let _ = cache_set(&config.redis_addr, &key, &result);
+    cache_set_logged(&config.redis_addr, &key, &result);
     Ok(result)
 }
 
@@ -552,7 +555,8 @@ fn form_bundle(
     };
     let salt = json["salt"].as_str().unwrap_or("");
     let arg_tree = form_arg_tree(config, &image, call, salt)?;
-    let granted = crate::secrets::granted_names(config, secrets, &args_entries(config, &arg_tree)?);
+    let granted =
+        crate::secrets::granted_names(config, secrets, &args_entries(config, &arg_tree)?)?;
     Ok((arg_tree, granted.join(" ")))
 }
 
@@ -645,9 +649,7 @@ fn run_with(
                     if std::env::var("CAOS_IMAGE_RESOLVE").as_deref() == Ok("none") {
                         return None;
                     }
-                    cache_get(&config.redis_addr, key)
-                        .ok()
-                        .flatten()
+                    cache_get_logged(&config.redis_addr, key)
                         .map(|digest| image_ref(config, &digest))
                 })
             })
@@ -1057,7 +1059,7 @@ fn run_dispatch_inner(
         // out of band in the job payload — never in the ArgTree, so never in the
         // cache key — and the container runner drops them at `/secret/<name>`.
         // Read from `arg_entries` before dispatch takes ownership of it.
-        let granted = crate::secrets::grant(config, secrets, &arg_entries);
+        let granted = crate::secrets::grant(config, secrets, &arg_entries).map_err(fail)?;
         crate::runner::dispatch(
             arg_tree,
             arg_entries,
@@ -2751,14 +2753,14 @@ fn key_lock(key: &str) -> std::sync::Arc<Mutex<()>> {
 /// not enough.
 fn convert_git_image(config: &Config, git_hash: &str) -> Result<String, String> {
     let image_key = format!("caos:image:{git_hash}");
-    if let Ok(Some(manifest_digest)) = cache_get(&config.redis_addr, &image_key) {
+    if let Some(manifest_digest) = cache_get_logged(&config.redis_addr, &image_key) {
         eprintln!("image cache hit: {git_hash} -> {manifest_digest}");
         return Ok(image_ref(config, &manifest_digest));
     }
     let lock = key_lock(&image_key);
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
     // RE-READ under the lock: while we waited, the winner finished and cached.
-    if let Ok(Some(manifest_digest)) = cache_get(&config.redis_addr, &image_key) {
+    if let Some(manifest_digest) = cache_get_logged(&config.redis_addr, &image_key) {
         eprintln!("image cache hit (after wait): {git_hash} -> {manifest_digest}");
         return Ok(image_ref(config, &manifest_digest));
     }
@@ -2830,7 +2832,7 @@ fn convert_git_image(config: &Config, git_hash: &str) -> Result<String, String> 
     let manifest_digest = format!("sha256:{}", sha256_hex(&manifest_bytes));
     push_manifest(config, &manifest_digest, &manifest_bytes)?;
 
-    let _ = cache_set(&config.redis_addr, &image_key, &manifest_digest);
+    cache_set_logged(&config.redis_addr, &image_key, &manifest_digest);
     eprintln!("converted image {git_hash} -> {manifest_digest}");
     Ok(image_ref(config, &manifest_digest))
 }
@@ -2841,6 +2843,44 @@ fn image_ref(config: &Config, manifest_digest: &str) -> String {
         "{}/{REGISTRY_REPO}@{manifest_digest}",
         config.registry_pull_host.trim_end_matches('/')
     )
+}
+
+/// Deadlines for the registry I/O done under a [`key_lock`]: without one, a
+/// registry that never answers holds the lock, and every later job that needs
+/// that image or layer, forever. minreq's timeout covers the whole exchange
+/// (connect, send, and reading the response), so a blob upload is allowed more
+/// for each MiB it carries. Tests shorten the fixed part.
+const REGISTRY_TIMEOUT_SECS: u64 = if cfg!(test) { 1 } else { 300 };
+
+/// A base pull has no size known up front and can be several GB, so this limit
+/// is only there to end a copy that will never finish.
+const SKOPEO_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The deadline for uploading `len` bytes: the fixed allowance, plus a second
+/// for every MiB.
+fn upload_timeout_secs(len: usize) -> u64 {
+    REGISTRY_TIMEOUT_SECS + (len >> 20) as u64
+}
+
+/// Run `command` to completion, or kill it and return `None` once it has run
+/// for `limit`.
+pub(crate) fn status_within(
+    command: &mut Command,
+    limit: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Copy a base image (`base_ref`, a bare docker reference) from its source
@@ -2867,13 +2907,21 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // registry from an earlier convert — the tag is deterministic per ref, so a
     // resolvable manifest means the blobs are present. This makes the stock base a
     // once-per-registry cost, not once-per-convert.
-    let cached = minreq::get(&man_url)
+    let cached = match minreq::get(&man_url)
         .with_header("Accept", accept)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
-        .map(|r| (200..300).contains(&r.status_code))
-        .unwrap_or(false);
+    {
+        Ok(r) => (200..300).contains(&r.status_code),
+        // A silent registry fails here rather than after a pull into it.
+        Err(minreq::Error::IoError(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(format!("GET {man_url}: {e}"));
+        }
+        Err(_) => false,
+    };
     if !cached {
-        let status = Command::new("skopeo")
+        let mut skopeo = Command::new("skopeo");
+        skopeo
             .args([
                 "--insecure-policy",
                 "copy",
@@ -2891,9 +2939,15 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
             // The slim server image runs as uid 0 with no /etc/passwd entry, so
             // skopeo can't resolve $HOME (it wants one for its auth/config dirs).
             // Point it at a writable dir so the anonymous pull works.
-            .env("HOME", "/tmp")
-            .status()
-            .map_err(|e| format!("skopeo copy {base_ref}: {e}"))?;
+            .env("HOME", "/tmp");
+        let status = status_within(&mut skopeo, SKOPEO_TIMEOUT)
+            .map_err(|e| format!("skopeo copy {base_ref}: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "skopeo copy {base_ref} -> {dest} timed out after {}s",
+                    SKOPEO_TIMEOUT.as_secs()
+                )
+            })?;
         if !status.success() {
             return Err(format!(
                 "skopeo copy {base_ref} -> {dest} failed ({status})"
@@ -2905,6 +2959,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // types/digests/sizes.
     let resp = minreq::get(&man_url)
         .with_header("Accept", accept)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
         .map_err(|e| format!("GET {man_url}: {e}"))?;
     if !(200..300).contains(&resp.status_code) {
@@ -2936,6 +2991,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     // Read the base config blob for its uncompressed diff_ids.
     let cfg_url = format!("{push}/v2/{REGISTRY_REPO}/blobs/{config_digest}");
     let resp = minreq::get(&cfg_url)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
         .map_err(|e| format!("GET {cfg_url}: {e}"))?;
     if !(200..300).contains(&resp.status_code) {
@@ -2967,7 +3023,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
 /// in Redis so an unchanged layer is never re-tarred or re-pushed.
 fn ensure_layer(config: &Config, layer_oid: &str) -> Result<(String, u64), String> {
     let key = format!("caos:layer:{layer_oid}");
-    if let Ok(Some(value)) = cache_get(&config.redis_addr, &key) {
+    if let Some(value) = cache_get_logged(&config.redis_addr, &key) {
         if let Some((digest, size)) = value.split_once(' ') {
             if let Ok(size) = size.parse::<u64>() {
                 eprintln!("layer cache hit: {layer_oid} -> {digest}");
@@ -2981,7 +3037,7 @@ fn ensure_layer(config: &Config, layer_oid: &str) -> Result<(String, u64), Strin
     // layer on disk at once as well as N pushes.
     let lock = key_lock(&key);
     let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(Some(value)) = cache_get(&config.redis_addr, &key) {
+    if let Some(value) = cache_get_logged(&config.redis_addr, &key) {
         if let Some((digest, size)) = value.split_once(' ') {
             if let Ok(size) = size.parse::<u64>() {
                 eprintln!("layer cache hit (after wait): {layer_oid} -> {digest}");
@@ -2993,7 +3049,7 @@ fn ensure_layer(config: &Config, layer_oid: &str) -> Result<(String, u64), Strin
     let digest = format!("sha256:{}", sha256_hex(&tar));
     let size = tar.len() as u64;
     push_blob(config, &digest, &tar)?;
-    let _ = cache_set(&config.redis_addr, &key, &format!("{digest} {size}"));
+    cache_set_logged(&config.redis_addr, &key, &format!("{digest} {size}"));
     eprintln!("converted layer {layer_oid} -> {digest} ({size} bytes)");
     Ok((digest, size))
 }
@@ -3009,7 +3065,9 @@ fn build_layer_tar(config: &Config, tree_hash: &str) -> Result<Vec<u8>, String> 
         apply_layer_metadata(&dir)?;
         tar_dir(&dir)
     })();
-    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        eprintln!("warning: cannot remove {}: {e}", dir.display());
+    }
     result
 }
 
@@ -3193,6 +3251,7 @@ fn push_blob(config: &Config, digest: &str, data: &[u8]) -> Result<(), String> {
     let base = config.registry_push_url.trim_end_matches('/');
     let start = format!("{base}/v2/{REGISTRY_REPO}/blobs/uploads/");
     let response = minreq::post(&start)
+        .with_timeout(REGISTRY_TIMEOUT_SECS)
         .send()
         .map_err(|e| format!("POST {start}: {e}"))?;
     if response.status_code != 202 {
@@ -3216,6 +3275,7 @@ fn push_blob(config: &Config, digest: &str, data: &[u8]) -> Result<(), String> {
     let response = minreq::put(&put)
         .with_header("Content-Type", "application/octet-stream")
         .with_body(data.to_vec())
+        .with_timeout(upload_timeout_secs(data.len()))
         .send()
         .map_err(|e| format!("PUT {put}: {e}"))?;
     if !(200..300).contains(&response.status_code) {
@@ -3236,6 +3296,7 @@ fn push_manifest(config: &Config, digest: &str, data: &[u8]) -> Result<(), Strin
         let response = minreq::put(&url)
             .with_header("Content-Type", "application/vnd.oci.image.manifest.v1+json")
             .with_body(data.to_vec())
+            .with_timeout(REGISTRY_TIMEOUT_SECS)
             .send()
             .map_err(|e| format!("PUT {url}: {e}"))?;
         if (200..300).contains(&response.status_code) {
@@ -3285,6 +3346,23 @@ fn cache_set(addr: &str, key: &str, value: &str) -> Result<(), String> {
         .write_all(&resp_command(&["SET", key, value]))
         .map_err(|e| format!("write: {e}"))?;
     read_status_reply(&mut BufReader::new(stream))
+}
+
+/// [`cache_get`] for a caller that goes on without the value: a failure is
+/// logged and reads as a miss.
+fn cache_get_logged(addr: &str, key: &str) -> Option<String> {
+    cache_get(addr, key).unwrap_or_else(|e| {
+        eprintln!("warning: cannot read {key}: {e}");
+        None
+    })
+}
+
+/// [`cache_set`] for a caller that goes on without the write: a failure is
+/// logged.
+fn cache_set_logged(addr: &str, key: &str, value: &str) {
+    if let Err(e) = cache_set(addr, key, value) {
+        eprintln!("warning: cannot write {key}: {e}");
+    }
 }
 
 /// `SET key value EX secs` in Redis: a value that expires unless set again.
@@ -3409,9 +3487,24 @@ pub(crate) fn sorted_set_count(addr: &str, key: &str, min: u64) -> Result<i64, S
     read_integer_reply(&mut BufReader::new(stream))
 }
 
-/// Connect to Redis with read/write timeouts so a stuck server can't hang us.
+/// Connect to Redis with connect/read/write timeouts so a stuck server can't
+/// hang us. A dead container address swallows SYNs instead of refusing them.
 fn redis_connect(addr: &str) -> Result<TcpStream, String> {
-    let stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let fail = |e: std::io::Error| format!("connect {addr}: {e}");
+    let targets: Vec<_> = addr.to_socket_addrs().map_err(fail)?.collect();
+    // One REDIS_TIMEOUT for the whole connect, shared between the addresses
+    // the name resolves to.
+    let deadline = Instant::now() + REDIS_TIMEOUT;
+    let mut connected = Err(std::io::Error::other("no address"));
+    for (tried, target) in targets.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let share = left / (targets.len() - tried) as u32;
+        connected = TcpStream::connect_timeout(target, share.max(Duration::from_millis(1)));
+        if connected.is_ok() {
+            break;
+        }
+    }
+    let stream = connected.map_err(fail)?;
     let _ = stream.set_read_timeout(Some(REDIS_TIMEOUT));
     let _ = stream.set_write_timeout(Some(REDIS_TIMEOUT));
     Ok(stream)
@@ -3729,7 +3822,8 @@ pub(crate) fn wait_ticket(config: &Config, ticket: &str) -> Result<Vec<u8>, Http
 /// stack shared the redis, so never on a laptop. So `pending` names the server
 /// that owns it ([`server_instance`]), and every server that owns tickets holds
 /// a lease in redis ([`hold_lease`]): a pending ticket is dead only when its
-/// owner is neither this process nor a server whose lease is current.
+/// owner is not this process and redis answers that it holds no lease
+/// ([`Peer::Gone`]).
 fn live_tickets() -> &'static Mutex<HashSet<String>> {
     static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     LIVE.get_or_init(|| Mutex::new(HashSet::new()))
@@ -3771,23 +3865,27 @@ fn hold_lease(config: &Config) {
     static HELD: OnceLock<()> = OnceLock::new();
     HELD.get_or_init(|| {
         let addr = config.redis_addr.clone();
-        let renew = |addr: &str| {
-            let key = lease_key(server_instance());
-            if let Err(e) = cache_set_ex(addr, &key, "1", TICKET_LEASE_SECS) {
-                eprintln!("ticket lease {key}: {e}");
-            }
-        };
-        renew(&addr);
+        renew_lease(&addr);
         let spawned = std::thread::Builder::new()
             .name("ticket-lease".to_string())
             .spawn(move || loop {
                 std::thread::sleep(TICKET_LEASE_RENEW);
-                renew(&addr);
+                renew_lease(&addr);
             });
         if let Err(e) = spawned {
             eprintln!("ticket lease: cannot start its renewer: {e}");
         }
     });
+}
+
+/// Set this server's lease once. A failure is logged with `writeln!`, not
+/// `eprintln!`, which panics if stderr cannot be written and would end the
+/// renewer for good.
+fn renew_lease(addr: &str) {
+    let key = lease_key(server_instance());
+    if let Err(e) = cache_set_ex(addr, &key, "1", TICKET_LEASE_SECS) {
+        let _ = writeln!(std::io::stderr(), "ticket lease {key}: {e}");
+    }
 }
 
 /// The owner a ticket state names if it is pending: `pending <instance>`, or
@@ -3800,15 +3898,32 @@ fn pending_owner(state: &str) -> Option<&str> {
     state.strip_prefix("pending ")
 }
 
-/// Whether `owner` is ANOTHER server that is alive now. This process's own
-/// tickets are [`live_tickets`]'s business, not the lease's.
-fn peer_alive(config: &Config, owner: &str) -> bool {
-    !owner.is_empty()
-        && owner != server_instance()
-        && matches!(
-            cache_get(&config.redis_addr, &lease_key(owner)),
-            Ok(Some(_))
-        )
+/// What a pending ticket's owner is, as ANOTHER server.
+enum Peer {
+    /// Its lease is current.
+    Alive,
+    /// No peer holds the ticket: redis answered that there is no lease, or the
+    /// owner is nobody or this process.
+    Gone,
+    /// The lease could not be read, which says nothing about the owner: it may
+    /// be running the work, so nothing may report or replace its ticket.
+    Unknown,
+}
+
+/// This process's own tickets are [`live_tickets`]'s business, not the lease's.
+fn peer_of(config: &Config, owner: &str) -> Peer {
+    if owner.is_empty() || owner == server_instance() {
+        return Peer::Gone;
+    }
+    let key = lease_key(owner);
+    match cache_get(&config.redis_addr, &key) {
+        Ok(Some(_)) => Peer::Alive,
+        Ok(None) => Peer::Gone,
+        Err(e) => {
+            eprintln!("ticket lease {key}: cannot read it: {e}");
+            Peer::Unknown
+        }
+    }
 }
 
 fn ticket_key(config: &Config, ticket: &str) -> String {
@@ -4042,7 +4157,7 @@ fn start_work(
         if live.contains(ticket) {
             return Ok(());
         }
-        if let Ok(Some(state)) = cache_get(&config.redis_addr, &key) {
+        if let Some(state) = cache_get_logged(&config.redis_addr, &key) {
             if state.starts_with("ok ") {
                 return Ok(());
             }
@@ -4050,9 +4165,14 @@ fn start_work(
             // start joins one running here. Overwriting its `pending` with ours
             // is check-then-act across processes: if the peer finishes in
             // between, its answer is replaced by a pending one its own waiters
-            // cannot account for.
-            if pending_owner(&state).is_some_and(|owner| peer_alive(config, owner)) {
-                return Ok(());
+            // cannot account for. An owner whose lease cannot be read may be
+            // that peer, so it is joined too; if it is dead, `/result` says so
+            // once the lease can be read.
+            if let Some(owner) = pending_owner(&state) {
+                match peer_of(config, owner) {
+                    Peer::Alive | Peer::Unknown => return Ok(()),
+                    Peer::Gone => {}
+                }
             }
         }
         hold_lease(config);
@@ -4118,7 +4238,14 @@ pub(crate) fn expression_result(config: &Config, ticket: &str) -> Result<Vec<u8>
         Some(owner) => {
             // Its own statement, so the lock is not held across the lease read.
             let here = live_tickets().lock().unwrap().contains(ticket);
-            if here || peer_alive(config, owner) {
+            // `pending` when the lease cannot be read: every caller asks again
+            // on it, while some end on an error.
+            let running = here
+                || match peer_of(config, owner) {
+                    Peer::Alive | Peer::Unknown => true,
+                    Peer::Gone => false,
+                };
+            if running {
                 "pending".to_string()
             } else {
                 // READ AGAIN before calling it dead: a ticket of this server's
@@ -4976,6 +5103,150 @@ mod receipt_tests {
     }
 }
 
+/// A registry that accepts and never answers must fail the call, naming the
+/// URL, and leave the conversion lock free.
+#[cfg(test)]
+mod registry_deadline_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const SLEEPER_ENV: &str = "CAOS_TEST_SLEEPER";
+
+    /// The stub's URL, and how many connections it has accepted. It holds each
+    /// one open for as long as the test process lives.
+    fn silent_registry() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream.unwrap());
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (url, accepted)
+    }
+
+    /// A config over a fresh object database, with no redis to answer.
+    fn config(registry: &str) -> (Config, PathBuf) {
+        let dir = temp_dir().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let config = Config {
+            registry_push_url: registry.into(),
+            registry_pull_host: "unused".into(),
+            redis_addr: "127.0.0.1:1".into(),
+            cache_namespace: String::new(),
+            trace_root: String::new(),
+            git_dir: dir.display().to_string(),
+            secrets_git: dir.display().to_string(),
+            blacklist: dir.join("blacklist").display().to_string(),
+            repo: gix::open(&dir).unwrap().into_sync(),
+        };
+        (config, dir)
+    }
+
+    #[test]
+    fn a_silent_registry_fails_the_conversion_and_frees_the_lock() {
+        let (registry, accepted) = silent_registry();
+        let (config, dir) = config(&registry);
+        let repo = config.repo.to_thread_local();
+        let entry = |name: &str, content: &str| gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Blob.into(),
+            filename: name.into(),
+            oid: repo.write_blob(content).unwrap().detach(),
+        };
+        let base = format!("docker://registry.invalid/base@sha256:{}", "a".repeat(64));
+        let tree = gix::objs::Tree {
+            entries: vec![entry("base", &base), entry("config.json", "{}")],
+        };
+        let image = repo.write_object(&tree).unwrap().to_string();
+
+        // Two callers of one key: whichever waits gets the lock once the first
+        // gives up, and makes its own request.
+        let (sent, answers) = mpsc::channel();
+        for _ in 0..2 {
+            let (config, image, sent) = (config.clone(), image.clone(), sent.clone());
+            std::thread::spawn(move || sent.send(convert_git_image(&config, &image)));
+        }
+        for _ in 0..2 {
+            let error = answers
+                .recv_timeout(Duration::from_secs(60))
+                .expect("a conversion is still waiting on the silent registry")
+                .unwrap_err();
+            assert!(
+                error.starts_with(&format!("GET {registry}/v2/caos/manifests/base-")),
+                "{error}"
+            );
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_silent_registry_fails_both_pushes() {
+        let (registry, _) = silent_registry();
+        let (config, dir) = config(&registry);
+        let (sent, answers) = mpsc::channel();
+        std::thread::spawn(move || {
+            sent.send(push_blob(&config, "sha256:00", b"blob")).unwrap();
+            sent.send(push_manifest(&config, "sha256:00", b"{}"))
+                .unwrap();
+        });
+        for start in [
+            format!("POST {registry}/v2/caos/blobs/uploads/: "),
+            format!("PUT {registry}/v2/caos/manifests/sha256:00: "),
+        ] {
+            let error = answers
+                .recv_timeout(Duration::from_secs(60))
+                .expect("a push is still waiting on the silent registry")
+                .unwrap_err();
+            assert!(error.starts_with(&start), "{error}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_large_upload_is_allowed_longer() {
+        assert_eq!(upload_timeout_secs(4 << 30), REGISTRY_TIMEOUT_SECS + 4096);
+    }
+
+    /// Not a test by itself: the child the deadline test below kills. The test
+    /// binary is the one program sure to exist where these run.
+    #[test]
+    fn sleeper() {
+        if std::env::var_os(SLEEPER_ENV).is_some() {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_limit_is_killed() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "compute::registry_deadline_tests::sleeper"])
+            .env(SLEEPER_ENV, "1");
+        let started = Instant::now();
+        assert_eq!(
+            status_within(&mut command, Duration::from_secs(1)).unwrap(),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(60));
+
+        command.env_remove(SLEEPER_ENV);
+        let status = status_within(&mut command, Duration::from_secs(60)).unwrap();
+        assert!(status.is_some_and(|status| status.success()));
+    }
+}
+
 #[cfg(test)]
 mod trace_label_tests {
     use super::trace_label;
@@ -5011,6 +5282,37 @@ mod trace_label_tests {
         let label = trace_label("eval", [long.as_str()]);
         assert_eq!(label.chars().count(), 81);
         assert!(label.ends_with('…'));
+    }
+}
+
+/// `/dev/full` fails every write to it.
+#[cfg(all(test, target_os = "linux"))]
+mod ticket_lease_tests {
+    use super::*;
+
+    #[test]
+    fn ticket_lease_survives_an_unwritable_stderr() {
+        const CHILD: &str = "CAOS_TEST_UNWRITABLE_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            // Nothing listens here, so the lease write fails and is logged.
+            renew_lease("127.0.0.1:1");
+            return;
+        }
+        // A process of its own: libtest captures `eprintln!`, and stderr is
+        // shared by every test in this one.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::ticket_lease_survives_an_unwritable_stderr");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([&test, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .stderr(std::fs::File::create("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
     }
 }
 

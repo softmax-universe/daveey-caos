@@ -1,0 +1,7 @@
+# tests/go-vet: `go vet` over std/go/prelude and every Go worker under std/.
+#
+# A WORKER TEST on std/go, whose image is the toolchain. The sources are not an
+# argument: `std` carries a `.caos-expr`, so `--std:@=DEEP-DEPS/std` would
+# evaluate it. They are read from the test's own tree instead, at
+# `/cas/args/in/DEEP-DEPS/std`, unevaluated (as tests/lint does).
+curry --base:@=DEEP-DEPS/go --worker1:@=worker.go

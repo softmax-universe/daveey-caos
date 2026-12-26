@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Same contract as caos std/bash/worker: fetch the script bound as `worker1`
+# and run it with bash; if it left no /cas/out, store an empty blob.
+set -euo pipefail
+caos get /cas/args/worker1
+bash /cas/args/worker1
+if [ ! -e /cas/out ]; then
+  : > /tmp/caos-empty-out
+  caos put /tmp/caos-empty-out /cas/out
+fi

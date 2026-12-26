@@ -55,7 +55,7 @@ Only reads: it never dispatches work, so polling is safe.
 
 | body | meaning |
 |---|---|
-| `pending` | still running |
+| `pending` | still running, or the lease of the server running it cannot be read just now |
 | `ok <kind> <hash>` | finished, e.g. `ok tree 20e522dfd9fa…` |
 | `failed <status> <message>` | the work failed. A server restart mid-run also reads as `failed 500 …; start it again` |
 

@@ -389,9 +389,9 @@ server's `objects/`, which is the same after the swap.
      expects (no `core.hooksPath`, no maintenance or unpack settings that
      contradict `git_settings`) and refuse to start, naming the setting,
      rather than run with it;
-   - a test that a server started on an existing repository leaves its
-     `config` and `hooks/` byte-identical (the unit test covers the settings
-     path; this covers the whole start-up).
+   - DONE, ahead of the two above: `tests/git-import` starts a server on an
+     existing repository and checks that its `config` and `hooks/` stay
+     byte-identical through the whole start-up.
 
 ## 9. Open questions
 

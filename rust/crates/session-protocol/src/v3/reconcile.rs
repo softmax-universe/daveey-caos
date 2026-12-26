@@ -264,7 +264,9 @@ mod tests {
         let output =
             match reconcile(&mut ops, &base, &proposal, Some(&current), &signature()).unwrap() {
                 SourceTreeResolution::Merged { output, .. } => output,
-                other => panic!("expected merge, got {other:?}"),
+                other @ (SourceTreeResolution::AlreadyApplied { .. }
+                | SourceTreeResolution::Direct { .. }
+                | SourceTreeResolution::Conflict { .. }) => panic!("expected merge, got {other:?}"),
             };
         assert!(ops.is_ancestor(&current, &output).unwrap());
         assert!(ops.is_ancestor(&proposal, &output).unwrap());

@@ -1,0 +1,7 @@
+# The macOS 26.5 SDK (Command Line Tools, Apple Swift 6.3.2), as a tree holding
+# one entry, sdk.tar.xz: MacOSX26.5.sdk packed on a Mac (../README.md).
+#
+# APPLE'S LICENSE: the SDK may not be redistributed, so it is never committed.
+# Only its caos hash is, and that resolves only on a caos server it was
+# imported into.
+graft --sdk.tar.xz:hash=61faaafb8df2d857f97134abb12b36eecad5e9e1

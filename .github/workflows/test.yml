@@ -1,0 +1,174 @@
+# The check of every pull request: the part of this repository's tests that runs
+# on a plain GitHub runner, with no CAOS stack. It is NOT the `caos-test` suite.
+# What it covers and what it does not is listed in AGENTS.md, "Before
+# committing"; keep that list true when you change this file.
+#
+# `test` is the one check to require: it fails if any other job here fails or is
+# cancelled. In softmax-universe/caos it is named `host-test`: there, `test` is
+# already required and means the whole suite (release.yml). No secrets,
+# read-only token.
+name: test
+
+on:
+  pull_request:
+  # A merge queue waits for every required check on its own entries.
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  # A pull request that changes only documents skips the jobs below, and `test`
+  # is green at once. A push to main always runs them (and fills the caches that
+  # pull requests restore).
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      # Depth 2: a pull request is checked out as its merge commit, whose first
+      # parent is the base branch.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: diff
+        run: |
+          set -euo pipefail
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+            printf '%s\n' "$files"
+            if ! grep -qvE '\.md$|^LICENSE$' <<<"$files"; then code=false; fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  rust:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add rustfmt
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: test-rust-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: test-rust-
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: build the tests
+        run: cargo test --locked --workspace --no-run
+      - name: test
+        run: cargo test --locked --workspace
+
+  go:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: std/go/prelude/go.mod
+          cache-dependency-path: "**/go.sum"
+      - name: vet and test the modules
+        run: |
+          set -euo pipefail
+          for m in std/go/prelude prod/watchdog prod/caosd/deploy; do
+            echo "== $m"
+            (cd "$m" && go vet ./... && go test ./...)
+          done
+          echo "== integrations/delta/connector"
+          (cd integrations/delta/connector && go vet ./... && go test -race ./...)
+      # A worker or host script is a LONE FILE with its own `package main`, run
+      # with `go run` inside the prelude module (std/go/worker). So each gets a
+      # package of its own in a copy of that module, named by its path.
+      - name: vet the single-file scripts
+        run: |
+          set -euo pipefail
+          module="$RUNNER_TEMP/scripts"
+          mkdir -p "$module"
+          cp -R std/go/prelude/. "$module"
+          git ls-files '*.go' | while read -r f; do
+            case "$f" in
+              # The modules, vetted above.
+              std/go/prelude/* | prod/watchdog/* | prod/caosd/deploy/* | integrations/delta/connector/*) continue ;;
+              # A multi-package fixture of tests/go-build, not a lone file.
+              tests/go-build/multi/*) continue ;;
+            esac
+            mkdir -p "$module/s/${f%.go}"
+            cp "$f" "$module/s/${f%.go}/main.go"
+          done
+          cd "$module"
+          go vet ./s/...
+
+  # The repository's checks that need only the tree: the two scripts `tests/lint`
+  # also runs in the suite, and gofmt and the Python tests, which the suite does
+  # not run.
+  lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/lint/lint-flake-src.sh .
+      - run: bash tests/lint/lint-bake-anchor.sh .
+      # Standard library only. Each directory is discovered on its own: a test
+      # imports the module beside it by its bare name.
+      - run: python3 -m unittest discover -v -s integrations/hermes/tests
+      - run: python3 -m unittest discover -v -s integrations/delta/protocol
+      # The Go version of the `go` job, so both read the code the same way.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: std/go/prelude/go.mod
+          cache: false
+      # `gofmt -l` exits 0 when it lists files, so the list is the verdict.
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          files="$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
+          if [ -n "$files" ]; then
+            echo "::error::not gofmt-formatted (fix with gofmt -w):"
+            echo "$files"
+            exit 1
+          fi
+
+  test:
+    name: ${{ github.repository == 'softmax-universe/caos' && 'host-test' || 'test' }}
+    needs: [changes, rust, go, lint]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # "skipped" passes only because `changes` itself succeeded and said that
+      # nothing but documents changed.
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS"
+          jq -e '.changes.result == "success"
+                 and all(.[]; .result == "success" or .result == "skipped")' <<<"$NEEDS"

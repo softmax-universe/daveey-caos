@@ -1,0 +1,341 @@
+//! Redis faults on the way to a result (ENGINEERING.md, "Optional work stays off
+//! liveness paths"): the writes that fail, the writes that never return, and a
+//! redis whose address swallows connections.
+use super::native_identity_tests::{digest, Fault, Faults, Fixture};
+use super::*;
+use std::io::Read;
+
+fn trace_write(args: &[String]) -> bool {
+    args[0] == "RPUSH" && args[1].starts_with("caos:trace:")
+}
+
+fn result_write(args: &[String]) -> bool {
+    args[0] == "SET" && args[1].starts_with("caos:result:")
+}
+
+/// Run one job to its result, and say how long the caller waited.
+fn deliver(faults: Faults) -> (Fixture, Duration) {
+    let fixture = Fixture::with_faults(faults);
+    let image = digest('a');
+    let worker = fixture.worker(Some(image.clone()), None);
+    fixture.ready(&image);
+    let began = Instant::now();
+    let answer = fixture.call().unwrap();
+    let waited = began.elapsed();
+    worker.join().unwrap();
+    assert!(answer.body.starts_with(b"blob "));
+    (fixture, waited)
+}
+
+#[test]
+fn redis_liveness_trace_events_are_all_written_in_order() {
+    let (fixture, _) = deliver(|_| None);
+    let (bound, _) = bind_native_request(
+        &fixture.config,
+        &fixture.request,
+        "unforged@sha256:756e666f726765643a63616f732d72756e6e65723a76312e3100000000000000",
+    )
+    .unwrap()
+    .unwrap();
+    let kinds: Vec<String> = crate::status::read(&fixture.config, &bound)
+        .events
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(kinds, ["requested", "started", "ended"]);
+}
+
+#[test]
+fn redis_liveness_result_is_delivered_when_writes_fail() {
+    deliver(|args| (trace_write(args) || result_write(args)).then_some(Fault::Fails));
+}
+
+#[test]
+fn redis_liveness_hung_trace_writes_do_not_delay_the_result() {
+    let (_, waited) = deliver(|args| trace_write(args).then_some(Fault::Hangs));
+    assert!(waited < REDIS_TIMEOUT, "delivery took {waited:?}");
+}
+
+#[test]
+fn redis_liveness_hung_cache_write_delays_the_result_by_one_timeout() {
+    let (_, waited) =
+        deliver(|args| (trace_write(args) || result_write(args)).then_some(Fault::Hangs));
+    assert!(waited < REDIS_TIMEOUT * 2, "delivery took {waited:?}");
+}
+
+/// More events than the queue holds, against a redis that takes none of them.
+#[test]
+fn redis_liveness_full_trace_queue_does_not_block() {
+    let fixture = Fixture::with_faults(|args| trace_write(args).then_some(Fault::Hangs));
+    let began = Instant::now();
+    for event in 0..5000 {
+        crate::status::started(&fixture.config, &fixture.request);
+        let waited = began.elapsed();
+        assert!(waited < REDIS_TIMEOUT, "event {event} waited: {waited:?}");
+    }
+}
+
+fn lease_read(args: &[String]) -> bool {
+    args[0] == "GET" && args[1].starts_with("caos:ticket-owner:")
+}
+
+/// Record `ticket` as pending on another server, which holds no lease here.
+fn peer_ticket(fixture: &Fixture, ticket: &str) -> (String, String) {
+    let key = ticket_key(&fixture.config, ticket);
+    let state = format!("pending {}", "0".repeat(32));
+    cache_set(&fixture.config.redis_addr, &key, &state).unwrap();
+    (key, state)
+}
+
+fn result_of(fixture: &Fixture, ticket: &str) -> String {
+    let answer =
+        expression_result(&fixture.config, ticket).unwrap_or_else(|e| panic!("{}", e.message()));
+    String::from_utf8(answer).unwrap()
+}
+
+#[test]
+fn redis_liveness_failed_lease_read_does_not_end_a_ticket() {
+    let fixture = Fixture::with_faults(|args| lease_read(args).then_some(Fault::Fails));
+    let ticket = "c".repeat(40);
+    peer_ticket(&fixture, &ticket);
+    assert_eq!(result_of(&fixture, &ticket), "pending\n");
+}
+
+#[test]
+fn redis_liveness_failed_lease_read_does_not_restart_a_ticket() {
+    let fixture = Fixture::with_faults(|args| lease_read(args).then_some(Fault::Fails));
+    let ticket = "e".repeat(40);
+    let (key, pending) = peer_ticket(&fixture, &ticket);
+    let config = std::sync::Arc::new(fixture.config.clone());
+    start_work(&config, &ticket, "run".to_string(), |_, _| {
+        Ok("tree x".to_string())
+    })
+    .unwrap_or_else(|e| panic!("{}", e.message()));
+    // A start that took the ticket over would have rewritten it before
+    // returning, under this server's name or with its outcome.
+    let state = cache_get(&fixture.config.redis_addr, &key).unwrap();
+    assert_eq!(state, Some(pending));
+}
+
+#[test]
+fn redis_liveness_ticket_of_an_owner_without_a_lease_is_lost() {
+    let fixture = Fixture::with_faults(|_| None);
+    let ticket = "d".repeat(40);
+    peer_ticket(&fixture, &ticket);
+    assert_eq!(
+        result_of(&fixture, &ticket),
+        "failed 500 the server restarted before this finished; start it again\n"
+    );
+}
+
+/// Run `scenario` in a child test process and return what it logged, which the
+/// test harness keeps to itself otherwise. `None` in that child.
+fn log_of(test: &str, scenario: fn()) -> Option<String> {
+    const CHILD: &str = "CAOS_TEST_LOG_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        scenario();
+        return None;
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("compute::redis_liveness_tests::{test}")])
+        .arg("--nocapture")
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{log}");
+    Some(log)
+}
+
+/// The lines of `log` that report `action` failing on a key under `prefix`.
+fn warnings(log: &str, action: &str, prefix: &str) -> usize {
+    let start = format!("warning: cannot {action} {prefix}");
+    log.lines()
+        .filter(|line| line.starts_with(&start) && line.contains("ERR injected"))
+        .count()
+}
+
+#[test]
+fn redis_liveness_failed_walk_memo_is_logged_and_the_walk_answers() {
+    let log = log_of(
+        "redis_liveness_failed_walk_memo_is_logged_and_the_walk_answers",
+        || {
+            let fixture = Fixture::with_faults(|args| {
+                (matches!(args[0].as_str(), "GET" | "SET") && args[1].starts_with("caos:result:"))
+                    .then_some(Fault::Fails)
+            });
+            let secrets = crate::secrets::Context::default();
+            let answer = evaluate(&fixture.config, &fixture.request, "", &secrets, None, None)
+                .unwrap_or_else(|e| panic!("{}", e.message()));
+            assert_eq!(answer, format!("tree {}", fixture.request));
+        },
+    );
+    let Some(log) = log else { return };
+    assert_eq!(warnings(&log, "read", "caos:result:"), 1, "{log}");
+    assert_eq!(warnings(&log, "write", "caos:result:"), 1, "{log}");
+}
+
+/// A registry that accepts every push and already holds an empty base image.
+fn empty_registry() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let (status, body) = if request.starts_with("POST ") {
+                ("202 Accepted", "")
+            } else if request.starts_with("PUT ") {
+                ("201 Created", "")
+            } else if request.contains("/manifests/") {
+                ("200 OK", r#"{"layers":[],"config":{"digest":"sha256:0"}}"#)
+            } else {
+                ("200 OK", r#"{"rootfs":{"diff_ids":[]}}"#)
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nLocation: /upload\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            reader.get_mut().write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    url
+}
+
+#[test]
+fn redis_liveness_failed_image_memo_is_logged_and_the_image_converts() {
+    let log = log_of(
+        "redis_liveness_failed_image_memo_is_logged_and_the_image_converts",
+        || {
+            let fixture = Fixture::with_faults(|args| {
+                (matches!(args[0].as_str(), "GET" | "SET") && args[1].starts_with("caos:image:"))
+                    .then_some(Fault::Fails)
+            });
+            let mut config = fixture.config.clone();
+            config.registry_push_url = empty_registry();
+            let repo = config.repo.to_thread_local();
+            let entry = |name: &str, content: &str| gix::objs::tree::Entry {
+                mode: gix::objs::tree::EntryKind::Blob.into(),
+                filename: name.into(),
+                oid: repo.write_blob(content).unwrap().detach(),
+            };
+            let base = format!("docker://registry.invalid/base@sha256:{}", "a".repeat(64));
+            let tree = gix::objs::Tree {
+                entries: vec![entry("base", &base), entry("config.json", "{}")],
+            };
+            let image = repo.write_object(&tree).unwrap().to_string();
+            let converted = convert_git_image(&config, &image).unwrap();
+            assert!(converted.starts_with("unused/caos@sha256:"), "{converted}");
+        },
+    );
+    let Some(log) = log else { return };
+    // Read once before the key's lock and once under it.
+    assert_eq!(warnings(&log, "read", "caos:image:"), 2, "{log}");
+    assert_eq!(warnings(&log, "write", "caos:image:"), 1, "{log}");
+}
+
+/// Linux drops the SYNs sent to a listener whose accept queue is full, which is
+/// how a dead container address behaves.
+#[cfg(target_os = "linux")]
+#[test]
+fn redis_liveness_connect_to_a_swallowing_address_is_bounded() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // std asks for a long queue; a second `listen` shortens it.
+    extern "C" {
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&listener);
+    // SAFETY: `fd` is the listening socket `listener` owns.
+    assert_eq!(unsafe { listen(fd, 1) }, 0);
+    let mut queued = Vec::new();
+    loop {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
+            Ok(stream) => queued.push(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
+            Err(e) => panic!("filling the accept queue: {e}"),
+        }
+        assert!(queued.len() < 10_000, "the accept queue never filled");
+    }
+    let (done, wait) = mpsc::channel();
+    std::thread::spawn(move || done.send(redis_connect(&addr.to_string()).map(drop)));
+    let outcome = wait
+        .recv_timeout(REDIS_TIMEOUT + Duration::from_secs(5))
+        .expect("connect did not return");
+    assert!(outcome.is_err());
+}
+
+fn trace_read(args: &[String]) -> bool {
+    args[0] == "LRANGE" && args[1].starts_with("caos:trace:")
+}
+
+#[test]
+fn redis_liveness_hung_trace_read_does_not_delay_session_call() {
+    let fixture = Fixture::with_faults(|args| trace_read(args).then_some(Fault::Hangs));
+    let began = Instant::now();
+    crate::status::session_call(&fixture.config, &"1".repeat(40), "call", &"2".repeat(40));
+    let waited = began.elapsed();
+    assert!(waited < REDIS_TIMEOUT, "session_call took {waited:?}");
+}
+
+#[test]
+fn redis_liveness_hung_trace_read_does_not_delay_phase() {
+    let fixture = Fixture::with_faults(|args| trace_read(args).then_some(Fault::Hangs));
+    let began = Instant::now();
+    crate::status::phase(&fixture.config, &"3".repeat(40), Some("build"));
+    let waited = began.elapsed();
+    assert!(waited < REDIS_TIMEOUT, "phase took {waited:?}");
+}
+
+#[test]
+fn redis_liveness_failed_trace_read_does_not_fail_session_call_or_phase() {
+    let fixture = Fixture::with_faults(|args| trace_read(args).then_some(Fault::Fails));
+    crate::status::session_call(&fixture.config, &"4".repeat(40), "call", &"5".repeat(40));
+    crate::status::phase(&fixture.config, &"6".repeat(40), Some("build"));
+}
+
+fn kinds(record: &crate::status::Record) -> Vec<&str> {
+    record.events.iter().map(|e| e.kind.as_str()).collect()
+}
+
+/// Calls made back to back, so that later ones are queued before earlier ones
+/// have run.
+#[test]
+fn redis_liveness_session_and_phase_events_are_written_in_order() {
+    let fixture = Fixture::with_faults(|_| None);
+    let config = &fixture.config;
+
+    let session = "7".repeat(40);
+    crate::status::session_call(config, &session, "first", &"8".repeat(40));
+    crate::status::session_call(config, &session, "second", &"9".repeat(40));
+    let record = crate::status::read(config, &session);
+    assert_eq!(kinds(&record), ["requested", "started", "child", "child"]);
+
+    let parent = "a".repeat(40);
+    crate::status::phase(config, &parent, Some("one"));
+    crate::status::phase(config, &parent, Some("two"));
+    crate::status::phase(config, &parent, None);
+    let phases = crate::status::read(config, &parent).children();
+    let names: Vec<&str> = phases.iter().map(|(_, name, _)| name.as_str()).collect();
+    assert_eq!(names, ["one", "two"]);
+    for (_, name, id) in &phases {
+        let record = crate::status::read(config, id);
+        assert_eq!(kinds(&record), ["requested", "started", "ended"], "{name}");
+    }
+}

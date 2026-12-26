@@ -1353,8 +1353,8 @@ fn op_call(call: &Call) -> Call {
 /// ever run a second time (design/tool-contract.md, "No automatic resume").
 ///
 /// Returns whether the step should carry on at once. The one that does not is
-/// `agent-wait`, which dispatches a join on the child's relay and waits for its
-/// callback.
+/// `agent-wait` on a child still running, which dispatches a join on the child's
+/// relay and waits for its callback.
 fn run_op(
     cfg: &Config,
     op: &str,
@@ -1368,8 +1368,7 @@ fn run_op(
         ("run-async", _) => run_async_call(cfg, state, site).map(|()| true),
         ("agent-wait", None) => wait_agent_call(state, site),
         ("agent-wait", Some(record)) => {
-            dispatch_wait_started(state, site.request, site.call, record)?;
-            Ok(false)
+            dispatch_wait_started(state, site.request, site.call, record)
         }
         (other, _) => site
             .fail(state, &format!("unknown step operation {other:?}"))
@@ -1427,8 +1426,7 @@ fn drive_call(
             // dispatches a join on the child's relay and is called back when
             // the child finishes, so finding one started is the normal case.
             if existing.name == subagents::WAIT_TOOL {
-                dispatch_wait_started(state, request, call, &existing)?;
-                return Ok(false);
+                return dispatch_wait_started(state, request, call, &existing);
             }
             if existing.name == "run_tool" {
                 let inner = op_call(call);
@@ -2200,12 +2198,14 @@ fn declared_contract(
     Ok((writer, root))
 }
 
+/// Join a started wait's child, or answer it here if the child has reported.
+/// Returns whether the call was answered, so the step carries on at once.
 fn dispatch_wait_started(
     state: &mut progress::State,
     request: &Oid,
     call: &Call,
     record: &CallRecord,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if record.source_tree_name.is_some() || record.input_commit.is_some() {
         return Err("wait_agent tool.start unexpectedly names a source tree".to_string());
     }
@@ -2226,6 +2226,14 @@ fn dispatch_wait_started(
         ));
     }
     validate_child_relay(state, &child)?;
+    // A child that has reported is answered from its record. Joining its
+    // relay again can run a FAILED child's step again (a failure is not
+    // memoized), and the head that leaves is refused as a second report.
+    if child.status != TaskStatus::Pending {
+        let (block, proposal) = wait_callback_block(state, record)?;
+        complete_compute(state, record, block, proposal)?;
+        return Ok(true);
+    }
     let mut extras = vec![("current-tool", Arg::Lit(call.name.as_str()))];
     if call.name == "run_tool" {
         extras.push(("op", Arg::Lit("agent-wait")));
@@ -2233,7 +2241,8 @@ fn dispatch_wait_started(
     let me = self_curry(None, request, &call.id, &extras)?;
     let dispatched = run_request_then_catching(relay.as_str(), Arg::Hash(&me));
     timing::phase(&format!("tool dispatch {}", call.name));
-    dispatched.map_err(|error| format!("joining subagent relay {relay}: {error}"))
+    dispatched.map_err(|error| format!("joining subagent relay {relay}: {error}"))?;
+    Ok(false)
 }
 
 fn callback_result(
@@ -3107,36 +3116,43 @@ fn wait_agent_call(state: &mut progress::State, site: &CallSite<'_>) -> Result<b
             return Ok(true);
         }
     };
-    let Some(child) = state.session()?.child(&child_id)? else {
-        site.fail(state, &format!("unknown subagent {child_id}"))?;
-        return Ok(true);
-    };
-    validate_child_relay(state, &child)?;
-    let started = CallRecord {
-        id: call.id.clone(),
-        name: call.name.clone(),
-        declaration_message: site.declaration.to_string(),
-        source_tree_name: None,
-        input_commit: None,
-        status: CallStatus::Started,
-        task: Some(child.relay.clone()),
-        result: None,
-        source_tree_resolution: None,
-        files: Vec::new(),
-        files_outcome: None,
-    };
-    let expected = state.head().clone();
-    match state.try_append_at(
-        &expected,
-        Transition::ToolStart {
-            payloads: op_marker(call, "agent-wait")?,
-            record: started.clone(),
-        },
-    )? {
-        progress::TryAppend::HeadChanged(_) => Ok(true),
-        progress::TryAppend::Appended(_) => {
-            dispatch_wait_started(state, site.request, call, &started)?;
-            Ok(false)
+    // Retried here when the head has moved, which the child's own report does.
+    // Going back to `resume` instead would evaluate the tool's path again, and
+    // in the callback of that evaluation the server refuses it as a run cycle.
+    loop {
+        if state.session()?.tool(&call.id)?.is_some() {
+            return Ok(true);
+        }
+        let Some(child) = state.session()?.child(&child_id)? else {
+            site.fail(state, &format!("unknown subagent {child_id}"))?;
+            return Ok(true);
+        };
+        validate_child_relay(state, &child)?;
+        let started = CallRecord {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            declaration_message: site.declaration.to_string(),
+            source_tree_name: None,
+            input_commit: None,
+            status: CallStatus::Started,
+            task: Some(child.relay.clone()),
+            result: None,
+            source_tree_resolution: None,
+            files: Vec::new(),
+            files_outcome: None,
+        };
+        let expected = state.head().clone();
+        match state.try_append_at(
+            &expected,
+            Transition::ToolStart {
+                payloads: op_marker(call, "agent-wait")?,
+                record: started.clone(),
+            },
+        )? {
+            progress::TryAppend::HeadChanged(_) => continue,
+            progress::TryAppend::Appended(_) => {
+                return dispatch_wait_started(state, site.request, call, &started);
+            }
         }
     }
 }
@@ -3751,7 +3767,13 @@ fn result_block(id: &str, text: &str, is_error: bool) -> Value {
 /// Tell the model which ArgTree the tool ran as: it is the key of
 /// `GET /status/<hash>?all=1`, so it is how an agent looks at the tool's timing.
 fn append_trace_key(block: &mut Value, record: &CallRecord) {
-    let (Some(task), Some(content)) = (&record.task, block["content"].as_array_mut()) else {
+    // `get_mut`, not `block["content"]`: indexing a block with no `content`
+    // (`agent-wait`'s answer) inserts a null one, which a reader is then shown
+    // in place of the answer.
+    let (Some(task), Some(content)) = (
+        &record.task,
+        block.get_mut("content").and_then(Value::as_array_mut),
+    ) else {
         return;
     };
     content.push(json!({"type":"text","text":format!("trace: {task}")}));
@@ -3946,6 +3968,26 @@ mod tests {
     const SESSION: &str = "session";
     const USER_ID: &str = "11111111111111111111111111111111";
     const ASSISTANT_ID: &str = "22222222222222222222222222222222";
+
+    #[test]
+    fn a_trace_key_adds_no_content_to_a_block_without_one() {
+        let record = CallRecord {
+            id: "call".to_string(),
+            name: "run_tool".to_string(),
+            declaration_message: "message".to_string(),
+            source_tree_name: None,
+            input_commit: None,
+            status: CallStatus::Started,
+            task: Some(Oid::parse(&"1".repeat(40), "task").unwrap()),
+            result: None,
+            source_tree_resolution: None,
+            files: Vec::new(),
+            files_outcome: None,
+        };
+        let mut block = json!({"child": "c", "status": "completed"});
+        append_trace_key(&mut block, &record);
+        assert_eq!(block, json!({"child": "c", "status": "completed"}));
+    }
 
     /// `observation_text` must agree with `caos mcp`'s `tool_outcome`, which is
     /// what a reader of the result is shown: the length the step compares to

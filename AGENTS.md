@@ -307,7 +307,7 @@ are the kind of thing that is invisible until 29 clients arrive at once.
   goes to the nix runner's log, not the plain runnerd's. That is not a hang.
   The store only grows; nothing collects it yet. What re-keys it: anything under `rust/`,
   `std/cargo`, `std/flake-builder`, the flake and its lock. What does NOT: edits
-  to `tests/`, `dev/`, `design/`, `examples/`, `spec/`, `.github/` and the top-level
+  to `tests/`, `dev/`, `design/`, `examples/`, `spec/`, `apple/`, `.github/` and the top-level
   docs (`README.md`, `AGENTS.md`, `CLAUDE.md`, `SPEC.md`, `ENGINEERING.md`),
   which the root expression blanks before the nix builds see the repo (`NIXIN` in
   `.caos-expr`). Once built, the core is cached by key, so the next stack or
@@ -371,6 +371,25 @@ concurrency.
   rather than `tests/`, which the core's build never sees.
 
 # Before committing
+
+- **A green `test` check on a pull request is NOT the suite.**
+  `.github/workflows/test.yml` runs on a plain GitHub runner with no stack, so
+  run `caos-test` as above for what it leaves out. A pull request that changes
+  only `*.md` and `LICENSE` skips the `rust`, `go` and `lint` jobs. In
+  `softmax-universe/caos` this check is named `host-test`, and `test` is the
+  suite.
+  - Covered: `cargo fmt --check` and `cargo test --locked` of the `rust/`
+    workspace (on the glibc host target, not the musl one the suite builds);
+    `go vet` and `go test` of the Go modules (`std/go/prelude`,
+    `prod/watchdog`, `prod/caosd/deploy`, `integrations/delta/connector`);
+    `go vet` of the single-file Go scripts; `gofmt -l` of every tracked `.go`
+    file; `tests/lint`'s two scripts; the
+    Python tests of `integrations/hermes/tests` and
+    `integrations/delta/protocol`.
+  - Not covered: every other `tests/<name>`, which needs a stack; `unit-clippy`
+    (`caos-iroh.yml` runs clippy on `caos-iroh` alone); `unit-doc`;
+    `go vet` of the `tests/go-build/multi` fixture; `nix build`;
+    the Rust outside `rust/` (`std/*`, `tools/`, `ios/`); Swift.
 
 - **Never read a gate's exit status through a pipe.** `cmd 2>&1 | tail`
   reports `tail`'s status, so a failed command looks like a pass — that happened,

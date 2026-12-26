@@ -316,7 +316,7 @@ run_tool(path="caos-std/stack-merge-to-master", arguments={
    A PR whose head is not the layer's commit is refused: the merge must land
    what the stack holds and what was reviewed, and the fix is `stack-sync`
    then `stack-publish`. Then the checks on every head, as `ci-status` reads
-   them: anything failing or unfinished refuses the whole merge unless
+   them: anything failing, unfinished or incomplete refuses the whole merge unless
    `force`.
 2. **Merge bottom to top.** For each PR: wait until its base is the trunk
    (GitHub retargets a stacked PR itself once the one below merges; an
@@ -349,10 +349,12 @@ matter for the trunk are its own, after the merge.
 
 `std/ci-status` (`std/llm-step/src/ci_status.rs`) reads, for a branch, a
 commit, or a stack layer (by name, with `stack`), the head commit's check
-runs (`GET /commits/{sha}/check-runs`, paged) and commit statuses
-(`GET /commits/{sha}/status`), prints each with its state and link, and
+runs (`GET /commits/{sha}/check-runs`) and commit statuses
+(`GET /commits/{sha}/status`), one page of 100 of each, prints each with its state and link, and
 gives a verdict: FAILING if any failed (a completed run whose conclusion is
-not success, neutral or skipped; a status of failure or error), else pending
+not success, neutral or skipped; a status of failure or error), else
+INCOMPLETE if either list's `total_count` exceeds what was returned (never a
+pass), else pending
 if any has not finished, else passing; `no checks` when there are none,
 which does not block a merge. `stack-merge-to-master` gates on the same
 verdict. The verdict is the first line of the output and the failing checks
@@ -361,7 +363,7 @@ are listed first, so a failure is never buried under a long list.
 Waiting (`wait-min` here, `wait-for-ci-min` on `stack-merge-to-master`) is a
 poll: GitHub's REST API has no long poll and its webhooks need a listener we
 do not have. Every 15 seconds the unfinished heads are read again, until a
-check fails (the verdict cannot recover, so there is no point waiting for the
+check fails or a list is incomplete (the verdict cannot recover, so there is no point waiting for the
 rest) or none is pending, for at most the given minutes, which have no upper limit. Up to
 three failed reads in a row are ridden out. A wait does not know about checks
 that have not been created yet: right after a push it can end at once on `no
