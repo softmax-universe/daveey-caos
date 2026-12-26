@@ -93,7 +93,7 @@ Nothing enforces these today. Reviewers check them by hand.
 - **Outcome types.** No check finds an operation that folds outcomes into a
   `bool`, `None`/`nil`, empty value or timeout.
 - **Catch-all arms.** In the `session-protocol`, `caos-eval`, `caos-world`,
-  `git-locator`, `caos`, `caos-iroh`, `runnerd` and `worker-*` crates, Clippy
+  `git-locator`, `caos`, `caos-cli`, `caos-iroh`, `runnerd` and `worker-*` crates, Clippy
   rejects a catch-all arm only where the matched value is itself an enum other
   than `Option` or `Result`. It does not check enums inside a tuple, `Option` or
   other wrapper, or `matches!`. The lints are set in the library and binary

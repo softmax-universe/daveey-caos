@@ -117,7 +117,11 @@ fn run_app(
                     }
                 }
                 TerminalEvent::Resize(_, _) if !app.selection_locked() => changed = true,
-                _ => {}
+                TerminalEvent::FocusGained
+                | TerminalEvent::FocusLost
+                | TerminalEvent::Mouse(_)
+                | TerminalEvent::Paste(_)
+                | TerminalEvent::Resize(..) => {}
             }
         }
         if changed {
