@@ -25,6 +25,7 @@
 //! hands the queue back to the pool.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -117,9 +118,7 @@ fn poll_identity(value: &serde_json::Value) -> Result<Option<String>, HttpError>
 fn pending_timeout() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_secs(*SECS.get_or_init(|| {
-        std::env::var("CAOS_PENDING_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        secs_from_env(PENDING_TIMEOUT_VAR)
             .unwrap_or(60)
     }))
 }
@@ -132,9 +131,7 @@ fn pending_timeout() -> Duration {
 fn empty_host_pool_timeout() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_secs(*SECS.get_or_init(|| {
-        std::env::var("CAOS_EMPTY_HOST_POOL_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        secs_from_env(EMPTY_HOST_POOL_TIMEOUT_VAR)
             .unwrap_or(30)
     }))
 }
@@ -173,6 +170,43 @@ const MAX_WAITING_VAR: &str = "CAOS_MAX_WAITING_PER_KEY";
 /// server can end an idle one without the risk that a job is just on its way to it.
 const OWNER_IDLE_MAX_VAR: &str = "CAOS_OWNER_IDLE_MAX_SECS";
 
+const PENDING_TIMEOUT_VAR: &str = "CAOS_PENDING_TIMEOUT_SECS";
+const EMPTY_HOST_POOL_TIMEOUT_VAR: &str = "CAOS_EMPTY_HOST_POOL_TIMEOUT_SECS";
+const HOST_INFLIGHT_TIMEOUT_VAR: &str = "CAOS_HOST_INFLIGHT_TIMEOUT_SECS";
+const LEASE_VAR: &str = "CAOS_LEASE_SECS";
+const JOB_SILENCE_VAR: &str = "CAOS_JOB_SILENCE_SECS";
+const LEASE_START_VAR: &str = "CAOS_LEASE_START_SECS";
+const EVICT_AFTER_IDLE_VAR: &str = "CAOS_EVICT_AFTER_IDLE_SECS";
+const EVICT_AFTER_IDLE_MAX_VAR: &str = "CAOS_EVICT_AFTER_IDLE_MAX_SECS";
+/// Every setting read with [`secs_from_env`], for [`check_limits`].
+const SECS_VARS: [&str; 8] = [
+    PENDING_TIMEOUT_VAR,
+    EMPTY_HOST_POOL_TIMEOUT_VAR,
+    HOST_INFLIGHT_TIMEOUT_VAR,
+    LEASE_VAR,
+    JOB_SILENCE_VAR,
+    LEASE_START_VAR,
+    EVICT_AFTER_IDLE_VAR,
+    EVICT_AFTER_IDLE_MAX_VAR,
+];
+
+/// A number of seconds; unset or empty is `None`, which takes the default.
+/// Anything else that is not a number is an error, as for a limit.
+fn parse_secs(name: &str, value: Option<OsString>) -> Result<Option<u64>, String> {
+    let value = value.unwrap_or_default();
+    match value.to_str().map(str::trim) {
+        Some("") => Ok(None),
+        text => text
+            .and_then(|text| text.parse().ok())
+            .map(Some)
+            .ok_or_else(|| format!("{name} must be a whole number of seconds, not {value:?}")),
+    }
+}
+
+fn secs_from_env(name: &str) -> Option<u64> {
+    parse_secs(name, std::env::var_os(name)).expect("checked at startup")
+}
+
 /// A limit from the environment; unset or 0 is no limit. Anything else that is
 /// not a number is an error: a mistyped limit must not read as "none".
 fn limit_from_env(name: &str) -> Result<Option<usize>, String> {
@@ -180,12 +214,15 @@ fn limit_from_env(name: &str) -> Result<Option<usize>, String> {
     parse_limit(&value).ok_or_else(|| format!("{name} must be a whole number, not {value:?}"))
 }
 
-/// Read the limits per key once at startup, so that a mistyped one stops the
-/// server there instead of failing every request that needs [`state`].
+/// Read the limits per key and the timeouts once at startup, so that a mistyped
+/// one stops the server there instead of failing the requests that need it.
 pub(crate) fn check_limits() -> Result<(), String> {
     limit_from_env(OWNER_IDLE_MAX_VAR)?;
     limit_from_env(MAX_RUNNING_VAR)?;
     limit_from_env(MAX_WAITING_VAR)?;
+    for name in SECS_VARS {
+        parse_secs(name, std::env::var_os(name))?;
+    }
     Ok(())
 }
 
@@ -206,9 +243,7 @@ fn parse_limit(value: &str) -> Option<Option<usize>> {
 fn host_inflight_timeout() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_secs(*SECS.get_or_init(|| {
-        std::env::var("CAOS_HOST_INFLIGHT_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        secs_from_env(HOST_INFLIGHT_TIMEOUT_VAR)
             .filter(|&s| s > 0)
             .unwrap_or(2100)
     }))
@@ -271,9 +306,7 @@ fn priority_band(priority: i32) -> usize {
 fn lease_ttl() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_secs(*SECS.get_or_init(|| {
-        std::env::var("CAOS_LEASE_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        secs_from_env(LEASE_VAR)
             .unwrap_or(15)
     }))
 }
@@ -283,9 +316,7 @@ fn lease_ttl() -> Duration {
 fn job_silence() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_secs(*SECS.get_or_init(|| {
-        std::env::var("CAOS_JOB_SILENCE_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        secs_from_env(JOB_SILENCE_VAR)
             .unwrap_or(120)
     }))
 }
@@ -297,9 +328,7 @@ fn job_silence() -> Duration {
 fn lease_start_ttl() -> Duration {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_secs(*SECS.get_or_init(|| {
-        std::env::var("CAOS_LEASE_START_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        secs_from_env(LEASE_START_VAR)
             .unwrap_or(600)
     }))
 }
@@ -314,9 +343,7 @@ fn lease_start_ttl() -> Duration {
 /// later. Override with CAOS_EVICT_AFTER_IDLE_SECS; 0 evicts at once.
 fn evict_after_idle() -> Duration {
     Duration::from_secs(
-        std::env::var("CAOS_EVICT_AFTER_IDLE_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        secs_from_env(EVICT_AFTER_IDLE_VAR)
             .unwrap_or(5),
     )
 }
@@ -329,9 +356,7 @@ fn evict_after_idle() -> Duration {
 /// CAOS_EVICT_AFTER_IDLE_MAX_SECS.
 fn evict_after_idle_max() -> Duration {
     Duration::from_secs(
-        std::env::var("CAOS_EVICT_AFTER_IDLE_MAX_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
+        secs_from_env(EVICT_AFTER_IDLE_MAX_VAR)
             .unwrap_or(3600),
     )
 }
@@ -2793,6 +2818,33 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn a_mistyped_timeout_is_an_error_and_not_the_default() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let parse = |value: Option<&str>| parse_secs("CAOS_X_SECS", value.map(OsString::from));
+        for (value, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("  "), None),
+            (Some("7200"), Some(7200)),
+            (Some(" 15\n"), Some(15)),
+            (Some("0"), Some(0)),
+        ] {
+            assert_eq!(parse(value), Ok(expected), "{value:?}");
+        }
+        for value in ["2h", "7200s", "-1", "1.5", "1 0", "18446744073709551616"] {
+            assert_eq!(
+                parse(Some(value)),
+                Err(format!(
+                    "CAOS_X_SECS must be a whole number of seconds, not {value:?}"
+                )),
+            );
+        }
+        let not_unicode = OsString::from_vec(vec![b'1', 0xff]);
+        assert!(parse_secs("CAOS_X_SECS", Some(not_unicode)).is_err());
     }
 
     #[test]
