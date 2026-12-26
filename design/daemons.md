@@ -384,7 +384,8 @@ leaves), when an owner parks (an owner that was busy at enqueue leaves for the
 job still waiting), and by the server's one-second sweep (an owner skipped at
 either point because it had only just become idle leaves once it has been idle
 long enough). A waiting job evicts one owner, not one per owner that parks: the one
-idle longest, and none while a warm runner that belongs to nobody could leave instead.
+whose image asks for the shortest idle period, of those the one idle longest, and none
+while a warm runner that belongs to nobody could leave instead.
 
 The idle period exists because eviction under pressure feeds itself: an owner
 evicted the moment it parks makes its instance's next message pay a cold start,
