@@ -5613,11 +5613,7 @@ mod base_image_tests {
             base_layers("img", &manifest).unwrap(),
             [
                 ("m".to_string(), "sha256:aa".to_string(), 7),
-                (
-                    OCI_LAYER_MEDIA_TYPE.to_string(),
-                    "sha256:bb".to_string(),
-                    9
-                ),
+                (OCI_LAYER_MEDIA_TYPE.to_string(), "sha256:bb".to_string(), 9),
             ]
         );
         let config = json!({"rootfs": {"diff_ids": ["sha256:cc", "sha256:dd"]}});
