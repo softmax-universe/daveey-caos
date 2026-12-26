@@ -398,6 +398,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// Make every ref write in `git_dir` hang once git holds its locks.
+    pub(crate) fn hang_ref_writes(git_dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = git_dir.join("hooks/reference-transaction");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        // Its output is closed so the orphaned sleep holds no pipe of ours.
+        let script = "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nexec sleep 30 >/dev/null 2>&1\n";
+        fs::write(&hook, script).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Stopped at its deadline, not before the hang began nor after it ended.
+    pub(crate) fn assert_stopped_at_deadline(started: std::time::Instant) {
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(25),
+            "{elapsed:?}"
+        );
+    }
+
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
