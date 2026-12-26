@@ -17,8 +17,7 @@ their store is on the machine's own disk and goes with it. A new machine first c
 the core of the commits in `/daveey-caos/core-revisions` from the Nix cache
 (`../store-fill.nix`), so its first build needs no compiling of dependencies. It also
 fetches the large worker images that the other machines run, for at most three minutes
-(`../image-fill.nix`). All nix jobs of a machine together get at most 300 of the disk's
-500 MB/s, so that the containers of other jobs still start while one writes a lot.
+(`../image-fill.nix`).
 
 Different from production: the groups follow the work. The container group:
 

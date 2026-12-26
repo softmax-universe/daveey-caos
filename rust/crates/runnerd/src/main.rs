@@ -38,8 +38,6 @@
 //! (default `caos-net`), `CAOS_DOCKER_BIN` (default `docker`),
 //! `CAOS_DOCKER_ARGS` (global flags before `run`, e.g.
 //! `--remote --url unix://…` for the socket-delegation backend),
-//! `CAOS_DOCKER_CGROUP_PARENT` (the cgroup the containers go under, whose limits
-//! they then share, e.g. a systemd slice; unset means the engine's own),
 //! `CAOS_RUNNER_SOCKET` (an engine socket, granted only to images that declare
 //! `CAOS_GRANT_ENGINE_SOCKET=1` in their own config env; `CAOS_GRANT_VOLUMES`
 //! is declared the same way and backs the listed mountpoints with persistent
@@ -229,8 +227,6 @@ struct Config {
     volumes: bool,
     slots: u32,
     network: String,
-    /// The cgroup that the containers go under, whose limits they then share.
-    cgroup_parent: Option<String>,
     docker_bin: String,
     /// Global args inserted *before* the `run` subcommand — e.g.
     /// `--remote --url unix://…` so an INNER runnerd delegates to an outer
@@ -509,9 +505,6 @@ fn main() {
         token,
         slots: env_or("CAOS_RUNNER_SLOTS", "8").parse().unwrap_or(8),
         network: env_or("CAOS_DOCKER_NETWORK", "caos-net"),
-        cgroup_parent: std::env::var("CAOS_DOCKER_CGROUP_PARENT")
-            .ok()
-            .filter(|s| !s.is_empty()),
         docker_bin: env_or("CAOS_DOCKER_BIN", "docker"),
         docker_args: std::env::var("CAOS_DOCKER_ARGS")
             .unwrap_or_default()
@@ -974,9 +967,6 @@ fn container_command(config: &Config, slot: u32, job: &Job, name: &str, verb: &s
         // the store's disk at ~19 MB/s in a suite run, fsyncing as it went, on
         // the volume whose fsync latency is what every container start waits on.
         .args(["--log-driver", "none"]);
-    if let Some(parent) = &config.cgroup_parent {
-        command.args(["--cgroup-parent", parent]);
-    }
     // One inspect answers both grants, memoized together.
     let grants = image_grants(config, &job.image_ref);
     if let Some(sock) = &config.socket {
@@ -1644,7 +1634,6 @@ mod tests {
             volumes: false,
             slots: 1,
             network: String::new(),
-            cgroup_parent: None,
             docker_bin: std::env::current_exe()
                 .unwrap()
                 .to_str()
