@@ -1585,7 +1585,8 @@ mod tests {
         let refs = ["refs/caos/req/a", "refs/caos/res/b"];
         let dir = repo_with_refs("sweep-hung-test", &refs);
         let path = dir.to_str().unwrap();
-        hang_ref_writes(&dir);
+        // git takes each ref's lock first, then waits on this one.
+        let held = hang_ref_writes(&dir, "packed-refs");
 
         let started = std::time::Instant::now();
         let error = sweep_request_refs(path, Duration::ZERO).unwrap_err();
