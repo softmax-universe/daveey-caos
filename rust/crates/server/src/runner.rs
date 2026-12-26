@@ -2194,7 +2194,7 @@ fn sweep_silent(st: &mut State, now: Instant) {
             log_line!("caos-server: no word from the runner of job {arg_tree}; failing it");
             fail_unheard(st, id, "the runner of this job is gone");
         } else if let Some(tenure) = starting {
-            eprintln!("caos-server: owner {tenure} is gone before its first renewal");
+            log_line!("caos-server: owner {tenure} is gone before its first renewal");
             lapse_owner(st, &tenure);
         }
         // From its first renewal on, the lease watches a job of an instance.
