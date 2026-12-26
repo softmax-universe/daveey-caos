@@ -66,3 +66,17 @@ that gap to less than a minute, with the copies `offsite.sh` keeps in S3.
 
 Reading the disk is slow at first, because AWS fetches a block when it is first
 read. All of 6.3 GB took 19 minutes. The server works meanwhile.
+
+## Packing the old files of the store
+
+`pack.sh` puts the store's old single files into packs every hour (`pack.nix`), and later
+removes the files. It runs only while `/data/caos/pack-allowed` is there. `create.sh pack-alarm`
+makes the alarm that says when no round has ended well for three hours.
+
+- After a failed run, a `systemctl stop caos-pack` in the middle of one, or a power cut the
+  file is called `pack-stopped` or `pack-running`, and nothing runs any more. Look into
+  `journalctl -u caos-pack`, then rename it to `pack-allowed`.
+- To check the store by hand without a run in between: `flock /data/caos/stack/pack.lock git fsck ...`.
+- Before the server goes back to a version from before the packs with a `.keep`, first
+  `systemctl stop caos-pack.timer caos-pack`: that version's `stack/explode-packs` takes every
+  pack apart, and a run beside it could remove files that have just become the only copy.

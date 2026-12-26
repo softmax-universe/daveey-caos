@@ -1,6 +1,13 @@
 # Puts the old single files of the git store into packs every hour (pack.sh), so that
-# the disk fills more slowly. A run that fails shows as a failed unit and is the last one,
-# until someone has looked and made `pack-allowed` again.
+# the disk fills more slowly. After a run that did not end well there is no other, until
+# someone has looked and made `/data/caos/pack-allowed` again:
+#
+#   pack-allowed   packing may run
+#   pack-running   it runs, or the machine went down while it did
+#   pack-stopped   it failed or was stopped
+#
+# The alarm on `daveey-caos PackingGood` (`create.sh pack-alarm`) says when no round has
+# ended well for three hours.
 { pkgs, ... }:
 {
   systemd.timers.caos-pack = {
@@ -20,6 +27,7 @@
       ];
     };
     path = [
+      pkgs.awscli2
       pkgs.diffutils
       pkgs.findutils
       pkgs.gitMinimal
@@ -28,14 +36,27 @@
       pkgs.util-linux
     ];
     # On the disk of the system: why, pack.sh says.
-    environment.PACK_WORK = "/var/lib/caos-pack/build";
+    environment = {
+      PACK_WORK = "/var/lib/caos-pack/build";
+      PACK_METRIC = "daveey-caos";
+      AWS_DEFAULT_REGION = "us-west-2";
+    };
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "${pkgs.runtimeShell} ${./pack.sh} /data/caos/stack/git";
-      # With "+" because only this may write there.
+      # Both with "+": the run itself may not write there. On the disk before the run begins,
+      # so that a power cut counts as a run that failed.
+      ExecStartPre = "+${pkgs.writeShellScript "caos-pack-before" ''
+        set -e
+        ${pkgs.coreutils}/bin/mv /data/caos/pack-allowed /data/caos/pack-running
+        ${pkgs.coreutils}/bin/sync /data/caos
+      ''}";
       ExecStopPost = "+${pkgs.writeShellScript "caos-pack-after" ''
-        if [ "$SERVICE_RESULT" != success ] && [ -e /data/caos/pack-allowed ]; then
-          ${pkgs.coreutils}/bin/mv /data/caos/pack-allowed /data/caos/pack-stopped
+        [ -e /data/caos/pack-running ] || exit 0
+        if [ "$SERVICE_RESULT" = success ]; then
+          ${pkgs.coreutils}/bin/mv /data/caos/pack-running /data/caos/pack-allowed
+        else
+          ${pkgs.coreutils}/bin/mv /data/caos/pack-running /data/caos/pack-stopped
           echo "caos-pack: failed ($SERVICE_RESULT), no more runs until pack-allowed is back" >&2
         fi
       ''}";

@@ -175,6 +175,12 @@ restore() {
     if [ -n "$have" ]; then echo "caos-offsite: there is no store with anything" >&2; return 1; fi
     git init -q --bare "$git"
   fi
+  # A snapshot also has the permission to pack, and packing must not begin in the middle.
+  exec 8>> "$git/../pack.lock"
+  if ! flock -n 8; then
+    echo "caos-offsite: waiting until packing is done"
+    flock 8
+  fi
   # A snapshot may be from a time when a pack was locked by hand.
   chattr -i "$git"/objects/pack/*.pack 2>/dev/null || true
   work=$(mktemp -d "$git/../offsite.XXXXXX")

@@ -135,6 +135,45 @@ cat "$dir/good" > "$pack"
 pack
 [ "$(files)" = 0 ] || fail "files stay beside a good pack"
 
+# The same when it goes bad after a run that found it whole.
+pack=$(ls -S "$store/objects/pack"/*.pack | head -n 1)
+hash=$(git show-index < "${pack%.pack}.idx" | sort -n | sed -n '3s/^[0-9]* \([0-9a-f]*\).*/\1/p')
+cp "$pack" "$dir/good"
+g cat-file --batch-check='%(objecttype)' <<< "$hash" > "$dir/type"
+g cat-file "$(cat "$dir/type")" "$hash" > "$dir/object"
+offset=$(git show-index < "${pack%.pack}.idx" | sort -n | sed -n '3s/ .*//p')
+chmod +w "$pack"
+printf 'XXXXXXXX' | dd of="$pack" bs=1 seek=$((offset + 4)) conv=notrunc status=none
+file=$store/objects/${hash:0:2}/${hash:2}
+git init -q --bare "$dir/other"
+git --git-dir="$dir/other" hash-object -w -t "$(cat "$dir/type")" --stdin < "$dir/object" > /dev/null
+cp "$dir/other/objects/${hash:0:2}/${hash:2}" "$file"
+age
+if "$here/pack.sh" "$store" > /dev/null 2>&1; then fail "a pack that went bad later went unseen"; fi
+[ -e "$file" ] || fail "the good file of an object went although the pack is bad"
+cat "$dir/good" > "$pack"
+pack
+[ ! -e "$file" ] || fail "a file stays beside a good pack"
+
+# A pack without .keep may go at any start of the stack: no file goes for it.
+write 1600 1605
+age
+g pack-objects -q "$store/objects/pack/pack" < <(tail -n 6 "$dir/written" | tr ' ' '\n') > "$dir/name"
+left=$(files)
+"$here/pack.sh" "$store" > "$dir/log"
+[ "$(files)" = "$left" ] || fail "files went that only a pack without .keep has"
+rm -f "$store/objects/pack/pack-$(cat "$dir/name")".*
+tr ' ' '\n' < "$dir/written" | g cat-file --batch-check | grep missing && fail "lost with a pack without .keep"
+pack
+[ "$(files)" = 0 ] || fail "files stay beside their new pack"
+
+# A restore waits for the lock.
+flock "$dir/r/pack.lock" sleep 3 &
+sleep 0.5
+"$here/offsite.sh" restore "$dir/r/git" > "$dir/log" 2>&1 || { cat "$dir/log" >&2; fail "restore"; }
+grep -q 'waiting until packing is done' "$dir/log" || fail "a restore did not wait"
+wait $!
+
 # What cannot be read is not packed, and nothing is removed.
 echo broken | g hash-object -w --stdin > "$dir/hash"
 hash=$(cat "$dir/hash")

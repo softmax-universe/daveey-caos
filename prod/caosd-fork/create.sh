@@ -10,6 +10,7 @@
 #   ./create.sh watch                    hourly snapshots too, and an alarm on the data disk
 #   ./create.sh offsite <bucket>         the bucket for copies of the store (offsite.sh)
 #   ./create.sh offsite-read <bucket> on for a restore the server may read them; then: off
+#   ./create.sh pack-alarm               tells when packing (pack.sh) stops
 #   ./create.sh deploy <rev>             start applying the caosd-fork role at <rev>
 #   ./create.sh deploy-status            how far that is ("exited" and "success" when done)
 #
@@ -156,6 +157,15 @@ offsite-read)
     *) echo "offsite-read <bucket> on, or off" >&2; exit 2 ;;
   esac
   ;;
+pack-alarm)
+  # Once `pack-allowed` is there: until then no round ends well.
+  topic=$(q sns create-topic --name daveey-caos-alarms --query TopicArn)
+  aws cloudwatch put-metric-alarm --alarm-name daveey-caos-packing \
+    --alarm-description "No packing round has ended well for three hours: see /data/caos/pack-stopped, pack-running and who holds /data/caos/stack/pack.lock." \
+    --namespace daveey-caos --metric-name PackingGood --statistic Sum --period 3600 \
+    --evaluation-periods 3 --threshold 1 --comparison-operator LessThanThreshold --treat-missing-data breaching \
+    --alarm-actions "$topic" --ok-actions "$topic"
+  ;;
 deploy)
   rev="${2:?deploy needs the commit of the fork}"
   on_host 7200 "set -eu
@@ -184,5 +194,5 @@ deploy-status)
 systemctl show caos-deploy -p ActiveState -p SubState -p Result
 systemctl is-active caosd; journalctl -u caos-deploy -n 15 -o cat --no-pager; df -h / /data"
   ;;
-*) echo "usage: $0 check|machine|watch|deploy <rev>|deploy-status" >&2; exit 2 ;;
+*) echo "usage: $0 check|machine|watch|pack-alarm|deploy <rev>|deploy-status" >&2; exit 2 ;;
 esac

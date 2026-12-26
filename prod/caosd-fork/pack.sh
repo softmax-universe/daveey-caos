@@ -11,8 +11,8 @@
 #  1. A pack is only added. It gets into the store when all in it has been read back and
 #     compared with the list. No pack is ever changed or removed, because a reader may
 #     have it open (design/loose-object-store.md: a live repack crashed readers).
-#  2. A single file goes a run later at the earliest, when its object is in a pack. A
-#     reader looks into the packs, then at the single file, and when it finds neither
+#  2. A single file goes a run later at the earliest, when its object has been read out of
+#     a pack in the same run. A reader looks into the packs, then at the single file, and when it finds neither
 #     looks for new packs. So it finds the object at every moment.
 #
 # It does not use `git prune-packed`: that also removes a folder that has become empty,
@@ -22,7 +22,7 @@
 # file before it writes. The next run removes it.
 set -euo pipefail
 
-git=${1:?the git directory}
+git=$(cd "${1:?the git directory}" && pwd)
 minutes=${PACK_AGE_MINUTES:-60} # younger files stay as they are: they are read most
 least=${PACK_LEAST:-300000}      # fewer files are not worth a pack: a reader looks into each
 most=${PACK_MOST:-500000}        # one pack: a run that is stopped loses all its reading
@@ -32,7 +32,6 @@ objects=$git/objects
 # written there, so also for a large pack.
 build=${PACK_WORK:-$git/../pack-build}
 work=$git/../pack-work # on the same disk, so that a pack gets its place by a rename
-checked=$git/../pack-checked # the packs that were read back from the store
 export LC_ALL=C
 
 say() { echo "caos-pack: $*"; }
@@ -45,8 +44,17 @@ flock -n 9 || { say "a check, a full copy or another run has the store: nothing 
 # What a run that was killed left behind. Nobody else packs here.
 rm -rf "$work" "$build"
 mkdir "$work" "$build"
-touch "$checked"
 find "$objects/pack" -ignore_readdir_race -maxdepth 1 -name 'tmp_*' -mmin +60 -delete
+
+# The end of a round that was not skipped, for the alarm: it also has to tell when a lock is
+# never given back.
+good() {
+  rm -rf "$work" "$build"
+  if [ -n "${PACK_METRIC:-}" ]; then
+    timeout 60 aws cloudwatch put-metric-data --namespace "$PACK_METRIC" --metric-name PackingGood \
+      --value 1 --unit Count || say "the metric could not be sent"
+  fi
+}
 
 ids_of() { # <idx file>, sorted as the index is
   git show-index < "$1" | cut -d' ' -f2
@@ -97,17 +105,22 @@ for idx in "$objects"/pack/pack-*.idx; do
   if [ ! -e "$idx" ]; then continue; fi
   ids_of "$idx" | comm -12 "$build/old" - > "$build/of-this"
   if [ ! -s "$build/of-this" ]; then continue; fi
-  # Before the first files go that a pack has, it is read once more from the store's own
-  # disk, every object of it. If anything is wrong the run ends here, with all files left.
-  pack=${idx##*/}
-  pack=${pack%.idx}
-  if ! grep -qxF "$pack" "$checked"; then
-    (cd "$build" && GIT_CEILING_DIRECTORIES=$PWD git index-pack --threads=1 -o check.idx "${idx%.idx}.pack") > /dev/null
-    cmp "$build/check.idx" "$idx"
-    rm -f "$build/check.idx" "$build/check.rev"
-    echo "$pack" >> "$checked"
-    say "$pack is whole"
-  fi
+  # Without a `.keep` stack/explode-packs may take the pack apart while this runs, and then
+  # the files are all there is. Their objects go into a new pack below.
+  half=${idx%.idx}
+  if [ ! -e "$half.keep" ]; then continue; fi
+  # Only what was read from this pack in this very run goes, because a pack that was whole
+  # yesterday may be damaged today. `only` sees nothing but this pack, and git index-pack
+  # works out each hash again. If anything is wrong the run ends here, with all files left.
+  rm -rf "$build/only" "$build"/check.*
+  git init -q --bare "$build/only"
+  ln -s "$half.pack" "$half.idx" "$build/only/objects/pack/"
+  git --git-dir="$build/only" pack-objects -q --stdout --threads=1 --window=0 \
+    < "$build/of-this" > "$build/check.pack"
+  (cd "$build" && GIT_CEILING_DIRECTORIES=$PWD git index-pack --threads=1 check.pack) > /dev/null
+  ids_of "$build/check.idx" | cmp - "$build/of-this"
+  rm -rf "$build/only" "$build"/check.*
+  say "$(wc -l < "$build/of-this") objects read back from ${half##*/}"
   cat "$build/of-this" >> "$build/twice.all"
 done
 sort -u "$build/twice.all" > "$build/twice"
@@ -122,7 +135,7 @@ comm -23 "$build/old" "$build/twice" > "$build/new"
 count=$(wc -l < "$build/new")
 if [ "$count" -lt "$least" ]; then
   say "$count old files: no new pack"
-  rm -rf "$work" "$build"
+  good
   exit 0
 fi
 
@@ -142,4 +155,4 @@ name=$(cd "$build" && GIT_CEILING_DIRECTORIES=$PWD git index-pack --threads=1 --
 ids_of "$build/new.idx" | cmp - "$build/ids"
 place "$build/new" "pack-$name" pack rev idx
 say "$count files put into one pack of $(stat -c %s "$objects/pack/pack-$name.pack") bytes"
-rm -rf "$work" "$build"
+good
