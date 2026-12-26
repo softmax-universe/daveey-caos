@@ -98,7 +98,8 @@ A slot is one or the other except for the moment between a job's result and
 the next poll, so `busy / (busy + idle)` is the pool's utilization wherever its
 slots run. The runner-prod hosts scale on it (prod/README.md, "Autoscaling").
 Pool-pinned work, such as the nix runner's, is in neither count: adding generic
-hosts cannot serve it.
+hosts cannot serve it. Nor is the work of hosts and native runners, which names
+its pool by its image.
 
 ### `caos_git_reads_total` and `caos_git_writes_total`
 

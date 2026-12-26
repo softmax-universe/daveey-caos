@@ -343,8 +343,9 @@ in
     # runnerd tells the resident ones (CAOS_RESIDENT=1, an agent's daemon) to
     # leave, and exits after the last. One from an older image does not know the
     # signal; it is stopped once the rest are done, and a lapsed lease fails a
-    # job it held instead of hanging it. Then the host tells the group to go on. The names are those of metta's devops/tf/caos/runner.tf; the
-    # hook's own timeout terminates the host if this never answers.
+    # job it held instead of hanging it. Then the host tells the group to go on.
+    # The names are those of metta's devops/tf/caos/runner.tf; the hook's own
+    # timeout terminates the host if this never answers.
     systemd.services.caos-runner-drain = lib.mkIf cfg.autoscaled {
       description = "Drain this runner before its autoscaling group terminates it";
       wantedBy = [ "multi-user.target" ];
@@ -353,6 +354,7 @@ in
         pkgs.curl
         pkgs.gnugrep
         pkgs.awscli2
+        config.systemd.package
         config.virtualisation.docker.package
       ];
       serviceConfig = {
@@ -372,10 +374,6 @@ in
         done
         echo "caos-runner-drain: terminating; taking no more jobs" >&2
         touch ${drainingMark}
-        # It may be gone already: this unit starts again after a failure.
-        if [ -n "$(docker ps -q --filter name='^caos-runner$')" ]; then
-          docker kill --signal USR1 caos-runner >/dev/null
-        fi
         workers() {
           docker ps -q --filter label=caos.runnerd.owner
         }
@@ -384,8 +382,14 @@ in
           env=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$1")
           [ -n "$(grep -x CAOS_RESIDENT=1 <<<"$env")" ]
         }
+        # runnerd ends once it is drained, and its unit with it. Told again each
+        # time, because a container that is still starting does not hear it. No
+        # worker for two minutes is enough as well: then only resident ones that
+        # do not know the signal keep runnerd, not a poll that still brings a job.
         deadline=$((SECONDS + 45 * 60))
-        while [ "$SECONDS" -lt "$deadline" ]; do
+        quiet=0
+        while [ "$SECONDS" -lt "$deadline" ] && systemctl is-active --quiet caos-runner; do
+          docker kill --signal USR1 caos-runner >/dev/null 2>&1 || true
           running=0
           for c in $(workers); do
             if ! resident "$c"; then
@@ -393,9 +397,14 @@ in
             fi
           done
           if [ "$running" -eq 0 ]; then
+            quiet=$((quiet + 1))
+          else
+            quiet=0
+            echo "caos-runner-drain: $running worker(s) still running" >&2
+          fi
+          if [ "$quiet" -gt 12 ]; then
             break
           fi
-          echo "caos-runner-drain: $running worker(s) still running" >&2
           sleep 10
         done
         left=$(workers)

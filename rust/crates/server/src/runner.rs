@@ -1002,7 +1002,7 @@ pub(crate) fn metrics() -> String {
         "# HELP caos_runner_parked_polls Runner polls parked on the server: idle capacity.\n\
          # TYPE caos_runner_parked_polls gauge\n\
          caos_runner_parked_polls {}\n\
-         # HELP caos_runner_generic_slots Slots of the generic pool (no required-* pool): busy (running a job) or idle (parked on a poll).\n\
+         # HELP caos_runner_generic_slots Slots of the generic pool (no required-* pool, no host or native work): busy (running a job) or idle (parked on a poll).\n\
          # TYPE caos_runner_generic_slots gauge\n\
          caos_runner_generic_slots{{state=\"busy\"}} {busy}\n\
          caos_runner_generic_slots{{state=\"idle\"}} {idle}\n",
