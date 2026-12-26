@@ -1239,37 +1239,51 @@ fn sweep_request_refs(git_dir: &str, keep: Duration) -> Result<usize, String> {
     }
     // Through git rather than by unlinking: it takes the same locks the
     // push path does, and it copes with a ref that has been packed since.
-    let mut child = std::process::Command::new("git")
+    use std::io::{Read, Write};
+    let pipe = || std::io::pipe().map_err(|e| format!("making a pipe to git update-ref: {e}"));
+    let (stdin, mut input) = pipe()?;
+    let (mut errors, stderr) = pipe()?;
+    let mut command = std::process::Command::new("git");
+    command
         .envs(git_env())
         .args(["-C", git_dir, "update-ref", "--stdin"])
-        .stdin(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("starting git update-ref: {e}"))?;
-    let written = match child.stdin.take() {
-        Some(mut stdin) => {
-            use std::io::Write;
-            stdin.write_all(stale.as_bytes())
-        }
-        None => Err(std::io::Error::other("no pipe to its stdin")),
-    };
-    // Waited for even after a failed write: git's stderr says why.
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("waiting for git update-ref: {e}"))?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
+        .stdin(stdin)
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr);
+    // Both pipes are served from threads, so that a git that stops reading or
+    // never finishes cannot hold this one past the deadline.
+    let writer = std::thread::spawn(move || input.write_all(stale.as_bytes()));
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        errors.read_to_end(&mut text).map(|_| text)
+    });
+    let status = compute::ref_write_within(&mut command, SWEEP_GIT_TIMEOUT);
+    // It holds this process's copies of git's ends: neither thread ends first.
+    drop(command);
+    // Returning here leaves the threads to end when the pipes close. Joining
+    // them could wait on a process git started and left behind.
+    let status = status
+        .map_err(|e| format!("running git update-ref: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "git update-ref stopped after {}s without finishing",
+                SWEEP_GIT_TIMEOUT.as_secs()
+            )
+        })?;
+    let written = writer.join().expect("ref writer");
+    let stderr = reader
+        .join()
+        .expect("stderr reader")
+        .map_err(|e| format!("reading git update-ref's stderr: {e}"))?;
+    let stderr = String::from_utf8_lossy(&stderr);
     let stderr = stderr.trim();
     if let Err(e) = written {
         return Err(format!(
-            "writing to git update-ref: {e} ({}: {stderr})",
-            output.status
+            "writing to git update-ref: {e} ({status}: {stderr})"
         ));
     }
-    if !output.status.success() {
-        return Err(format!(
-            "git update-ref exited with {}: {stderr}",
-            output.status
-        ));
+    if !status.success() {
+        return Err(format!("git update-ref exited with {status}: {stderr}"));
     }
     // A warning from a successful run still reaches the log.
     if !stderr.is_empty() {
