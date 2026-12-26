@@ -18,14 +18,25 @@ pub(crate) struct TreeEntry {
     pub(crate) oid: gix::ObjectId,
 }
 
+/// Do `find` once more if it fails, with every pack's index loaded. gix looks at an
+/// object's own file before it loads another index, and stops there: at an empty file,
+/// which a power cut can leave, and at one that `prod/caosd-fork/pack.sh` removes just
+/// then. The object is in a pack all the same.
+pub(crate) fn look<T, E>(repo: &gix::Repository, find: impl Fn() -> Result<T, E>) -> Result<T, E> {
+    find().or_else(|_| {
+        // Only a search for what is nowhere gets to the last index.
+        repo.has_object(gix::ObjectId::null(gix::hash::Kind::Sha1));
+        find()
+    })
+}
+
 /// `GET /object/<hash>` — return the serialized object: git's native
 /// `<type> <size>\0<content>` form (uncompressed).
 pub(crate) fn get_object(config: &Config, hash: &str) -> Result<Vec<u8>, HttpError> {
     let repo = config.repo.to_thread_local();
     let id = gix::ObjectId::from_hex(hash.as_bytes())
         .map_err(|err| HttpError::new(400, format!("invalid hash: {err}")))?;
-    let object = repo
-        .find_object(id)
+    let object = look(&repo, || repo.find_object(id))
         .map_err(|err| HttpError::new(404, format!("object not found: {err}")))?;
     let mut out = format!("{} {}\0", object.kind, object.data.len()).into_bytes();
     out.extend_from_slice(&object.data);
@@ -40,7 +51,7 @@ pub(crate) fn head_object(config: &Config, hash: &str) -> Result<Vec<u8>, HttpEr
     let repo = config.repo.to_thread_local();
     let id = gix::ObjectId::from_hex(hash.as_bytes())
         .map_err(|err| HttpError::new(400, format!("invalid hash: {err}")))?;
-    repo.find_header(id)
+    look(&repo, || repo.find_header(id))
         .map_err(|err| HttpError::new(404, format!("object not found: {err}")))?;
     Ok(Vec::new())
 }
@@ -161,7 +172,11 @@ fn require_object(
     expected: Kind,
     staged: &dyn Fn(&gix::ObjectId) -> Option<Kind>,
 ) -> Result<(), HttpError> {
-    let stored = || repo.find_header(id).ok().map(|header| header.kind());
+    let stored = || {
+        look(repo, || repo.find_header(id))
+            .ok()
+            .map(|header| header.kind())
+    };
     let kind = staged(&id).or_else(stored).ok_or_else(|| {
         HttpError::new(
             400,
@@ -279,8 +294,7 @@ pub(crate) fn fetch_object(config: &Config, hash: &str) -> Result<(String, Vec<u
     let repo = config.repo.to_thread_local();
     let id = gix::ObjectId::from_hex(hash.as_bytes())
         .map_err(|e| format!("invalid hash {hash}: {e}"))?;
-    let object = repo
-        .find_object(id)
+    let object = look(&repo, || repo.find_object(id))
         .map_err(|e| format!("object {hash} not found: {e}"))?;
     Ok((object.kind.to_string(), object.data.clone()))
 }

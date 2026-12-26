@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 
 use crate::eval_cache::Value;
+use crate::storage::look;
 use crate::Config;
 
 /// One entry of a tree, as far as following a path needs it.
@@ -117,7 +118,10 @@ struct Store<'a> {
 impl Source for Store<'_> {
     fn children(&self, tree: &str) -> Option<HashMap<String, Child>> {
         let oid = gix::ObjectId::from_hex(tree.as_bytes()).ok()?;
-        let object = self.repo.find_object(oid).ok()?.try_into_tree().ok()?;
+        let object = look(&self.repo, || self.repo.find_object(oid))
+            .ok()?
+            .try_into_tree()
+            .ok()?;
         let decoded = object.decode().ok()?;
         let mut children = HashMap::new();
         for entry in &decoded.entries {
@@ -135,7 +139,10 @@ impl Source for Store<'_> {
 
     fn commit_tree(&self, commit: &str) -> Option<String> {
         let oid = gix::ObjectId::from_hex(commit.as_bytes()).ok()?;
-        let object = self.repo.find_object(oid).ok()?.try_into_commit().ok()?;
+        let object = look(&self.repo, || self.repo.find_object(oid))
+            .ok()?
+            .try_into_commit()
+            .ok()?;
         let tree = object.tree_id().ok()?;
         Some(tree.to_string())
     }

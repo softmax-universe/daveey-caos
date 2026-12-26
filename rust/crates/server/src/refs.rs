@@ -366,7 +366,7 @@ fn conflict(name: &str, current: &Value, expected: &str) -> HttpError {
 fn object_kind(objects: &gix::Repository, oid: &str) -> Result<gix::object::Kind, HttpError> {
     gix::ObjectId::from_hex(oid.as_bytes())
         .ok()
-        .and_then(|id| objects.find_header(id).ok())
+        .and_then(|id| crate::storage::look(objects, || objects.find_header(id)).ok())
         .map(|header| header.kind())
         .ok_or_else(|| {
             HttpError::new(

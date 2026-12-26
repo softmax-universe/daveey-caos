@@ -221,8 +221,7 @@ fn read(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpError> {
         };
         let blobs = entries.into_iter().filter(|(_, is_blob)| *is_blob);
         for (id, _) in blobs.take(MAX_BLOBS) {
-            let size = repo
-                .find_header(id)
+            let size = storage::look(&repo, || repo.find_header(id))
                 .map_or(u64::MAX, |header| header.size());
             if size <= upto && size <= room as u64 {
                 room = room.saturating_sub(send(id)?);
@@ -238,8 +237,11 @@ fn read(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpError> {
 /// The tree of the commit `id`, and what is directly in it: each entry's id, and
 /// whether it is a blob. `None` if `id` is not a stored commit.
 fn root_of(repo: &gix::Repository, id: ObjectId) -> Option<(ObjectId, Vec<(ObjectId, bool)>)> {
-    let commit = repo.find_object(id).ok()?.try_into_commit().ok()?;
-    let tree = commit.tree().ok()?;
+    let commit = storage::look(repo, || repo.find_object(id))
+        .ok()?
+        .try_into_commit()
+        .ok()?;
+    let tree = storage::look(repo, || commit.tree()).ok()?;
     let entries = tree
         .iter()
         .filter_map(Result::ok)
