@@ -295,7 +295,8 @@ fn records(config: &Config, scope: &str) -> Result<Vec<Record>, HttpError> {
     {
         return Ok(hit);
     }
-    let loaded: Vec<Record> = list_read(&config.redis_addr, &records_key(scope))
+    let key = records_key(scope);
+    let loaded: Vec<Record> = list_read(&config.redis_addr, &key)
         .map_err(|e| {
             let message = format!("secrets: reading the records of a scope: {e}");
             eprintln!("{message}");
