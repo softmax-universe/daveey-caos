@@ -76,6 +76,9 @@ makes the alarm that says when no round has ended well for three hours.
 - After a failed run, a `systemctl stop caos-pack` in the middle of one, or a power cut the
   file is called `pack-stopped` or `pack-running`, and nothing runs any more. Look into
   `journalctl -u caos-pack`, then rename it to `pack-allowed`.
+- To switch packing off: `systemctl stop caos-pack.timer`, which lets a run in progress end.
+  Until the next start of the machine, that is; for good, also delete `pack-allowed` once
+  `caos-pack` is inactive. During a run that does nothing: the file comes back after it.
 - To check the store by hand without a run in between: `flock /data/caos/stack/pack.lock git fsck ...`.
 - Before the server goes back to a version from before the packs with a `.keep`, first
   `systemctl stop caos-pack.timer caos-pack`: that version's `stack/explode-packs` takes every
