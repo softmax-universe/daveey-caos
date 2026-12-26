@@ -630,6 +630,47 @@ resource "aws_cloudwatch_metric_alarm" "cpu" {
   alarm_actions       = [aws_autoscaling_policy.one_more.arn]
 }
 
+# One machine can be full while the average says there is room: the server does not look
+# at the load when it hands out a job. One more machine then takes some of the next jobs.
+# Only one, because the busy machine stays busy, and each further one would help less.
+resource "aws_cloudwatch_metric_alarm" "busiest" {
+  alarm_name          = "daveey-caos-runner-busiest"
+  alarm_description   = "One container runner's processors are full, and the group has no extra machine."
+  evaluation_periods  = 3
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 1
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_autoscaling_policy.one_more.arn]
+
+  metric_query {
+    id          = "full"
+    expression  = "IF(busiest >= 85 AND machines <= ${var.runner_min}, 1, 0)"
+    label       = "A full machine, and no extra one"
+    return_data = true
+  }
+  metric_query {
+    id = "busiest"
+    metric {
+      namespace   = "AWS/EC2"
+      metric_name = "CPUUtilization"
+      dimensions  = { AutoScalingGroupName = aws_autoscaling_group.runner.name }
+      stat        = "Maximum"
+      period      = 60
+    }
+  }
+  # What the group wants: a machine that is on its way counts.
+  metric_query {
+    id = "machines"
+    metric {
+      namespace   = "AWS/AutoScaling"
+      metric_name = "GroupDesiredCapacity"
+      dimensions  = { AutoScalingGroupName = aws_autoscaling_group.runner.name }
+      stat        = "Maximum"
+      period      = 60
+    }
+  }
+}
+
 # The machines share a fixed set of runtimes out among them (prod/coglet-runner), so one
 # more takes runtimes over from the others, and a new one in place of a dead one finds
 # their coglets in Chaos.
