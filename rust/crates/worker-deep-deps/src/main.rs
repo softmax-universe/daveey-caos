@@ -383,8 +383,7 @@ mod tests {
     use super::*;
 
     fn parse(name: &str, text: &str) -> Result<Vec<(String, String)>, String> {
-        let file =
-            std::env::temp_dir().join(format!("deep-deps-{name}-{}", std::process::id()));
+        let file = std::env::temp_dir().join(format!("deep-deps-{name}-{}", std::process::id()));
         fs::write(&file, text).unwrap();
         let parsed = parse_deps(&file);
         fs::remove_file(&file).unwrap();
