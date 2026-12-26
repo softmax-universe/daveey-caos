@@ -5599,6 +5599,66 @@ mod registry_deadline_tests {
 }
 
 #[cfg(test)]
+mod base_image_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_good_base_image_is_read_whole() {
+        let manifest = json!({"layers": [
+            {"mediaType": "m", "digest": "sha256:aa", "size": 7},
+            {"digest": "sha256:bb", "size": 9},
+        ]});
+        assert_eq!(
+            base_layers("img", &manifest).unwrap(),
+            [
+                ("m".to_string(), "sha256:aa".to_string(), 7),
+                (
+                    OCI_LAYER_MEDIA_TYPE.to_string(),
+                    "sha256:bb".to_string(),
+                    9
+                ),
+            ]
+        );
+        let config = json!({"rootfs": {"diff_ids": ["sha256:cc", "sha256:dd"]}});
+        assert_eq!(
+            base_diff_ids("img", &config).unwrap(),
+            ["sha256:cc", "sha256:dd"]
+        );
+    }
+
+    #[test]
+    fn a_layer_without_a_digest_is_an_error() {
+        let manifest = json!({"layers": [{"size": 7}]});
+        assert_eq!(
+            base_layers("img", &manifest).unwrap_err(),
+            "base image img: manifest has no layers[0].digest"
+        );
+    }
+
+    #[test]
+    fn a_layer_without_a_size_is_an_error() {
+        let manifest = json!({"layers": [
+            {"digest": "sha256:aa", "size": 7},
+            {"digest": "sha256:bb"},
+        ]});
+        assert_eq!(
+            base_layers("img", &manifest).unwrap_err(),
+            "base image img: manifest has no layers[1].size"
+        );
+    }
+
+    #[test]
+    fn a_diff_id_that_is_not_a_string_is_an_error() {
+        let config = json!({"rootfs": {"diff_ids": ["sha256:cc", null]}});
+        assert_eq!(
+            base_diff_ids("img", &config).unwrap_err(),
+            "base image img: config has no rootfs.diff_ids[1] string"
+        );
+    }
+}
+
+#[cfg(test)]
 mod trace_label_tests {
     use super::trace_label;
 
