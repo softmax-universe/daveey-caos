@@ -224,6 +224,10 @@ the command that starts the work asks for its priority explicitly.
   (`high` >0, `normal` 0, `low` <0) beside `phase` (spec/metrics.md), and
   `/runner/pools` splits `queued_jobs` by the same bands in
   `queued_by_priority` (`{high, normal, low}`).
+- **Too few runners.** `lacking_runner` in `/runner/pools` counts the queued jobs that
+  one more runner would help: nobody has taken them for 5 s, and they wait neither for
+  their owner nor for a limit of their client. It can be above 0 while `idle_slots` is
+  too, because a warm runner of another image counts as idle.
 
 ### Limits per key
 

@@ -21,7 +21,7 @@ fetches the large worker images that the other machines run, for at most three m
 
 Different from production: the groups follow the work. The container group:
 
-* **More.** Each minute the server reports how many container and nix jobs have no slot
+* **More.** Each minute the server reports how many container and nix jobs lack a runner
   (`../queue-metric.nix`). After two such minutes an alarm adds a machine, or two for
   nine jobs and more. The server's own slots take the first jobs. With no machine at
   all, another alarm acts after one such minute. And one adds a machine when the

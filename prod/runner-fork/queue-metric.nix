@@ -3,8 +3,9 @@
 # and sooner by `WaitingWithoutMachine` when it has no machine at all.
 #
 # Only the pools `linux` and `linux-nix`: a job that needs a Mac cannot run on the
-# machines of that group, however many there are. A job that waits while a slot is
-# free waits for one busy worker, which another machine would not help either.
+# machines of that group, however many there are. And only jobs that lack a runner
+# (`lacking_runner`, design/runner-protocol.md), not those that wait for one busy worker.
+# Free slots say nothing: an idle worker of another image is one too.
 { config, pkgs, ... }:
 {
   systemd.timers.caos-queue-metric = {
@@ -46,7 +47,7 @@
         echo "asking for the queue failed (curl $status)" >&2
         exit "$status"
       }
-      waiting=$(jq '[.pools[] | select((.pool == "linux" or .pool == "linux-nix") and .idle_slots == 0) | .queued_jobs] | add // 0' <<<"$pools")
+      waiting=$(jq '[.pools[] | select(.pool == "linux" or .pool == "linux-nix") | .lacking_runner] | add // 0' <<<"$pools")
       # The same, but 0 as soon as any machine of the group has slots here: with none,
       # a job waits for a whole machine to start, so the alarm for this one acts sooner.
       alone=$(jq '[.pools[] | select(.pool == "linux" or .pool == "linux-nix")]
