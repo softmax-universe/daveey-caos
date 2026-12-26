@@ -56,7 +56,7 @@ and 815220db36a248028fdc79c13e9711cd (registry and skopeo deadlines).
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
 | Trace events. Queued to writer threads, dropped when the queue is full | `status::record`, `status::writer` | yes | yes | T-fail; T-trace, T-queue |
-| Log lines. `eprintln!` panics if stderr cannot be written. The sweeper, pruner and trace writer threads and the `ticket-lease` renewer write their lines with `log_line!` (`main.rs`), which ignores the error; a line added on their paths must too. A request thread still uses `eprintln!` in places and then loses its job (`threads::Pool::work`) | every file | the four threads: yes. Request threads: **no** | **no**: the write blocks, in places under a lock | `runner::tests::the_sweeper_survives_an_unwritable_stderr`, `tests::the_pruner_survives_an_unwritable_stderr` (in `main.rs`), `status::trace_writer_tests::a_trace_writer_survives_an_unwritable_stderr`, and the renewer's under Lease renewal (all failing, Linux). Hang: none |
+| Log lines. std's `eprintln!` panics if stderr cannot be written. The server crate shadows it with one that, like `log_line!` (`main.rs`), ignores the error, and denies `clippy::print_stderr`, which refuses `eprint!` and `std::eprintln!` | every file | yes | **no**: the write blocks, in places under a lock | `runner::tests::the_sweeper_survives_an_unwritable_stderr`, `tests::the_pruner_survives_an_unwritable_stderr` (in `main.rs`), `status::trace_writer_tests::a_trace_writer_survives_an_unwritable_stderr`, the renewer's under Lease renewal, and, for a request's threads, `redis_liveness_result_is_delivered_when_stderr_is_unwritable_too` (all failing, Linux). Hang: none |
 
 ## Admitting a request
 
