@@ -26,6 +26,7 @@ in
       pkgs.gawk
       pkgs.gitMinimal
       pkgs.gnutar
+      pkgs.util-linux
       pkgs.zstd
     ];
     environment = {

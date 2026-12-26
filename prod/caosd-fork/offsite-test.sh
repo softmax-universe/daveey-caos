@@ -148,6 +148,11 @@ g prune-packed
   fail "a pack is missing or different"
 echo 0 > "$OFFSITE_STATE/full"
 sleep 1.1
+step refs/heads/meanwhile five
+: > "$dir/pack.lock"
+flock "$dir/pack.lock" "$tool" once > /dev/null
+[[ "$(newest)" == *-part.tar.zst.age ]] || fail "a full copy while files are being removed"
+sleep 1.1
 "$tool" once > /dev/null
 [ "$(packs "$(newest)")" = 2 ] || fail "a full copy without all packs"
 

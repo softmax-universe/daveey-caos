@@ -26,11 +26,20 @@ that gap to less than a minute, with the copies `offsite.sh` keeps in S3.
 
 3. Attach it. It is `/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_<volume id
    without the dash>`; do not go by the label, the old disk has the same one.
-   Mount it somewhere else than `/data`, and see in `findmnt` that it is the copy.
-4. Before anything starts on it: move `caos/stack/iroh` and
-   `caos/stack/iroh-runner` in the copy aside. They hold the keys of the tickets as
-   of the snapshot, revoked ones too. The start makes new keys. Two listeners with
+   **Before anything else, give it another label: `e2label <device> restored`.** The
+   machine finds `/data` by the label, so with two of them a reboot can start the
+   services on the copy, with the keys of the real server. That has happened on a test
+   machine. Mount it somewhere else than `/data`, and see in `findmnt` that it is the
+   copy.
+4. Before anything starts on it: move every folder whose name begins with `iroh`, in
+   `caos/` and in `caos/stack/` of the copy, aside. They hold the keys of the tickets
+   as of the snapshot, revoked ones too. The start makes new keys. Two listeners with
    one key must never be online together.
+
+   For a test on another machine, delete them in the copy, and `caos/runner-token.env`
+   too, and mask `caosd` and `caos-offsite` there (`systemctl mask`, which lasts over a
+   boot) before the disk is attached. Take `caos/offsite.key` out of the copy when step 5
+   is done. Detach the copy before the machine reboots.
 5. Bring the store in the copy up to the last copy in S3, with the target from
    `caos/offsite.env`. It ends with `git fsck` and "complete"; a badly formed tree that it
    names was stored like that and is no loss. It moves the refs of the snapshot to
@@ -53,8 +62,8 @@ that gap to less than a minute, with the copies `offsite.sh` keeps in S3.
    read before this, and `off` ends that. Compare the number of refs with what you expect.
    After a restore the copying starts a new chain: remove `/var/lib/caos-offsite` if this
    machine copied before.
-6. Stop `caosd`. Unmount and detach the old disk, and keep it. Mount the copy at
-   `/data` and start `caosd`.
+6. Stop `caosd`. Unmount and detach the old disk, and keep it. Only then give the copy
+   the label back (`e2label <device> caos-data`), mount it at `/data` and start `caosd`.
 7. Put the new tickets into their secrets, never through a log or a terminal:
    `runner-ticket/server` (without `caos://`), `runner-ticket/registry`,
    `runner-ticket/redis`, `coglet-runner/ticket`, `cogora-hub/ticket` and
@@ -66,3 +75,20 @@ that gap to less than a minute, with the copies `offsite.sh` keeps in S3.
 
 Reading the disk is slow at first, because AWS fetches a block when it is first
 read. All of 6.3 GB took 19 minutes. The server works meanwhile.
+
+## Packing the old files of the store
+
+`pack.sh` puts the store's old single files into packs every hour (`pack.nix`), and later
+removes the files. It runs only while `/data/caos/pack-allowed` is there. `create.sh pack-alarm`
+makes the alarm that says when no round has ended well for three hours.
+
+- After a failed run, a `systemctl stop caos-pack` in the middle of one, or a power cut the
+  file is called `pack-stopped` or `pack-running`, and nothing runs any more. Look into
+  `journalctl -u caos-pack`, then rename it to `pack-allowed`.
+- To switch packing off: `systemctl stop caos-pack.timer`, which lets a run in progress end.
+  Until the next start of the machine, that is; for good, also delete `pack-allowed` once
+  `caos-pack` is inactive. During a run that does nothing: the file comes back after it.
+- To check the store by hand without a run in between: `flock /data/caos/stack/pack.lock git fsck ...`.
+- Before the server goes back to a version from before the packs with a `.keep`, first
+  `systemctl stop caos-pack.timer caos-pack`: that version's `stack/explode-packs` takes every
+  pack apart, and a run beside it could remove files that have just become the only copy.
