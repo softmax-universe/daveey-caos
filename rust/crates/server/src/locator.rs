@@ -326,6 +326,25 @@ impl Drop for Staging {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_hung_tree_memo_write_still_resolves() {
+        let fixture = Fixture::new("locator-hung");
+        let rev = "a".repeat(40);
+        let memo = format!("{TREE_REF_PREFIX}{rev}");
+        hang_ref_writes(Path::new(&fixture.config.git_dir));
+        let locator = format!("git+file:///unused?rev={rev}");
+        let git_ref = git_locator::parse_git_ref(&locator).unwrap();
+        let fetched = gix::ObjectId::from_hex(fixture.tree.as_bytes()).unwrap();
+        let started = std::time::Instant::now();
+        let tree = resolve_with(&fixture.config, &git_ref, None, |_, _, _, _| Ok(fetched));
+        assert_eq!(tree, Ok(fetched));
+        assert_stopped_at_deadline(started);
+        let store = Path::new(&fixture.config.git_dir);
+        assert!(!store.join(&memo).exists());
+        assert!(!store.join(format!("{memo}.lock")).exists());
+    }
 
     /// A server store that is also a checkout, with one commit tracking a file
     /// its own `.gitignore` matches. The unit-test sandbox has no `timeout`, so
