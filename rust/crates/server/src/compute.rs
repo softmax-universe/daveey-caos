@@ -3113,6 +3113,43 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     Ok((layers, diff_ids))
 }
 
+/// The layers a base image's manifest lists. A layer without a `digest` or a
+/// `size` is an error: neither has a value that could stand in for it.
+fn base_layers(base_ref: &str, manifest: &serde_json::Value) -> Result<Vec<ManifestLayer>, String> {
+    manifest["layers"]
+        .as_array()
+        .ok_or("base manifest has no layers")?
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let missing =
+                |field| format!("base image {base_ref}: manifest has no layers[{i}].{field}");
+            let media = l["mediaType"]
+                .as_str()
+                .unwrap_or(OCI_LAYER_MEDIA_TYPE)
+                .to_string();
+            let digest = l["digest"].as_str().ok_or_else(|| missing("digest"))?;
+            let size = l["size"].as_u64().ok_or_else(|| missing("size"))?;
+            Ok((media, digest.to_string(), size))
+        })
+        .collect()
+}
+
+/// The uncompressed layer digests a base image's config lists.
+fn base_diff_ids(base_ref: &str, config: &serde_json::Value) -> Result<Vec<String>, String> {
+    config["rootfs"]["diff_ids"]
+        .as_array()
+        .ok_or("base config has no rootfs.diff_ids")?
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            d.as_str().map(str::to_string).ok_or_else(|| {
+                format!("base image {base_ref}: config has no rootfs.diff_ids[{i}] string")
+            })
+        })
+        .collect()
+}
+
 /// Build (if not cached) and push the layer whose git tree is `layer_oid`,
 /// returning its `(digest, size)`. The git-hash → digest+size mapping is cached
 /// in Redis so an unchanged layer is never re-tarred or re-pushed.
