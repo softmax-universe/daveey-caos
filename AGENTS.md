@@ -375,10 +375,11 @@ concurrency.
 - **A green `test` check on a pull request is NOT the suite.**
   `.github/workflows/test.yml` runs on a plain GitHub runner with no stack, so
   run `caos-test` as above for what it leaves out. A pull request that changes
-  only `*.md` and `LICENSE` skips the `rust`, `go` and `lint` jobs. In
+  only `*.md` and `LICENSE` skips the `rust`, `clippy`, `go` and `lint` jobs. In
   `softmax-universe/caos` this check is named `host-test`, and `test` is the
   suite.
-  - Covered: `cargo fmt --check` and `cargo test --locked` of the `rust/`
+  - Covered: `cargo fmt --check`, `cargo test --locked` and
+    `cargo clippy --locked --all-targets -- -D warnings` of the `rust/`
     workspace (on the glibc host target, not the musl one the suite builds);
     `go vet` and `go test` of the Go modules (`std/go/prelude`,
     `prod/watchdog`, `prod/caosd/deploy`, `integrations/delta/connector`);
@@ -386,8 +387,7 @@ concurrency.
     file; `tests/lint`'s two scripts; the
     Python tests of `integrations/hermes/tests` and
     `integrations/delta/protocol`.
-  - Not covered: every other `tests/<name>`, which needs a stack; `unit-clippy`
-    (`caos-iroh.yml` runs clippy on `caos-iroh` alone); `unit-doc`;
+  - Not covered: every other `tests/<name>`, which needs a stack; `unit-doc`;
     `go vet` of the `tests/go-build/multi` fixture; `nix build`;
     the Rust outside `rust/` (`std/*`, `tools/`, `ios/`); Swift.
   - The unit tests of the Rust crates under `std/` are in `tests/llm-step-unit`
