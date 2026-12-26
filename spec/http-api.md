@@ -89,12 +89,14 @@ anything; with every other word the call goes on as if nothing was asked.
 | `instance` | a long-lived instance (`affinity`) runs a job of it. For a tool call over MCP this passes: the step that declares and records the call is one, for a moment before and after the tool |
 | `runner-not-listening` | a runner that never asks whether the job is still its own has it |
 
-The ticket then reads `failed 499 …` at once, for 24 hours, and starting the
-same call in that time does not run it: a late repeat of the start must not
-bring it back. A ticket is named by its content, so **a caller that cancels must
-put an id of its own into each call** (an argument the worker ignores), or it
-cancels that call for everyone who asks the same. For the same reason a second
-start counts as a second caller, also when it was a retry, except over MCP.
+The ticket then reads `failed 499 …` at once. A start of the same call with the
+same keys (over MCP also the same `caos_session` and `caos_tool_use_id`) runs
+nothing for 5 minutes, because it may be a late repeat of the one that was
+cancelled. Any other start of it runs at once. A ticket is named by its content,
+so **a caller that cancels should put an id of its own into each call** (an
+argument the worker ignores), or over MCP give each call an id of its own. A
+second start counts as a second caller, also when it was a retry, except over
+MCP, and a call with two callers cannot be cancelled.
 
 A runner hears of it when it next renews, within about 5 seconds. What the job
 had done outside by then stays done. Not ended: what a job asked for in requests

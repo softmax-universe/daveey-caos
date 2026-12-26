@@ -14,7 +14,7 @@ use crate::HttpError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CancelOutcome {
     /// The call is over: its waiting jobs are gone, the runners of its running
-    /// ones are being told, and it does not start again under this ticket.
+    /// ones are being told, and a late repeat of its start runs nothing.
     Cancelled,
     /// It had finished, or its server is gone.
     Ended,
@@ -53,7 +53,7 @@ impl CancelOutcome {
 }
 
 /// What a caller of a cancelled call is told.
-const CANCELLED: &str = "its caller cancelled this call; it does not start again under this ticket";
+const CANCELLED: &str = "its caller cancelled this call";
 const CANCELLED_STATUS: u16 = 499;
 
 /// The error every part of a cancelled call ends with.
@@ -120,13 +120,18 @@ impl Call {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Whether a start with the keys `clients` under `name` can be this call,
+    /// sent again. Without a name it may as well be a second caller.
+    pub(crate) fn is_repeated_by(&self, clients: &[String], name: Option<&CallName>) -> bool {
+        self.name.as_ref() == name && self.clients == clients
+    }
+
     /// The same ticket was started with the keys `clients` under `name`. With the
     /// name and keys of the first start it is the same call, sent again because
     /// an answer was lost. Without a name nothing tells that from a second
     /// caller, so it counts as one.
     pub(crate) fn started_again(&self, clients: &[String], name: Option<&CallName>) {
-        let repeat = name.is_some() && self.name.as_ref() == name && self.clients == clients;
-        if !repeat {
+        if name.is_none() || !self.is_repeated_by(clients, name) {
             self.state().started_again = true;
         }
     }

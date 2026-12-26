@@ -288,7 +288,8 @@ fn redis_liveness_connect_to_a_swallowing_address_is_bounded() {
 }
 
 /// A cancelled ticket answers at once, keeps that answer when its work ends, and
-/// is not started again. Only its own caller can cancel it.
+/// is not started again by a repeat of its start. Only its own caller can cancel
+/// it.
 #[test]
 fn redis_liveness_cancelled_ticket_stays_cancelled() {
     let fixture = Fixture::with_faults(|_| None);
@@ -335,7 +336,7 @@ fn redis_liveness_cancelled_ticket_stays_cancelled() {
         "run".to_string(),
         &ours,
         None,
-        |_, _, _| panic!("a cancelled ticket must not start again"),
+        |_, _, _| panic!("a repeat must not start a cancelled call"),
     )
     .unwrap_or_else(|e| panic!("{}", e.message()));
     assert!(!live_tickets().lock().unwrap().contains_key(&ticket));
@@ -386,6 +387,73 @@ fn redis_liveness_a_named_call_is_cancelled_by_its_own_key_only() {
     let answer = format!("{}\n", cancelled_state());
     assert_eq!(result_of(&fixture, &our_ticket), answer);
     assert_eq!(result_of(&fixture, &their_ticket), "pending\n");
+}
+
+/// A ticket is named by its content, so a new call can have a cancelled one's. It
+/// runs, also while the cancelled one is still ending, whose end changes nothing.
+#[test]
+fn redis_liveness_a_new_call_runs_after_the_same_one_was_cancelled() {
+    let fixture = Fixture::with_faults(|_| None);
+    let config = Arc::new(fixture.config.clone());
+    let ours = crate::secrets::Context::of_clients(&["ours"]);
+    let theirs = crate::secrets::Context::of_clients(&["theirs"]);
+    let name = |id: &str| {
+        Some(CallName {
+            session: "cc/again".to_string(),
+            tool_use_id: id.to_string(),
+        })
+    };
+    let start = |ticket: &str, secrets: &crate::secrets::Context, name, answer: &'static str| {
+        let (release, wait) = mpsc::channel::<()>();
+        let work = move |_: &Arc<Config>, _: &str, _: &crate::secrets::Context| {
+            let _ = wait.recv();
+            Ok(answer.to_string())
+        };
+        start_work(&config, ticket, "run".to_string(), secrets, name, work)
+            .unwrap_or_else(|e| panic!("{}", e.message()));
+        release
+    };
+    let becomes = |ticket: &str, answer: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while result_of(&fixture, ticket) != answer {
+            let now = result_of(&fixture, ticket);
+            assert!(Instant::now() < deadline, "{now:?} is not {answer:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let cancelled = format!("{}\n", cancelled_state());
+    let again = [
+        ("3c".repeat(20), &ours, name("2")),
+        ("4d".repeat(20), &theirs, name("1")),
+        ("5e".repeat(20), &theirs, None),
+    ];
+    for (ticket, secrets, new_name) in again {
+        let first = start(&ticket, &ours, name("1"), "tree first");
+        let old = Arc::clone(&live_tickets().lock().unwrap()[&ticket]);
+        let word = cancel_ticket(&config, &ticket, &ours);
+        assert_eq!(
+            word.unwrap_or_else(|e| panic!("{}", e.message())),
+            b"cancelled\n"
+        );
+
+        // The same call, sent again.
+        start(&ticket, &ours, name("1"), "tree repeat");
+        assert_eq!(result_of(&fixture, &ticket), cancelled);
+
+        let second = start(&ticket, secrets, new_name, "tree second");
+        assert_eq!(result_of(&fixture, &ticket), "pending\n");
+        // The first one's thread holds `old` until it has recorded its end.
+        first.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&old) > 2 {
+            assert!(Instant::now() < deadline, "the first call never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(result_of(&fixture, &ticket), "pending\n");
+        assert!(live_tickets().lock().unwrap().contains_key(&ticket));
+        second.send(()).unwrap();
+        becomes(&ticket, "ok tree second\n");
+    }
 }
 
 fn trace_read(args: &[String]) -> bool {

@@ -4009,7 +4009,7 @@ impl Drop for TicketGuard {
             .take()
             .unwrap_or_else(|| "failed 500 the evaluation panicked".to_string());
         let recorded = if self.call.end() {
-            record_cancelled(&self.config, &self.ticket)
+            record_cancelled(&self.config, &self.ticket, &self.call)
         } else {
             let key = ticket_key(&self.config, &self.ticket);
             cache_set(&self.config.redis_addr, &key, &state)
@@ -4017,15 +4017,51 @@ impl Drop for TicketGuard {
         if let Err(e) = recorded {
             eprintln!("ticket {}: cannot record {state:?}: {e}", self.ticket);
         }
-        live_tickets().lock().unwrap().remove(&self.ticket);
+        let mut live = live_tickets().lock().unwrap();
+        if same_call(live.get(&self.ticket), Some(&self.call)) {
+            live.remove(&self.ticket);
+        }
     }
 }
 
-/// How long a cancelled ticket stays so. It is named by its content, so for good
-/// would refuse the same call to everyone for ever.
+/// How long a cancelled ticket can be read as that, unless it is started anew.
 const CANCELLED_TICKET_SECS: u64 = 24 * 60 * 60;
 
-fn record_cancelled(config: &Config, ticket: &str) -> Result<(), String> {
+/// How long a repeat of a cancelled call's start is refused. A ticket is named
+/// by its content, so the same caller may want the same call again later: this
+/// is as long as a request that was sent before the cancel can still arrive.
+const REPEAT_REFUSED: Duration = Duration::from_secs(5 * 60);
+
+/// Cancelled calls by ticket, each with the time of its end.
+type CancelledCalls = HashMap<String, (Arc<Call>, Instant)>;
+
+/// Those of the last [`REPEAT_REFUSED`]. Its lock is taken inside the
+/// [`live_tickets`] lock.
+fn cancelled_calls() -> &'static Mutex<CancelledCalls> {
+    static CANCELLED: OnceLock<Mutex<CancelledCalls>> = OnceLock::new();
+    CANCELLED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether a start of `ticket` is a cancelled call's own, sent again.
+fn repeats_cancelled(ticket: &str, clients: &[String], name: Option<&CallName>) -> bool {
+    let cancelled = cancelled_calls().lock().unwrap();
+    cancelled.get(ticket).is_some_and(|(call, since)| {
+        since.elapsed() < REPEAT_REFUSED && call.is_repeated_by(clients, name)
+    })
+}
+
+/// Record that `call` was cancelled, unless its ticket has been started anew.
+fn record_cancelled(config: &Config, ticket: &str, call: &Arc<Call>) -> Result<(), String> {
+    // Held across the write, so that a new start's `pending` is not replaced.
+    let live = live_tickets().lock().unwrap();
+    if !same_call(live.get(ticket), Some(call)) {
+        return Ok(());
+    }
+    {
+        let mut cancelled = cancelled_calls().lock().unwrap();
+        cancelled.retain(|_, (_, since)| since.elapsed() < REPEAT_REFUSED);
+        cancelled.insert(ticket.to_string(), (Arc::clone(call), Instant::now()));
+    }
     cache_set_ex(
         &config.redis_addr,
         &ticket_key(config, ticket),
@@ -4045,19 +4081,22 @@ pub(crate) fn cancel_ticket(
     // Its own statement, so the lock is not held across what follows.
     let call = live_tickets().lock().unwrap().get(ticket).cloned();
     let outcome = match call {
-        Some(call) => crate::runner::cancel(&call, secrets.clients()),
+        Some(call) => {
+            let outcome = crate::runner::cancel(&call, secrets.clients());
+            if outcome == CancelOutcome::Cancelled {
+                answer_cancelled(config, ticket, &call)?;
+            }
+            outcome
+        }
         None => ticket_not_here(config, ticket)?,
     };
-    if outcome == CancelOutcome::Cancelled {
-        answer_cancelled(config, ticket)?;
-    }
     Ok(format!("{}\n", outcome.word()).into_bytes())
 }
 
 /// Let whoever waits for a cancelled ticket read that now. Its thread may be
 /// waiting for another call's run, and records the same when it ends.
-fn answer_cancelled(config: &Config, ticket: &str) -> Result<(), HttpError> {
-    record_cancelled(config, ticket)
+fn answer_cancelled(config: &Config, ticket: &str, call: &Arc<Call>) -> Result<(), HttpError> {
+    record_cancelled(config, ticket, call)
         .map_err(|e| HttpError::new(500, format!("cannot record ticket {ticket}: {e}")))
 }
 
@@ -4081,7 +4120,7 @@ pub(crate) fn cancel_named(
         match crate::runner::cancel(&call, secrets.clients()) {
             CancelOutcome::NotYours if answer != CancelOutcome::Unknown => {}
             CancelOutcome::Cancelled => {
-                answer_cancelled(config, &ticket)?;
+                answer_cancelled(config, &ticket, &call)?;
                 answer = CancelOutcome::Cancelled;
             }
             other => answer = other,
@@ -4311,7 +4350,8 @@ pub(crate) const EVAL_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// trace that it was requested, started and ended. Starting what is already
 /// running joins it, and what has succeeded is already answered; a FAILED one
 /// is started afresh, because a failure is not an answer (the same rule the
-/// result cache keeps).
+/// result cache keeps). So is a cancelled one, but not by a late repeat of the
+/// start that was cancelled.
 ///
 /// The trace events are what let `watch` and `status` take a ticket: the ticket
 /// is a node like any other, and whatever `work` dispatches or evaluates is
@@ -4332,17 +4372,21 @@ fn start_work(
     {
         // Held across the read so two arrivals cannot both start it.
         let mut live = live_tickets().lock().unwrap();
-        if let Some(running) = live.get(ticket) {
-            running.started_again(secrets.clients(), name.as_ref());
+        // A late repeat must not bring back what its caller wanted over.
+        if repeats_cancelled(ticket, secrets.clients(), name.as_ref()) {
             return Ok(());
+        }
+        // A cancelled call still ending is not for a new one to join: the new
+        // one takes its ticket, and waits for its runs (`join_live_flight`).
+        if let Some(running) = live.get(ticket) {
+            let repeat = running.is_repeated_by(secrets.clients(), name.as_ref());
+            if repeat || !running.is_cancelled() {
+                running.started_again(secrets.clients(), name.as_ref());
+                return Ok(());
+            }
         }
         if let Some(state) = cache_get_logged(&config.redis_addr, &key) {
             if state.starts_with("ok ") {
-                return Ok(());
-            }
-            // The one failure that is an answer: its caller wanted it over, and
-            // a late repeat of the start must not bring it back.
-            if state == cancelled_state() {
                 return Ok(());
             }
             // Running on a peer that shares this redis: join it, as a second
