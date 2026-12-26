@@ -126,7 +126,8 @@ jobs:
           go vet ./s/...
 
   # The repository's checks that need only the tree: the two scripts `tests/lint`
-  # also runs in the suite, and the Python tests, which the suite does not run.
+  # also runs in the suite, and gofmt and the Python tests, which the suite does
+  # not run.
   lint:
     needs: changes
     if: needs.changes.outputs.code == 'true'
