@@ -57,6 +57,7 @@ type node struct {
 	Name      string   `json:"name"`
 	Requested *int64   `json:"requested"`
 	Started   *int64   `json:"started"`
+	Behind    *int64   `json:"behind_owner_ms"`
 	Ended     *int64   `json:"ended"`
 	OutTrace  []string `json:"out_trace"`
 	Reused    bool     `json:"reused"`
@@ -198,7 +199,8 @@ func read() {
 		timed = timed[:top]
 	}
 	say("---- slowest %d nodes (ms; start/end relative to the root's request; a node's duration includes its children) ----", len(timed))
-	say("%8s %8s %8s  %s", "dur", "wait", "start", "name")
+	say("wait: requested to started. busy: the part of it behind a busy resident worker; the rest is for a free runner.")
+	say("%8s %8s %8s %8s  %s", "dur", "wait", "busy", "start", "name")
 	for _, f := range timed {
 		d, _ := f.duration()
 		wait := "-"
@@ -209,7 +211,7 @@ func read() {
 		if f.Reused {
 			mark = "  [reused]"
 		}
-		say("%8d %8s %8s  %s%s", d, wait, ms(f.Started), f.Name, mark)
+		say("%8d %8s %8s %8s  %s%s", d, wait, ms(f.Behind), ms(f.Started), f.Name, mark)
 	}
 	say("")
 
