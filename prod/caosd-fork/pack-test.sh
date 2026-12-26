@@ -44,6 +44,10 @@ pack
 all "$store" | LC_ALL=C comm -13 - "$dir/want" | grep -q . && fail "lost with the files"
 g fsck --full --no-dangling 2>&1 | grep -v '^notice' && fail "fsck"
 
+# While someone else has the store, a round is skipped.
+age
+flock "$dir/data/pack.lock" "$here/pack.sh" "$store" | grep -q 'nothing done' || fail "a round was not skipped"
+
 # More than one run may take: the rest goes in the next.
 write 211 260
 age
@@ -115,6 +119,21 @@ all "$dir/r/git" | cmp - "$dir/want" || fail "the restored store has other objec
 packs=$(ls "$store/objects/pack"/*.idx | wc -l)
 bash "$here/../../stack/explode-packs" "$store" 2> /dev/null
 [ "$(ls "$store/objects/pack"/*.idx | wc -l)" = "$packs" ] || fail "the start took packs apart"
+
+# A pack that has gone bad on the disk: no file of what it has is removed.
+write 1500 1505
+age
+pack
+pack=$(ls -t "$store/objects/pack"/*.pack | head -n 1)
+chmod +w "$pack"
+cp "$pack" "$dir/good"
+printf 'XXXX' | dd of="$pack" bs=1 seek=200 conv=notrunc status=none
+left=$(files)
+if "$here/pack.sh" "$store" > /dev/null 2>&1; then fail "a bad pack went unseen"; fi
+[ "$(files)" = "$left" ] || fail "files went although their pack is bad"
+cat "$dir/good" > "$pack"
+pack
+[ "$(files)" = 0 ] || fail "files stay beside a good pack"
 
 # What cannot be read is not packed, and nothing is removed.
 echo broken | g hash-object -w --stdin > "$dir/hash"

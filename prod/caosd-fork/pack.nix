@@ -1,5 +1,6 @@
 # Puts the old single files of the git store into packs every hour (pack.sh), so that
-# the disk fills more slowly. A failed run changes nothing and shows as a failed unit.
+# the disk fills more slowly. A run that fails shows as a failed unit and is the last one,
+# until someone has looked and made `pack-allowed` again.
 { pkgs, ... }:
 {
   systemd.timers.caos-pack = {
@@ -31,6 +32,13 @@
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "${pkgs.runtimeShell} ${./pack.sh} /data/caos/stack/git";
+      # With "+" because only this may write there.
+      ExecStopPost = "+${pkgs.writeShellScript "caos-pack-after" ''
+        if [ "$SERVICE_RESULT" != success ] && [ -e /data/caos/pack-allowed ]; then
+          ${pkgs.coreutils}/bin/mv /data/caos/pack-allowed /data/caos/pack-stopped
+          echo "caos-pack: failed ($SERVICE_RESULT), no more runs until pack-allowed is back" >&2
+        fi
+      ''}";
       StateDirectory = "caos-pack";
       StateDirectoryMode = "0700";
       # The server comes first. The disk has no scheduler that would know what is idle, so

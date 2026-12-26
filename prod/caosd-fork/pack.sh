@@ -32,16 +32,20 @@ objects=$git/objects
 # written there, so also for a large pack.
 build=${PACK_WORK:-$git/../pack-build}
 work=$git/../pack-work # on the same disk, so that a pack gets its place by a rename
+checked=$git/../pack-checked # the packs that were read back from the store
 export LC_ALL=C
 
 say() { echo "caos-pack: $*"; }
 
-exec 9> "$git/../pack.lock"
-flock -n 9 || { say "another one is running" >&2; exit 1; }
+# Also held by offsite.sh while it copies the whole store, and by whoever checks the store
+# by hand (`flock <stack>/pack.lock git fsck ...`): then this round is skipped.
+exec 9>> "$git/../pack.lock"
+flock -n 9 || { say "a check, a full copy or another run has the store: nothing done"; exit 0; }
 
 # What a run that was killed left behind. Nobody else packs here.
 rm -rf "$work" "$build"
 mkdir "$work" "$build"
+touch "$checked"
 find "$objects/pack" -ignore_readdir_race -maxdepth 1 -name 'tmp_*' -mmin +60 -delete
 
 ids_of() { # <idx file>, sorted as the index is
@@ -88,9 +92,25 @@ find "$objects" -ignore_readdir_race -mindepth 2 -maxdepth 2 -type f -size +0 -m
   { grep -xE '[0-9a-f]{40}' || true; } | sort > "$build/old"
 # One index after the other and nothing of them kept: together the packs have many times
 # more objects than there are files.
+: > "$build/twice.all"
 for idx in "$objects"/pack/pack-*.idx; do
-  if [ -e "$idx" ]; then ids_of "$idx" | comm -12 "$build/old" -; fi
-done | sort -u > "$build/twice"
+  if [ ! -e "$idx" ]; then continue; fi
+  ids_of "$idx" | comm -12 "$build/old" - > "$build/of-this"
+  if [ ! -s "$build/of-this" ]; then continue; fi
+  # Before the first files go that a pack has, it is read once more from the store's own
+  # disk, every object of it. If anything is wrong the run ends here, with all files left.
+  pack=${idx##*/}
+  pack=${pack%.idx}
+  if ! grep -qxF "$pack" "$checked"; then
+    (cd "$build" && GIT_CEILING_DIRECTORIES=$PWD git index-pack --threads=1 -o check.idx "${idx%.idx}.pack") > /dev/null
+    cmp "$build/check.idx" "$idx"
+    rm -f "$build/check.idx" "$build/check.rev"
+    echo "$pack" >> "$checked"
+    say "$pack is whole"
+  fi
+  cat "$build/of-this" >> "$build/twice.all"
+done
+sort -u "$build/twice.all" > "$build/twice"
 
 # In small portions, some 750 files a second, because this goes through the journal too:
 # 2,000 at a time made the server's writes ten times slower.

@@ -60,7 +60,7 @@ names() { # every copy, oldest first
 }
 
 once() {
-  local git=${OFFSITE_GIT:?the git directory} work=$state/work now name kind=part since=0 last=none
+  local git=${OFFSITE_GIT:?the git directory} work=$state/work now name kind=part due=no since=0 last=none
   now=$(date +%s)
   name=$(date -u -d "@$now" +%Y%m%dT%H%M%S)
   mkdir -p "$state"
@@ -72,11 +72,29 @@ once() {
   # A second full copy starts a chain that does not need the first. A new key has to: the
   # copies before it need the old one.
   age-keygen -y "$key" > "$work/recipient"
-  if [ "$last" = none ] || ! cmp -s "$work/recipient" "$state/recipient" || [ $((now - $(cat "$state/full"))) -ge $((full_hours * 3600)) ]; then
+  if [ "$last" = none ] || ! cmp -s "$work/recipient" "$state/recipient"; then
     kind=full
+    since=0
+  elif [ $((now - $(cat "$state/full"))) -ge $((full_hours * 3600)) ]; then
+    kind=full
+    due=yes
     since=0
   fi
   if [ "$last" = "$name" ]; then return 0; fi
+  # pack.sh removes files, which a full copy would miss while it reads. So only one of the
+  # two at a time: if packing has the store, a full copy that is merely due waits for the
+  # next look, and one that has to be waits for the lock.
+  if [ "$kind" = full ] && [ -e "$git/../pack.lock" ]; then
+    exec 8< "$git/../pack.lock"
+    if ! flock -n 8; then
+      if [ "$due" = yes ]; then
+        kind=part
+        read -r _ since < "$state/last"
+      else
+        flock 8
+      fi
+    fi
+  fi
 
   # What git has to say names refs, so it stays out of the log.
   if ! git --git-dir="$git" for-each-ref --format='%(objectname) %(refname)' > "$work/refs" 2> "$work/git"; then
