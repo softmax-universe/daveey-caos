@@ -1733,18 +1733,12 @@ fn offer_held(st: &mut State, clients: &[String]) {
     }
 }
 
-<<<<<<< HEAD
 /// Try to hand pending job `id` to a parked poll ([`claim_parked`]). If nothing
 /// matches, kick the deepest parked poll whose lineage could serve the job (its
-/// exit lets an ancestor poll — the anti-starvation cascade).
-=======
-/// Try to hand pending job `id` to a parked poll: the most specific match wins,
-/// ties go LIFO. If nothing matches, kick the deepest parked poll whose lineage
-/// could serve the job (its exit lets an ancestor poll — the anti-starvation
-/// cascade). An owner goes only when no other poll could, and of those the one
-/// idle longest: it loses what it built up, and the one that has just worked is
-/// the one most likely to be asked again.
->>>>>>> origin/main
+/// exit lets an ancestor poll — the anti-starvation cascade). An owner goes only
+/// when no other poll could, and of those the one idle longest: it loses what it
+/// built up, and the one that has just worked is the one most likely to be asked
+/// again.
 fn offer_job(st: &mut State, id: u64) {
     // A keyed job whose key has an owner is the owner's, and goes to nobody
     // else: not to a warm runner, not to the generic pool, and not into the
@@ -4966,6 +4960,7 @@ mod tests {
             matchable_until: Instant::now() + Duration::from_secs(60),
             reply,
             tenure: None,
+            machine: None,
         });
         let (tenure, owner) = parked_nix_owner(&mut st, "a");
         idle_for(&mut st, &tenure, Duration::from_secs(900));
