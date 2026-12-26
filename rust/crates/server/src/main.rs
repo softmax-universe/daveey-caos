@@ -61,15 +61,26 @@
 //! [`mod git`]; this file is the entry point, the shared [`Config`]/[`HttpError`],
 //! and the request router.
 
-/// `eprintln!` for threads that must outlive an unwritable stderr: `eprintln!`
-/// panics there, which would end the thread for good. This ignores the error.
-/// Every line on the path of a long-lived background thread is written with it
-/// (design/liveness-paths.md). Defined before the `mod`s so that they see it.
+// Refuses what the `eprintln!` below does not shadow: `eprint!` and
+// `std::eprintln!`, which panic on an unwritable stderr.
+#![deny(clippy::print_stderr)]
+
+/// A log line whose write error is ignored. std's `eprintln!` panics if stderr
+/// cannot be written, which ends a long-lived thread for good and loses a
+/// request thread its job (design/liveness-paths.md). Defined before the `mod`s
+/// so that they see it.
 macro_rules! log_line {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), $($arg)*);
     }};
+}
+
+/// Shadows std's in this crate, so that no log line here can panic.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        log_line!($($arg)*)
+    };
 }
 
 mod approved;
