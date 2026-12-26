@@ -378,7 +378,8 @@ concurrency.
   only `*.md` and `LICENSE` skips the `rust`, `clippy`, `go` and `lint` jobs. In
   `softmax-universe/caos` this check is named `host-test`, and `test` is the
   suite.
-  - Covered: `cargo fmt --check` and `cargo test --locked` of the `rust/`
+  - Covered: `cargo fmt --check`, `cargo test --locked` and
+    `cargo clippy --locked --all-targets -- -D warnings` of the `rust/`
     workspace (on the glibc host target, not the musl one the suite builds);
     `go vet` and `go test` of the Go modules (`std/go/prelude`,
     `prod/watchdog`, `prod/caosd/deploy`, `integrations/delta/connector`);
