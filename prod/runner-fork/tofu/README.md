@@ -15,7 +15,9 @@ Nix jobs (`required-nix=true`: every flake build) go to a second runner on the s
 machine, `caos-nix-runner`. Production has one machine for them, whose disk stays. Here
 their store is on the machine's own disk and goes with it. A new machine first copies
 the core of the commits in `/daveey-caos/core-revisions` from the Nix cache
-(`../store-fill.nix`), so its first build needs no compiling of dependencies.
+(`../store-fill.nix`), so its first build needs no compiling of dependencies. It also
+fetches the large worker images that the other machines run, for at most three minutes
+(`../image-fill.nix`).
 
 Different from production: the groups follow the work. The container group:
 

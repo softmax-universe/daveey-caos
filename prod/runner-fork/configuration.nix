@@ -19,7 +19,7 @@
 #
 # Each machine takes nix jobs too, where production has one machine for them with a disk
 # that outlives it. Here the store lives as long as the machine, and a new one starts with
-# what store-fill.nix puts there.
+# what store-fill.nix puts there. image-fill.nix fetches the large images of the others.
 #
 # With `caos.cogletRunner.enable` a machine runs coglets too, off by default. It then takes
 # no nix jobs: their builds use every core for minutes, and a coglet whose step gets no CPU
@@ -43,6 +43,7 @@ in
     ../runner/configuration.nix
     ./cache.nix
     ./image-cleanup.nix
+    ./image-fill.nix
     ./server-address.nix
     ./store-fill.nix
   ];
