@@ -12,7 +12,11 @@
     description = "Pack the old objects of the Chaos server's git store";
     unitConfig = {
       RequiresMountsFor = "/data/caos";
-      ConditionPathExists = "/data/caos/stack/git/objects";
+      # The second is made by hand: a host packs only once someone has decided so.
+      ConditionPathExists = [
+        "/data/caos/stack/git/objects"
+        "/data/caos/pack-allowed"
+      ];
     };
     path = [
       pkgs.diffutils

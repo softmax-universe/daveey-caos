@@ -45,6 +45,8 @@
 #                             want one cache share the PROCESS and keep their
 #                             entries apart with CAOS_CACHE_NAMESPACE.
 #   CAOS_STACK_REDIS_ADDR     where redis is, when this group does not run one
+#   CAOS_STACK_REDIS_BIND     the one address the group's own redis listens on
+#                             (default: all of them)
 #   CAOS_CACHE_NAMESPACE      prefix for this stack's cache keys, so sharing a
 #                             redis does not mean sharing answers. Identifies
 #                             the BUILD: see server Config::cache_namespace.
@@ -261,6 +263,7 @@ redis_args=(
   --maxmemory "${CAOS_STACK_REDIS_MAXMEM:-2gb}"
   --maxmemory-policy allkeys-lru
 )
+if [ -n "${CAOS_STACK_REDIS_BIND:-}" ]; then redis_args+=(--bind "$CAOS_STACK_REDIS_BIND"); fi
 if [ "$CAOS_STACK_REDIS_PERSIST" = yes ]; then
   # appendonly keeps it durable to a hard kill, not just a clean shutdown-save.
   redis_args+=(--dir "$CAOS_STACK_STATE/redis" --appendonly yes)

@@ -36,7 +36,10 @@
 #                 share a directory (both start, neither locks, and they
 #                 interleave one AOF between two disagreeing datasets), so
 #                 stacks that want one cache share the PROCESS. Keyed apart by
-#                 CAOS_CACHE_NAMESPACE, below.
+#                 CAOS_CACHE_NAMESPACE, below. A host may keep jobs away from its
+#                 redis: then the stack runs one of its own, in memory, and what it
+#                 loses is the results of other stacks of this build and its own
+#                 records in the outer job's trace.
 #   registry      the host's, by the name that resolves on caos-net. Content
 #                 addressed; design/test-stack-image.md argues sharing it
 #                 "cannot leak behavior — only work".
@@ -242,6 +245,20 @@ if [ -r /cas/nonce ] && command -v caos >/dev/null 2>&1; then
   fi
 fi
 
+# ---- redis -----------------------------------------------------------------
+#
+# The host's if a job may reach it, else one of this stack's own. Bounded, because a
+# port that is closed off swallows the connection instead of refusing it. An address
+# that was asked for by name is not second-guessed: serve fails if nothing answers.
+own_redis=no
+redis_addr=${CAOS_DEV_REDIS_ADDR:-caos-redis:6379}
+if [ -z "${CAOS_DEV_REDIS_ADDR:-}" ] \
+  && ! timeout 5 redis-cli -u "redis://$redis_addr" ping >/dev/null 2>&1; then
+  echo "==> the host's redis does not answer at $redis_addr: this stack runs its own" >&2
+  own_redis=yes
+  redis_addr=127.0.0.1:6379
+fi
+
 # ---- serve -----------------------------------------------------------------
 #
 # NO COMMENTS INSIDE THE BLOCK BELOW. Every line ends in a backslash, and a
@@ -265,8 +282,9 @@ CAOS_CLI="$inputs/bin/caos-cli" \
 CAOS_CLIENT_REPO="$run/publish-client-repo" \
 CAOS_BUILTIN_IMAGES="$(echo "$inputs"/images/*)" \
 CAOS_BUILTIN_BINS="$inputs" \
-CAOS_STACK_REDIS=no \
-CAOS_STACK_REDIS_ADDR="${CAOS_DEV_REDIS_ADDR:-caos-redis:6379}" \
+CAOS_STACK_REDIS="$own_redis" \
+CAOS_STACK_REDIS_BIND=127.0.0.1 \
+CAOS_STACK_REDIS_ADDR="$redis_addr" \
 CAOS_STACK_REDIS_PORT=6379 \
 CAOS_STACK_REDIS_PERSIST=no \
 CAOS_STACK_REGISTRY=no \
@@ -281,7 +299,7 @@ CAOS_DOCKER_ARGS="--root $engine_store/store --runroot $engine_run --transient-s
 CAOS_DOCKER_NETWORK=host \
 CAOS_STACK_RUNNER_SERVER_URL=http://127.0.0.1 \
 CAOS_REGISTRY_PULL_HOST="${CAOS_DEV_REGISTRY:-caos-registry:5000}" \
-CAOS_STACK_RUNNER_REDIS_ADDR="${CAOS_DEV_REDIS_ADDR:-caos-redis:6379}" \
+CAOS_STACK_RUNNER_REDIS_ADDR="$redis_addr" \
   bash ./stack/serve > "$run/logs/serve.log" 2>&1 &
 serve=$!
 
