@@ -4804,6 +4804,14 @@ mod tests {
                 let watch = Watch { until: past, heard };
                 st.watched.insert(nonce, watch);
             }
+            // Silent before its owner's first renewal, the lease still current.
+            let starting = claimed(&mut st, keyed("starting"), "starting");
+            let nonce = st.jobs[&starting].nonce.clone();
+            let watch = Watch {
+                until: past,
+                heard: true,
+            };
+            st.watched.insert(nonce, watch);
             // Idle for long enough to be evicted for the job offered again.
             let (tenure, rx) = idle_owner(&mut st);
             idle_for(&mut st, &tenure, Duration::from_secs(61));
