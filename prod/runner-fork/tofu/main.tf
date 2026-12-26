@@ -64,7 +64,7 @@ variable "runner_instance_type" {
 }
 
 variable "coglet_runner_max" {
-  description = "0 for none. Otherwise there is always one, and up to this many. Fewer than runtimes (prod/coglet-runner)."
+  description = "0 for none. Otherwise there are always two, and up to this many. Fewer than runtimes (prod/coglet-runner)."
   type        = number
   default     = 0
   validation {
@@ -268,6 +268,19 @@ data "aws_iam_policy_document" "machine" {
   statement {
     actions   = ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"]
     resources = [aws_s3_bucket.store.arn, "${aws_s3_bucket.store.arn}/*"]
+  }
+  # A namespace of its own: the numbers in `daveey-caos` start container runners.
+  dynamic "statement" {
+    for_each = contains(each.value.tags, "caos-coglets") ? [1] : []
+    content {
+      actions   = ["cloudwatch:PutMetricData"]
+      resources = ["*"]
+      condition {
+        test     = "StringEquals"
+        variable = "cloudwatch:namespace"
+        values   = ["daveey-caos/coglets"]
+      }
+    }
   }
   # A machine that is not needed, or never became a runner, removes itself.
   statement {
@@ -493,9 +506,12 @@ resource "aws_launch_template" "machine" {
     }
   }
 
-  # The CPU of each minute for the alarm below; without it EC2 reports every five.
-  monitoring {
-    enabled = each.key == "runner"
+  # The CPU of each minute for the alarms below; without it EC2 reports every five.
+  dynamic "monitoring" {
+    for_each = each.key == "runner" ? [1] : []
+    content {
+      enabled = true
+    }
   }
 
   # Containers are one hop further away, so they cannot use the machine's role.
@@ -617,12 +633,53 @@ resource "aws_cloudwatch_metric_alarm" "cpu" {
   alarm_actions       = [aws_autoscaling_policy.one_more.arn]
 }
 
+# One machine can be full while the average says there is room: the server does not look
+# at the load when it hands out a job. One more machine then takes some of the next jobs.
+# Only one, because the busy machine stays busy, and each further one would help less.
+resource "aws_cloudwatch_metric_alarm" "busiest" {
+  alarm_name          = "daveey-caos-runner-busiest"
+  alarm_description   = "One container runner's processors are full, and the group has no extra machine."
+  evaluation_periods  = 3
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 1
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_autoscaling_policy.one_more.arn]
+
+  metric_query {
+    id          = "full"
+    expression  = "IF(busiest >= 85 AND machines <= ${var.runner_min}, 1, 0)"
+    label       = "A full machine, and no extra one"
+    return_data = true
+  }
+  metric_query {
+    id = "busiest"
+    metric {
+      namespace   = "AWS/EC2"
+      metric_name = "CPUUtilization"
+      dimensions  = { AutoScalingGroupName = aws_autoscaling_group.runner.name }
+      stat        = "Maximum"
+      period      = 60
+    }
+  }
+  # What the group wants: a machine that is on its way counts.
+  metric_query {
+    id = "machines"
+    metric {
+      namespace   = "AWS/AutoScaling"
+      metric_name = "GroupDesiredCapacity"
+      dimensions  = { AutoScalingGroupName = aws_autoscaling_group.runner.name }
+      stat        = "Maximum"
+      period      = 60
+    }
+  }
+}
+
 # The machines share a fixed set of runtimes out among them (prod/coglet-runner), so one
 # more takes runtimes over from the others, and a new one in place of a dead one finds
 # their coglets in Chaos.
 resource "aws_autoscaling_group" "coglet_runner" {
   name                = "daveey-caos-coglet-runner"
-  min_size            = min(1, var.coglet_runner_max)
+  min_size            = min(2, var.coglet_runner_max)
   max_size            = var.coglet_runner_max
   vpc_zone_identifier = [data.aws_subnet.server.id]
 
@@ -656,4 +713,42 @@ resource "aws_autoscaling_policy" "coglet_cpu" {
       predefined_metric_type = "ASGAverageCPUUtilization"
     }
   }
+}
+
+# A machine restarts a runtime when its coglets use 85% of the memory. The fullest
+# machine counts, not the average: runtimes differ in size and do not move by it. The
+# group shrinks only when both policies agree.
+resource "aws_autoscaling_policy" "coglet_memory" {
+  name                   = "memory"
+  autoscaling_group_name = aws_autoscaling_group.coglet_runner.name
+  policy_type            = "TargetTrackingScaling"
+  target_tracking_configuration {
+    target_value = 70
+    customized_metric_specification {
+      namespace   = "daveey-caos/coglets"
+      metric_name = "MemoryUsedPercent"
+      statistic   = "Maximum"
+      metric_dimension {
+        name  = "AutoScalingGroupName"
+        value = aws_autoscaling_group.coglet_runner.name
+      }
+    }
+  }
+}
+
+# The files of a coglet take many times their size as memory while it is loaded, so this
+# says sooner than the memory that a machine has too many. It only warns: which coglets
+# live where is decided in Cogora.
+resource "aws_cloudwatch_metric_alarm" "coglet_files" {
+  alarm_name          = "daveey-caos-coglet-files"
+  alarm_description   = "The coglets of one machine have 80 MiB of files or more."
+  namespace           = "daveey-caos/coglets"
+  metric_name         = "CogletFiles"
+  dimensions          = { AutoScalingGroupName = aws_autoscaling_group.coglet_runner.name }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 80
+  treat_missing_data  = "ignore"
 }
