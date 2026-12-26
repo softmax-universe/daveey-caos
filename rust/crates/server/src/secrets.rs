@@ -281,6 +281,11 @@ fn records_key(scope: &str) -> String {
 
 /// The records of `scope`, loading them from redis the first time. A failed
 /// read is an error (503, so the caller may retry), never an empty list.
+///
+/// An entry that does not parse is logged and skipped, so it grants nothing.
+/// Failing instead would stop every dispatch of the scope for as long as the
+/// entry is stored, and [`record_grant`], which reads first, could never
+/// record that grant again.
 fn records(config: &Config, scope: &str) -> Result<Vec<Record>, HttpError> {
     if let Some(hit) = RECORDS
         .lock()
@@ -290,14 +295,29 @@ fn records(config: &Config, scope: &str) -> Result<Vec<Record>, HttpError> {
     {
         return Ok(hit);
     }
-    let loaded: Vec<Record> = list_read(&config.redis_addr, &records_key(scope))
+    let key = records_key(scope);
+    let loaded: Vec<Record> = list_read(&config.redis_addr, &key)
         .map_err(|e| {
             let message = format!("secrets: reading the records of a scope: {e}");
             eprintln!("{message}");
             HttpError::new(503, message)
         })?
         .iter()
-        .filter_map(|text| serde_json::from_str(text).ok())
+        .enumerate()
+        .filter_map(|(index, text)| match serde_json::from_str(text) {
+            Ok(record) => Some(record),
+            // Not the error's own message, which can quote the record.
+            Err(e) => {
+                log_line!(
+                    "secrets: skipping entry {index} of {key}, which does not parse: \
+                     {:?} error at line {} column {}",
+                    e.classify(),
+                    e.line(),
+                    e.column()
+                );
+                None
+            }
+        })
         .collect();
     let mut guard = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
@@ -537,6 +557,47 @@ mod tests {
         for job in ["stored", "new"] {
             assert_eq!(names(&fixture, &context, job), Ok(vec![job.to_string()]));
         }
+    }
+
+    #[test]
+    fn a_record_that_does_not_parse_is_logged_and_the_others_still_grant() {
+        // In a process of its own, so that its stderr can be read.
+        const CHILD: &str = "CAOS_TEST_CORRUPT_RECORD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "secrets::tests::\
+                        a_record_that_does_not_parse_is_logged_and_the_others_still_grant";
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{stdout}{stderr}"
+            );
+            assert!(
+                stderr.contains("secrets: skipping entry 1 of caos:secrets:records:"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("Data error at line 1"), "{stderr}");
+            assert!(!stderr.contains("record-contents"), "{stderr}");
+            return;
+        }
+        let (fixture, context) = stored_grant(|_| None);
+        // A string where a record belongs: serde's message would quote it.
+        let corrupt = "\"record-contents\"".to_string();
+        list_append_many(
+            &fixture.config.redis_addr,
+            &[(records_key(&context.scope), corrupt)],
+        )
+        .unwrap();
+        assert_eq!(
+            names(&fixture, &context, "stored"),
+            Ok(vec!["stored".to_string()])
+        );
+        assert_eq!(names(&fixture, &context, "other"), Ok(Vec::new()));
     }
 
     #[test]
