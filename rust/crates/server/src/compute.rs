@@ -3102,12 +3102,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     }
     let cfg: serde_json::Value =
         serde_json::from_slice(resp.as_bytes()).map_err(|e| format!("parsing base config: {e}"))?;
-    let diff_ids = cfg["rootfs"]["diff_ids"]
-        .as_array()
-        .ok_or("base config has no rootfs.diff_ids")?
-        .iter()
-        .map(|d| d.as_str().unwrap_or_default().to_string())
-        .collect::<Vec<_>>();
+    let diff_ids = base_diff_ids(base_ref, &cfg)?;
     if layers.len() != diff_ids.len() {
         return Err(format!(
             "base layer/diff_id count mismatch: {} layers vs {} diff_ids",
