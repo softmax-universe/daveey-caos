@@ -9,6 +9,7 @@
 //   - `refs/caos/v4/sessions/<key>/head`: the tip commit.
 //   - `refs/caos/v4/users/<user key>/sessions/{active,archived}/<key>`:
 //     one per user who has it. Its value is not read here; the name is the fact.
+//
 // Sessions recorded before the rename are under `refs/caos/v3/conversations/`
 // and `refs/caos/v3/users/<user key>/conversations/`, and are listed too.
 //

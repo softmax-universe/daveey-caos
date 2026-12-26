@@ -28,12 +28,15 @@ Their short names:
 | T-queue | `redis_liveness_full_trace_queue_does_not_block` |
 | T-walk | `redis_liveness_failed_walk_memo_is_logged_and_the_walk_answers` |
 | T-image | `redis_liveness_failed_image_memo_is_logged_and_the_image_converts` |
+| T-session | `redis_liveness_hung_trace_read_does_not_delay_session_call` (a failing read: `redis_liveness_failed_trace_read_does_not_fail_session_call_or_phase`) |
+| T-phase | `redis_liveness_hung_trace_read_does_not_delay_phase` (a failing read: the same test as T-session) |
 
 T-queue records events directly. T-walk evaluates the root of a tree with no
 `.caos-expr`, and T-image converts an image that is only a base, each with its
-memo's reads and writes failing. The other three drive one `GET /run` with a
-native worker and no trace root. So these tests do not reach layer conversion,
-the receipt's image lookup, tickets or session traces, and none hangs a memo.
+memo's reads and writes failing. T-session and T-phase call
+`status::session_call` and `status::phase` directly. The other three drive one
+`GET /run` with a native worker and no trace root. So these tests do not reach
+layer conversion, the receipt's image lookup or tickets, and none hangs a memo.
 
 Other cards cover: f891a5e480d6435c91fe2d8cd83cc6b5 (Redis connect, trace
 writes; done)
@@ -116,7 +119,7 @@ expired.
 | --- | --- | --- | --- | --- |
 | `requested`, `started`, `name`, `ended` events; a bundle's `child` | `compute::start_work`, `compute::start_bundle` | yes | yes | none (the same queue as above) |
 | Storing the session's trace root, for an MCP call | `compute::session_trace_root`, from `mcp::record_call` | yes, logged | not verified | none |
-| Opening the session's trace: a **synchronous** read, once per session and server process | `status::session_call`, from `compute::start_work` and `mcp::record_call` | yes, logged | delays the run or the ticket: up to 1 s for the writers, then the read | none |
+| Opening the session's trace: a read, once per session and server process, on the root's writer thread | `status::session_call`, from `compute::start_work` and `mcp::record_call` | yes, logged | yes | T-session |
 
 ## A job's own trace calls
 
@@ -126,7 +129,7 @@ The job's worker waits for the answer to `POST /trace/child` and
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
 | `child` edge | `runner::trace_child` | yes | yes | none |
-| Phase: reads the record **synchronously** to close the last phase | `status::phase` | yes, logged | delays: up to 1 s, then a read, for each record read | none |
+| Phase: reads records to close the last phase, on the parent's writer thread | `status::phase` | yes, logged | yes | T-phase |
 
 ## Evaluation
 
@@ -139,9 +142,15 @@ The job's worker waits for the answer to `POST /trace/child` and
 | `child` event for each run the walk dispatches | `compute::ServerEvalHost::dispatch` | yes | yes | none |
 | Evaluation time histogram, in memory | `compute::evaluate` | yes (atomics) | yes | none |
 | Grant record write | `secrets::record_grant` | yes, logged | delays | none |
+<<<<<<< bdf6a2bdaf3b1aa4dfa546d65f077e2ef951048b
 | Session trace of a top-level walk | `compute::evaluate` | yes | delays (`status::session_call`) | none |
 | Locator tree memo ref | `locator::resolve_root` | yes, logged | delays: up to 10 s, then git is stopped | `locator::tests::a_failed_tree_memo_write_still_resolves`, `a_hung_tree_memo_write_still_resolves` |
 | Approved tool memo ref | `grant_history::tool_tree_endpoint` | yes, logged | delays: up to 10 s, then git is stopped | `grant_history::tests::a_failed_approval_memo_write_still_answers`, `a_hung_approval_memo_write_still_answers` |
+=======
+| Session trace of a top-level walk | `compute::evaluate` | yes | yes (`status::session_call`) | T-session (`session_call` alone) |
+| Locator tree memo ref | `locator::resolve_root` | yes, logged | **no**: no deadline on git | `locator::tests::a_failed_tree_memo_write_still_resolves` (fails only) |
+| Approved tool memo ref | `grant_history::tool_tree_endpoint` | yes, logged | **no** | `grant_history::tests::a_failed_approval_memo_write_still_answers` (fails only) |
+>>>>>>> 5f48743f6a6402fc09c19c86c5e8ac2722fe0568
 | Removing fetch staging | `locator::Staging` (drop) | yes, logged | not verified | none |
 
 `secrets::records`, which reads the grant records back, is not optional. A
