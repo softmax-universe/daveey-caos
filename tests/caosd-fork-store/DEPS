@@ -1,0 +1,8 @@
+# What this test reaches for (format `<path> <name>`).
+../../std/go-build go-build
+../../std/image-with-worker image-with-worker
+../../caos-core/flake-builder flake-builder
+../../flake.lock flake.lock
+# The scripts and their tests. pack-test.sh also runs stack/explode-packs.
+../../prod/caosd-fork caosd-fork
+../../stack/explode-packs explode-packs
