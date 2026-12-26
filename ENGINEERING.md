@@ -108,5 +108,7 @@ Nothing enforces these today. Reviewers check them by hand.
   declared kind.
 - **Fault injection.** [design/liveness-paths.md](design/liveness-paths.md)
   lists the liveness paths of `rust/crates/server` and audits the optional work
-  on them. Most of that work has no test that injects either fault, nothing
-  checks that the list is current, and other code is not listed.
+  on them. [design/liveness-paths-runnerd.md](design/liveness-paths-runnerd.md)
+  does the same for the Linux backend of `rust/crates/runnerd` (not
+  `macos.rs`). Most of that work has no test that injects either fault, nothing
+  checks that the lists are current, and other code is not listed.
