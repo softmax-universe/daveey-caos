@@ -388,7 +388,7 @@ concurrency.
     `integrations/delta/protocol`.
   - Not covered: every other `tests/<name>`, which needs a stack; `unit-clippy`
     (`caos-iroh.yml` runs clippy on `caos-iroh` alone); `unit-doc`;
-    `go vet` of the `tests/go-build/multi` fixture; `gofmt`; `nix build`;
+    `go vet` of the `tests/go-build/multi` fixture; `nix build`;
     the Rust outside `rust/` (`std/*`, `tools/`, `ios/`); Swift.
 
 - **Never read a gate's exit status through a pipe.** `cmd 2>&1 | tail`
