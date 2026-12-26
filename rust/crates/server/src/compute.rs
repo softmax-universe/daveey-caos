@@ -2864,7 +2864,10 @@ fn upload_timeout_secs(len: usize) -> u64 {
 
 /// Run `command` to completion, or kill it and return `None` once it has run
 /// for `limit`.
-fn status_within(command: &mut Command, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
+pub(crate) fn status_within(
+    command: &mut Command,
+    limit: Duration,
+) -> std::io::Result<Option<ExitStatus>> {
     let mut child = command.spawn()?;
     let deadline = Instant::now() + limit;
     loop {
