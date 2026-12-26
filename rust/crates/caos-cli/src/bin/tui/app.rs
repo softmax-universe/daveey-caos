@@ -3025,6 +3025,10 @@ impl App {
             return;
         }
         self.selected_mut().command_error = None;
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "crossterm's KeyCode: unbound keys do nothing"
+        )]
         let shortcut = match key.code {
             KeyCode::Char(input) if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let shifted = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -3111,6 +3115,10 @@ impl App {
             }
         }
         if self.focus == Focus::List {
+            #[allow(
+                clippy::wildcard_enum_match_arm,
+                reason = "crossterm's KeyCode: unbound keys do nothing"
+            )]
             match key.code {
                 KeyCode::Enter => self.focus = Focus::Session,
                 KeyCode::Up => self.select_relative(-1),
@@ -3120,6 +3128,10 @@ impl App {
             return;
         }
         if self.view == View::Activity {
+            #[allow(
+                clippy::wildcard_enum_match_arm,
+                reason = "crossterm's KeyCode: unbound keys do nothing"
+            )]
             match key.code {
                 KeyCode::Esc => self.view = View::Chat,
                 KeyCode::Up => self.select_activity(-1),
@@ -3134,6 +3146,10 @@ impl App {
             self.view = View::Chat;
             return;
         }
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "crossterm's KeyCode: unbound keys do nothing"
+        )]
         match key.code {
             KeyCode::PageUp => self.scroll_up(8),
             KeyCode::PageDown => self.scroll_down(8),
@@ -3292,6 +3308,10 @@ impl App {
     }
 
     fn handle_palette_key(&mut self, key: KeyEvent) {
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "crossterm's KeyCode: unbound keys do nothing"
+        )]
         match key.code {
             KeyCode::Esc => self.palette = None,
             KeyCode::Enter => {

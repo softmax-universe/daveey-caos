@@ -218,6 +218,10 @@ impl App {
             return;
         }
         let Some(b) = &mut self.browser else { return };
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "crossterm's KeyCode: unbound keys do nothing"
+        )]
         match key.code {
             KeyCode::Esc | KeyCode::Char('c')
                 if key.code == KeyCode::Esc || key.modifiers.contains(KeyModifiers::CONTROL) =>
