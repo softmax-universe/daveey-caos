@@ -388,6 +388,40 @@ mod tests {
         assert_eq!(fs::read(dst.join("d/f")).unwrap(), b"hi");
     }
 
+    /// A warm runner hands one workspace root to job after job.
+    #[test]
+    fn materialize_drops_the_previous_tree_and_keeps_target() {
+        let root = PathBuf::from("/tmp/wc-test-materialize");
+        let _ = fs::remove_dir_all(&root);
+        let (a, b, ws) = (root.join("a"), root.join("b"), root.join("ws"));
+        for dir in [
+            "a/crates/x/src",
+            "a/crates/x/tests",
+            "b/crates/x/src",
+            "ws/target",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(ws.join("target/baked"), b"dep").unwrap();
+        fs::write(a.join("crates/x/src/lib.rs"), b"").unwrap();
+        fs::write(a.join("crates/x/tests/only_a.rs"), b"").unwrap();
+        fs::write(a.join("only_a"), b"").unwrap();
+        fs::write(b.join("crates/x/src/main.rs"), b"fn main() {}").unwrap();
+        symlink("crates", a.join("link")).unwrap();
+        symlink("crates", b.join("link")).unwrap();
+
+        materialize(&a, &ws).unwrap();
+        materialize(&b, &ws).unwrap();
+
+        for gone in ["crates/x/src/lib.rs", "crates/x/tests", "only_a"] {
+            assert!(!ws.join(gone).exists(), "{gone} leaked from the earlier tree");
+        }
+        assert!(ws.join("crates/x/src/main.rs").exists());
+        assert_eq!(fs::read_link(ws.join("link")).unwrap(), Path::new("crates"));
+        assert_eq!(fs::read(ws.join("target/baked")).unwrap(), b"dep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn recorded_paths_reject_empty_files() {
         let file = PathBuf::from("/tmp/wc-test-recorded-path");
