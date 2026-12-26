@@ -83,6 +83,37 @@ jobs:
       - name: test
         run: cargo test --locked --workspace
 
+  # What `tests/unit-clippy` rejects, on the host target instead of musl. A job
+  # of its own, so neither it nor `rust` comes near the 15 minutes.
+  clippy:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: test-clippy-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: test-clippy-
+      - name: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
   go:
     needs: changes
     if: needs.changes.outputs.code == 'true'
