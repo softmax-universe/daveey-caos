@@ -414,9 +414,9 @@ impl Runner {
         let cas = match self.prepare(&job, true) {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.post(&job, &Err(error.clone()), None, false)?;
+                let posted = self.post(&job, &Err(error.clone()), None, false)?;
                 reset_after_job(&self.cfg);
-                return Ok((After::Poll, Some(error)));
+                return Ok((posted.then(After::Poll), Some(error)));
             }
         };
         // The lifetime cap measures a DAEMON's life, which starts with its keyed job:
@@ -521,14 +521,14 @@ impl Runner {
         remove_secrets();
         let _ = remove_cas(cas);
         // Not `keep`: the worker is gone, so this runner owns nothing any more.
-        self.post(job, &result, out_trace.as_deref(), false)?;
+        let posted = self.post(job, &result, out_trace.as_deref(), false)?;
         reset_after_job(&self.cfg);
         Ok((
-            if self.used_next {
+            posted.then(if self.used_next {
                 After::Done
             } else {
                 After::Poll
-            },
+            }),
             result.err(),
         ))
     }
@@ -848,7 +848,7 @@ impl Runner {
         ran: &Result<String, String>,
         out_trace: Option<&str>,
         keep: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Posted, String> {
         // `out_trace` rides alongside the result, never inside it: a result is
         // content-addressed and keys every consumer of it, so folding timings or
         // cache statistics into one would make all of them miss whenever the
@@ -874,13 +874,40 @@ impl Runner {
         let url = runner_url(&self.t, "result")?;
         let resp = runner_post(&url, &body.to_string(), &job.token, 30)?;
         match resp.status_code {
-            200 | 410 => Ok(()),
+            410 if says_cancelled(&resp) => Ok(Posted::Cancelled),
+            200 | 410 => Ok(Posted::Done),
             code => Err(format!(
                 "posting result ({code}): {}",
                 resp.as_str().unwrap_or("")
             )),
         }
     }
+}
+
+/// What the server said to a job's result.
+enum Posted {
+    /// It has it, or has given the job up before.
+    Done,
+    /// The job was cancelled.
+    Cancelled,
+}
+
+impl Posted {
+    /// What the runner does next, `after` unless the job was cancelled. Whoever
+    /// started this container is told of that too and removes it, so it must take
+    /// no other job.
+    fn then(self, after: After) -> After {
+        match self {
+            Posted::Done => after,
+            Posted::Cancelled => After::Done,
+        }
+    }
+}
+
+/// Whether a 410 says that the job's caller cancelled it.
+fn says_cancelled(resp: &minreq::Response) -> bool {
+    resp.as_str()
+        .is_ok_and(|text| text.trim() == caos_world::JOB_CANCELLED)
 }
 
 enum Polled {
@@ -960,8 +987,8 @@ impl Drop for Heartbeat {
 
 impl Heartbeat {
     /// Says at `url` that the job with this nonce is still here, until dropped. Calls
-    /// `stop_job`, again and again, once the server has not answered for so long that
-    /// it gives the job up.
+    /// `stop_job`, again and again, once the job is cancelled, or the server has not
+    /// answered for so long that it gives the job up.
     pub fn of_job(
         url: String,
         nonce: &str,
@@ -999,20 +1026,29 @@ impl Heartbeat {
             (!heartbeat.of_instance()).then_some(Duration::from_secs(u64::from(alone)));
         std::thread::spawn(move || {
             let mut answered = Instant::now();
+            let mut cancelled = false;
             while !stop.load(Ordering::Relaxed) {
                 // A failed renewal is retried at the next tick. The server
                 // saying the tenure is gone ends it: anything else is
                 // a network blip, and the lease has two renewals of slack.
                 let asked = Instant::now();
-                let status = runner_post(&url, &body, &token, 10).map(|resp| resp.status_code);
-                if status == Ok(200) {
-                    answered = asked;
+                if !cancelled {
+                    match runner_post(&url, &body, &token, 10) {
+                        Ok(resp) if resp.status_code == 200 => answered = asked,
+                        Ok(resp) if resp.status_code == 410 => {
+                            lost.store(true, Ordering::Relaxed);
+                            if !says_cancelled(&resp) {
+                                return;
+                            }
+                            cancelled = true;
+                        }
+                        Ok(_) | Err(_) => {}
+                    }
                 }
-                if status == Ok(410) {
-                    lost.store(true, Ordering::Relaxed);
-                    return;
-                }
-                if alone_limit.is_some_and(|max| answered.elapsed() > max) {
+                if cancelled {
+                    // Again and again: the job may not have started yet.
+                    stop_job();
+                } else if alone_limit.is_some_and(|max| answered.elapsed() > max) {
                     lost.store(true, Ordering::Relaxed);
                     stop_job();
                 }
@@ -1597,6 +1633,58 @@ mod tests {
             &["abc".to_string(), "abcdef".to_string(), String::new()],
         );
         assert_eq!(masked, "token=[redacted secret] and [redacted secret]");
+    }
+
+    /// How often the heartbeat of a job stops it, over some renewals that the
+    /// server answers with 410 and `text`.
+    fn stops_after_410(text: &'static str) -> usize {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/runner/lease", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    let line = line.to_ascii_lowercase();
+                    if let Some(n) = line.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                stream.read_exact(&mut vec![0; length]).unwrap();
+                let head = format!("HTTP/1.1 410 Gone\r\nContent-Length: {}", text.len());
+                let answer = format!("{head}\r\nConnection: close\r\n\r\n{text}");
+                stream.get_mut().write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let (stop, stopped) = mpsc::channel();
+        let heartbeat = Heartbeat::start(
+            url,
+            Holding::Job("nonce".to_string()),
+            None,
+            Duration::from_millis(10),
+            move || stop.send(()).unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !heartbeat.lost() {
+            assert!(Instant::now() < deadline, "the 410 never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut stops = 0;
+        while stops < 3 && stopped.recv_timeout(Duration::from_secs(1)).is_ok() {
+            stops += 1;
+        }
+        stops
+    }
+
+    #[test]
+    fn a_heartbeat_stops_a_cancelled_job_and_no_other() {
+        assert_eq!(stops_after_410("job cancelled\n"), 3);
+        assert_eq!(stops_after_410("unknown or consumed nonce\n"), 0);
     }
 
     #[test]

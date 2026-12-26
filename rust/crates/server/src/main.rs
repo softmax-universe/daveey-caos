@@ -20,6 +20,7 @@
 //!   `GET /status/<ticket>` shows the evaluation as well as the run.
 //!   `GET /result/<ticket>` says how it stands and `GET /wait/<ticket>` blocks
 //!   for the answer. `/eval/<verb>` is a start followed by that wait.
+//!   `POST /cancel/<ticket>` ends a call its caller gives up ([`mod cancel`]).
 //! * `POST /trace/child` — record, under an in-flight job, that it started work
 //!   on another stack, so a reader descends into it (`status`).
 //! * `POST /sub-run` — admit an exact detached child under an in-flight job's
@@ -63,6 +64,7 @@
 mod approved;
 mod batch;
 mod blacklist;
+mod cancel;
 mod commit_check;
 mod compute;
 mod drain;
@@ -1081,6 +1083,11 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         }
         Method::Get if path.starts_with("/result/") => {
             compute::expression_result(config, path.trim_start_matches("/result/"))
+        }
+        // Not admitted: a caller at its limit may still give work up.
+        Method::Post if path.starts_with("/cancel/") => {
+            let secrets = secret_context(config, request)?;
+            compute::cancel_ticket(config, path.trim_start_matches("/cancel/"), &secrets)
         }
         Method::Post if path == "/submit" => {
             drain::check(&config.git_dir)?;

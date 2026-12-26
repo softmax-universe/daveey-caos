@@ -12,6 +12,11 @@
 pub mod mcp;
 pub mod secrets;
 
+/// What the server says with 410 to the runner of a job whose caller cancelled
+/// it, in place of the text for a job that is merely no longer the runner's own:
+/// the job is to be stopped, and nobody else runs it.
+pub const JOB_CANCELLED: &str = "job cancelled";
+
 /// The reserved ArgTree entry carrying a run's secret-cache-isolation tag
 /// (design/secrets.md). Present only when the run is granted ≥1 secret.
 pub const SECRET_HASH_ARG: &str = "secret-hash";

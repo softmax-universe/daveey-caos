@@ -33,8 +33,9 @@ hanging polls and answers them.
   new capacity gets minted (a host agent that runs `docker run`). There is no
   server config file — generic runners are ordinary self-registered pollers,
   just ones that happen to be daemons.
-- **Most required keys wins; ties go LIFO** (most recently parked), which
-  concentrates work on a stable hot runner and lets the surplus tail idle out.
+- **Most required keys wins; then the machine with the most free processors;
+  then LIFO** (most recently parked), which concentrates work on a stable hot
+  runner and lets the surplus tail idle out.
 - **Nesting rule:** a process that starts an inner runner (host agent → its
   container; later, container → a resident worker daemon) does not poll again
   until the inner one dies. At any moment each physical slot has exactly one
@@ -53,9 +54,17 @@ closes "anyone can poll jobs containing curried creds").
   "required": { "base": "<oid>" },   // {} for a generic runner
   "lineage":  [ {} ],                 // ancestors' required sets, outermost first
   "ttl_ms": 2000,
-  "renews": true                      // will say that it is there; may be left out
+  "renews": true,                     // will say that it is there; may be left out
+  "machine": { "id": "<boot id>", "free_millicpus": 9500 }  // may be left out
 }
 ```
+
+`machine` is what `runnerd` knows of the machine it runs on: an id that all its
+runners share, and the processors that were free over the last 10 s, in
+thousandths. The server takes 2 processors off for each job it gave that machine in
+the last 20 s, because those do not show yet. A runner that says nothing counts as
+having none free, so while old and new runners are mixed the new ones are asked
+first until they are full.
 
 Hangs until one of three replies (all 200, JSON):
 
@@ -82,7 +91,9 @@ The job payload is the rendezvous ids plus only what the runner can't derive:
 **A runner that dies.** To a poll that says `renews`, the payload adds `"renew":
 true`. Its runner then posts `/runner/lease {nonce}` before it starts anything, and
 every few seconds until it posts the result. 410 means that the job is no longer its
-own: it must not start it, or stop it. A job whose runner says nothing within
+own: it must not start it, or stop it. With the text `job cancelled` its caller gave
+it up (`POST /cancel/<ticket>`, spec/http-api.md): `runnerd` then also removes the
+container, and a `caos runner` in it takes no further job. A job whose runner says nothing within
 `CAOS_LEASE_SECS` (15s) was never started, for example because a machine died with its
 poll parked, and is offered again. One whose runner was heard and is then silent for
 `CAOS_JOB_SILENCE_SECS` (120s) fails and does not run again by itself: what it did
