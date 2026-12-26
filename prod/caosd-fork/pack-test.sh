@@ -78,6 +78,19 @@ pack
 tr ' ' '\n' < "$dir/written" | g cat-file --batch-check | grep missing && fail "lost at the end"
 [ "$(ls "$store/objects/pack"/*.idx | wc -l)" -gt 3 ] || fail "too few packs for a test"
 
+# A pack whose index never came, as after a stop at that moment, gets it in the next run,
+# and one of which only the .keep came leaves nothing.
+idx=$(ls "$store/objects/pack"/*.idx | head -n 1)
+all "$store" > "$dir/want"
+cp "$idx" "$dir/idx"
+rm -f "$idx" "${idx%.idx}.rev"
+: > "$store/objects/pack/pack-$(printf '0%.0s' {1..40}).keep"
+pack
+cmp "$idx" "$dir/idx" || fail "a pack stays without its index"
+all "$store" | cmp - "$dir/want" || fail "the pack that got its index has other objects"
+[ "$(ls "$store/objects/pack"/*.keep | wc -l)" = "$(ls "$store/objects/pack"/*.pack | wc -l)" ] \
+  || fail "a .keep without a pack stays"
+
 # A copy of a packed store, and a chain across the packing, give the same objects.
 sleep 1.1
 "$here/offsite.sh" once > /dev/null

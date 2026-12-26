@@ -47,6 +47,41 @@ ids_of() { # <idx file>, sorted as the index is
   git show-index < "$1" | cut -d' ' -f2
 }
 
+# Puts <from>.<part> into the store as <name>.<part>, in the order given: the index makes
+# a pack visible, so that is the last.
+place() { # <from> <name> <part>...
+  local from=$1 name=$2 part
+  shift 2
+  for part; do
+    # Past the memory, so that nothing of it is left for the journal to wait for.
+    dd if="$from.$part" of="$work/$name.$part" bs=4M oflag=direct conv=fsync status=none
+    cmp "$from.$part" "$work/$name.$part"
+  done
+  if [ ! -e "$objects/pack/$name.keep" ]; then : > "$work/$name.keep"; fi
+  chmod 444 "$work/$name".*
+  sync "$work/$name".*
+  for part in keep "$@"; do
+    if [ -e "$work/$name.$part" ]; then mv "$work/$name.$part" "$objects/pack/"; fi
+  done
+  sync "$objects/pack"
+}
+
+# A run that was stopped while it put its pack into the store left one without an index,
+# which an older stack/explode-packs cannot start with. It gets its index. It is never
+# deleted, because nothing here can tell why the index is missing. Ours have an empty
+# `.keep`; git writes a reason into its own.
+for keep in "$objects"/pack/pack-*.keep; do
+  half=${keep%.keep}
+  if [ ! -e "$keep" ] || [ -s "$keep" ] || [ -e "$half.idx" ]; then continue; fi
+  if [ ! -e "$half.pack" ]; then
+    rm -f "$keep"
+    continue
+  fi
+  (cd "$build" && GIT_CEILING_DIRECTORIES=$PWD git index-pack --threads=1 --rev-index -o half.idx "$half.pack") > /dev/null
+  place "$build/half" "${half##*/}" rev idx
+  say "${half##*/} has its index now"
+done
+
 find "$objects" -ignore_readdir_race -mindepth 2 -maxdepth 2 -type f -size +0 -mmin "+$minutes" \
   -path "$objects/[0-9a-f][0-9a-f]/*" -printf '%P\n' | tr -d / |
   { grep -xE '[0-9a-f]{40}' || true; } | sort > "$build/old"
@@ -79,18 +114,6 @@ git --git-dir="$git" -c core.bigFileThreshold=1m \
 # store, so an object that only looks right there is not in this list.
 name=$(cd "$build" && GIT_CEILING_DIRECTORIES=$PWD git index-pack --threads=1 --rev-index new.pack | cut -f2)
 ids_of "$build/new.idx" | cmp - "$build/ids"
-new=$work/pack-$name
-for part in pack rev idx; do
-  # Past the memory, so that nothing of it is left for the journal to wait for.
-  dd if="$build/new.$part" of="$new.$part" bs=4M oflag=direct conv=fsync status=none
-  cmp "$build/new.$part" "$new.$part"
-done
-: > "$new.keep"
-chmod 444 "$new".*
-sync "$new".*
-for part in keep pack rev idx; do # the index makes it visible, so that is the last
-  mv "$new.$part" "$objects/pack/"
-done
-sync "$objects/pack"
+place "$build/new" "pack-$name" pack rev idx
 say "$count files put into one pack of $(stat -c %s "$objects/pack/pack-$name.pack") bytes"
 rm -rf "$work" "$build"
