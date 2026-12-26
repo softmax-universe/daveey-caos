@@ -61,6 +61,17 @@
 //! [`mod git`]; this file is the entry point, the shared [`Config`]/[`HttpError`],
 //! and the request router.
 
+/// `eprintln!` for threads that must outlive an unwritable stderr: `eprintln!`
+/// panics there, which would end the thread for good. This ignores the error.
+/// Every line on the path of a long-lived background thread is written with it
+/// (design/liveness-paths.md). Defined before the `mod`s so that they see it.
+macro_rules! log_line {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod approved;
 mod batch;
 mod blacklist;
@@ -87,6 +98,8 @@ mod secrets;
 mod status;
 mod storage;
 mod threads;
+#[cfg(all(test, target_os = "linux"))]
+mod unwritable_stderr;
 mod usage;
 
 use std::sync::Arc;
@@ -1205,12 +1218,17 @@ const SWEEP_GIT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else
 fn spawn_request_ref_pruner(git_dir: String) {
     std::thread::spawn(move || loop {
         std::thread::sleep(REQ_REF_SWEEP);
-        match sweep_request_refs(&git_dir, REQ_REF_KEEP) {
-            Ok(0) => {}
-            Ok(count) => eprintln!("caos-server: pruned {count} stale request/result ref(s)"),
-            Err(e) => eprintln!("caos-server: pruning request refs: {e}"),
-        }
+        prune_request_refs(&git_dir, REQ_REF_KEEP);
     });
+}
+
+/// One pass of the pruner thread.
+fn prune_request_refs(git_dir: &str, keep: Duration) {
+    match sweep_request_refs(git_dir, keep) {
+        Ok(0) => {}
+        Ok(count) => log_line!("caos-server: pruned {count} stale request/result ref(s)"),
+        Err(e) => log_line!("caos-server: pruning request refs: {e}"),
+    }
 }
 
 /// One sweep of `spawn_request_ref_pruner`: delete the request and result refs
@@ -1223,7 +1241,7 @@ fn sweep_request_refs(git_dir: &str, keep: Duration) -> Result<usize, String> {
     for prefix in ["refs/caos/req", "refs/caos/res"] {
         let dir = std::path::Path::new(git_dir).join(prefix);
         let unreadable = |e: std::io::Error| {
-            eprintln!(
+            log_line!(
                 "caos-server: pruning request refs: reading {}: {e}",
                 dir.display()
             )
@@ -1318,7 +1336,7 @@ fn sweep_request_refs(git_dir: &str, keep: Duration) -> Result<usize, String> {
     }
     // A warning from a successful run still reaches the log.
     if !stderr.is_empty() {
-        eprintln!("caos-server: pruning request refs: {stderr}");
+        log_line!("caos-server: pruning request refs: {stderr}");
     }
     Ok(count)
 }
@@ -1630,6 +1648,20 @@ mod tests {
         std::fs::remove_file(held).unwrap();
         assert_eq!(sweep_request_refs(path, Duration::ZERO), Ok(2));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pruner_survives_an_unwritable_stderr() {
+        let test = "the_pruner_survives_an_unwritable_stderr";
+        crate::unwritable_stderr::run(module_path!(), test, || {
+            let dir = repo_with_refs("pruner-stderr-test", &["refs/caos/res/b"]);
+            // A file where a directory should be: reading it fails and is logged.
+            std::fs::write(dir.join("refs/caos/req"), "").unwrap();
+            super::prune_request_refs(dir.to_str().unwrap(), Duration::ZERO);
+            assert!(!dir.join("refs/caos/res/b").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        });
     }
 
     #[test]
