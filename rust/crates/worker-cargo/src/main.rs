@@ -159,13 +159,8 @@ fn flat(cmd: &str) -> Result<(), String> {
     }
     caos(["get", "-r", &tree])?; // the whole source tree, in full
 
-    // fmt reads the TREE, not the baked workspace root. It needs no deps and
-    // no target/, and the baked root is not a clean checkout: materialize
-    // copies the tree over it without pruning, so crane's dummy sources from
-    // the bake survive underneath. One of those — crates/runnerd/src/lib.rs,
-    // a crate that has only a main.rs — is invisible to check/build/test
-    // (an empty lib compiles fine) but `cargo fmt --all` autodiscovers it as
-    // a lib target and reports a diff in a file the tree does not contain.
+    // fmt reads the TREE, not the baked workspace root: it needs no deps and
+    // no target/.
     let ws = if cmd == "fmt" {
         tree.clone()
     } else {
