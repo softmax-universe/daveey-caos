@@ -241,7 +241,8 @@ fn replayed_activities(events: &[TurnEvent]) -> Vec<Activity> {
                     });
                 }
             }
-            TurnEvent::PhaseStarted(_) | TurnEvent::PhaseComplete { .. } | TurnEvent::Status(_) => {}
+            TurnEvent::PhaseStarted(_) | TurnEvent::PhaseComplete { .. } | TurnEvent::Status(_) => {
+            }
         }
     }
     activities
