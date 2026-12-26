@@ -3083,20 +3083,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     }
     let manifest: serde_json::Value = serde_json::from_slice(resp.as_bytes())
         .map_err(|e| format!("parsing base manifest: {e}"))?;
-    let layers = manifest["layers"]
-        .as_array()
-        .ok_or("base manifest has no layers")?
-        .iter()
-        .map(|l| {
-            let media = l["mediaType"]
-                .as_str()
-                .unwrap_or(OCI_LAYER_MEDIA_TYPE)
-                .to_string();
-            let digest = l["digest"].as_str().unwrap_or_default().to_string();
-            let size = l["size"].as_u64().unwrap_or_default();
-            (media, digest, size)
-        })
-        .collect::<Vec<_>>();
+    let layers = base_layers(base_ref, &manifest)?;
     let config_digest = manifest["config"]["digest"]
         .as_str()
         .ok_or("base manifest has no config digest")?;
@@ -3115,12 +3102,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     }
     let cfg: serde_json::Value =
         serde_json::from_slice(resp.as_bytes()).map_err(|e| format!("parsing base config: {e}"))?;
-    let diff_ids = cfg["rootfs"]["diff_ids"]
-        .as_array()
-        .ok_or("base config has no rootfs.diff_ids")?
-        .iter()
-        .map(|d| d.as_str().unwrap_or_default().to_string())
-        .collect::<Vec<_>>();
+    let diff_ids = base_diff_ids(base_ref, &cfg)?;
     if layers.len() != diff_ids.len() {
         return Err(format!(
             "base layer/diff_id count mismatch: {} layers vs {} diff_ids",
@@ -3129,6 +3111,43 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
         ));
     }
     Ok((layers, diff_ids))
+}
+
+/// The layers a base image's manifest lists. A layer without a `digest` or a
+/// `size` is an error: neither has a value that could stand in for it.
+fn base_layers(base_ref: &str, manifest: &serde_json::Value) -> Result<Vec<ManifestLayer>, String> {
+    manifest["layers"]
+        .as_array()
+        .ok_or("base manifest has no layers")?
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let missing =
+                |field: &str| format!("base image {base_ref}: manifest has no layers[{i}].{field}");
+            let media = l["mediaType"]
+                .as_str()
+                .unwrap_or(OCI_LAYER_MEDIA_TYPE)
+                .to_string();
+            let digest = l["digest"].as_str().ok_or_else(|| missing("digest"))?;
+            let size = l["size"].as_u64().ok_or_else(|| missing("size"))?;
+            Ok((media, digest.to_string(), size))
+        })
+        .collect()
+}
+
+/// The uncompressed layer digests a base image's config lists.
+fn base_diff_ids(base_ref: &str, config: &serde_json::Value) -> Result<Vec<String>, String> {
+    config["rootfs"]["diff_ids"]
+        .as_array()
+        .ok_or("base config has no rootfs.diff_ids")?
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            d.as_str().map(str::to_string).ok_or_else(|| {
+                format!("base image {base_ref}: config has no rootfs.diff_ids[{i}] string")
+            })
+        })
+        .collect()
 }
 
 /// Build (if not cached) and push the layer whose git tree is `layer_oid`,
@@ -5576,6 +5595,62 @@ mod registry_deadline_tests {
         command.env_remove(SLEEPER_ENV);
         let status = status_within(&mut command, Duration::from_secs(60)).unwrap();
         assert!(status.is_some_and(|status| status.success()));
+    }
+}
+
+#[cfg(test)]
+mod base_image_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_good_base_image_is_read_whole() {
+        let manifest = json!({"layers": [
+            {"mediaType": "m", "digest": "sha256:aa", "size": 7},
+            {"digest": "sha256:bb", "size": 9},
+        ]});
+        assert_eq!(
+            base_layers("img", &manifest).unwrap(),
+            [
+                ("m".to_string(), "sha256:aa".to_string(), 7),
+                (OCI_LAYER_MEDIA_TYPE.to_string(), "sha256:bb".to_string(), 9),
+            ]
+        );
+        let config = json!({"rootfs": {"diff_ids": ["sha256:cc", "sha256:dd"]}});
+        assert_eq!(
+            base_diff_ids("img", &config).unwrap(),
+            ["sha256:cc", "sha256:dd"]
+        );
+    }
+
+    #[test]
+    fn a_layer_without_a_digest_is_an_error() {
+        let manifest = json!({"layers": [{"size": 7}]});
+        assert_eq!(
+            base_layers("img", &manifest).unwrap_err(),
+            "base image img: manifest has no layers[0].digest"
+        );
+    }
+
+    #[test]
+    fn a_layer_without_a_size_is_an_error() {
+        let manifest = json!({"layers": [
+            {"digest": "sha256:aa", "size": 7},
+            {"digest": "sha256:bb"},
+        ]});
+        assert_eq!(
+            base_layers("img", &manifest).unwrap_err(),
+            "base image img: manifest has no layers[1].size"
+        );
+    }
+
+    #[test]
+    fn a_diff_id_that_is_not_a_string_is_an_error() {
+        let config = json!({"rootfs": {"diff_ids": ["sha256:cc", null]}});
+        assert_eq!(
+            base_diff_ids("img", &config).unwrap_err(),
+            "base image img: config has no rootfs.diff_ids[1] string"
+        );
     }
 }
 
