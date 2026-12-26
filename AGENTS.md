@@ -389,7 +389,9 @@ concurrency.
     file; `tests/lint`'s two scripts; the
     Python tests of `integrations/hermes/tests` and
     `integrations/delta/protocol`; `cargo test` of the Rust crates under `std/`
-    that have tests (`tests/llm-step-unit/host.sh`, on the glibc host target).
+    that have tests (`tests/llm-step-unit/host.sh`, on the glibc host target);
+    `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings`
+    of `tools/iroh-vhost` and `ios/caos-iroh-ffi`, on Linux (in the `std` job).
   - Not covered: every other `tests/<name>`, which needs a stack;
     `go vet` of the `tests/go-build/multi` fixture; `nix build`;
     the Rust under `tools/` and `ios/`; Swift.
