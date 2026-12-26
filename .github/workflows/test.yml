@@ -190,7 +190,7 @@ jobs:
 
   test:
     name: ${{ github.repository == 'softmax-universe/caos' && 'host-test' || 'test' }}
-    needs: [changes, rust, go, lint]
+    needs: [changes, rust, clippy, go, lint]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
