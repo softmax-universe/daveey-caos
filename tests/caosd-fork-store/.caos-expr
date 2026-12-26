@@ -1,0 +1,11 @@
+# tests/caosd-fork-store: prod/caosd-fork's pack-test.sh and offsite-test.sh, the
+# tests of the scripts that pack the server's git store and back it up.
+#
+# A WORKER TEST. The scripts need age, zstd and flock, so the image is this
+# directory's own flake (image/), with worker.go compiled and baked into it. The
+# flake is in a subdirectory so that an edit to a script under test does not
+# rebuild the image.
+BUILT=run --base:@=DEEP-DEPS/go-build --src:@=worker.go
+TOOLS=run --base:@=DEEP-DEPS/flake-builder --in:@=image --lock:@=DEEP-DEPS/flake.lock
+IMAGE=run --base:@=DEEP-DEPS/image-with-worker --image=$TOOLS --worker=$BUILT
+curry --base=$IMAGE --caosd-fork:@=DEEP-DEPS/caosd-fork --explode-packs:@=DEEP-DEPS/explode-packs
