@@ -4,7 +4,8 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 dir=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null; rm -rf "$dir"' EXIT
+# Without a background job `kill` fails, which under `set -e` would end the trap there.
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$dir"' EXIT
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@localhost GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@localhost
 export PACK_LEAST=1 PACK_AGE_MINUTES=60
 store=$dir/data/git

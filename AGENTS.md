@@ -394,6 +394,10 @@ concurrency.
     (all of them, despite the name). Put it in `only` when you change one of
     those crates or a crate it builds with. A std crate that gets its first test
     is added to that entry's `worker.sh` and `DEPS`.
+  - The tests of the scripts that pack the server's git store and back it up
+    (`prod/caosd-fork/pack-test.sh`, `offsite-test.sh`) are in
+    `tests/caosd-fork-store`. Put it in `only` when you change `pack.sh`,
+    `offsite.sh`, one of those tests or `stack/explode-packs`.
 
 - **Never read a gate's exit status through a pipe.** `cmd 2>&1 | tail`
   reports `tail`'s status, so a failed command looks like a pass — that happened,
