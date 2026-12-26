@@ -930,6 +930,45 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
 static QUEUE_SECONDS: ByProbe = ByProbe::new();
 static RUN_SECONDS: ByProbe = ByProbe::new();
 
+/// The generic pool's slots, busy and idle: what the runner-prod hosts scale on.
+/// A slot that names no pool is either running a job or parked on a poll
+/// (runnerd's own, or a warm or resident container's between jobs), so the two
+/// together are the pool's size wherever its slots are. A poll belongs to the
+/// pool of its outermost runner, and a job to the pool it names; one that names
+/// a pool runs elsewhere and is left out of both. So is what only a host or a
+/// native runner takes, which names its pool by its image.
+fn generic_slots(st: &State) -> (usize, usize) {
+    let names_no_pool = |set: &ArgTree| {
+        !set.keys()
+            .any(|name| name.starts_with(caos_world::REQUIRED_ARG_PREFIX))
+    };
+    let nix_true_oid = pool_oid(caos_world::REQUIRED_NIX_VALUE);
+    let busy = st
+        .jobs
+        .values()
+        .filter(|job| {
+            matches!(job.phase, Phase::Inflight)
+                && names_no_pool(&job.arg_entries)
+                && classify_job_pool(st, job, &nix_true_oid) == "linux"
+        })
+        .count();
+    let idle = st
+        .parked
+        .iter()
+        .filter(|p| {
+            names_no_pool(p.lineage.first().unwrap_or(&p.required))
+                && classify_poll_pool(
+                    st,
+                    &p.required,
+                    &p.lineage,
+                    p.tenure.as_deref(),
+                    &nix_true_oid,
+                ) == "linux"
+        })
+        .count();
+    (busy, idle)
+}
+
 /// `GET /metrics`: the rendezvous state in Prometheus text format, for the
 /// host's Datadog agent to scrape. Counts only, nothing about what a job is.
 /// The server never counts workers (design/runner-protocol.md), so this is
@@ -958,10 +997,15 @@ pub(crate) fn metrics() -> String {
             ));
         }
     }
+    let (busy, idle) = generic_slots(&st);
     text + &format!(
         "# HELP caos_runner_parked_polls Runner polls parked on the server: idle capacity.\n\
          # TYPE caos_runner_parked_polls gauge\n\
-         caos_runner_parked_polls {}\n",
+         caos_runner_parked_polls {}\n\
+         # HELP caos_runner_generic_slots Slots of the generic pool (no required-* pool): busy (running a job) or idle (parked on a poll).\n\
+         # TYPE caos_runner_generic_slots gauge\n\
+         caos_runner_generic_slots{{state=\"busy\"}} {busy}\n\
+         caos_runner_generic_slots{{state=\"idle\"}} {idle}\n",
         st.parked.len()
     ) + &QUEUE_SECONDS.render(
         "caos_job_queue_seconds",
@@ -3018,7 +3062,7 @@ mod tests {
     /// `/metrics` is what the Datadog agent's openmetrics check parses: a gauge
     /// per phase and the parked-poll gauge, each declared with its TYPE.
     #[test]
-    fn metrics_expose_every_phase_and_the_parked_polls() {
+    fn metrics_expose_every_phase_the_parked_polls_and_the_generic_slots() {
         let text = metrics();
         for phase in ["pending", "queued", "inflight"] {
             for band in ["high", "normal", "low"] {
@@ -3035,6 +3079,55 @@ mod tests {
             text.contains("# TYPE caos_runner_parked_polls gauge"),
             "{text}"
         );
+        for state in ["busy", "idle"] {
+            assert!(
+                text.contains(&format!("caos_runner_generic_slots{{state=\"{state}\"}} ")),
+                "{text}"
+            );
+        }
+    }
+
+    /// Macs and native runners name no `required-*` pool in every poll, but the
+    /// Linux hosts that scale on these counts cannot do their work.
+    #[test]
+    fn generic_slots_leave_out_host_and_native_work() {
+        let now = Instant::now();
+        let mut st = State::default();
+        let _generic = park_generic(&mut st);
+        assert_eq!(generic_slots(&st), (0, 1));
+
+        let mut required = Vec::new();
+        for image in ["host://darwin-arm64/xcode", native_image().as_str()] {
+            required.push(ArgTree::from([("base".to_string(), pool_oid(image))]));
+        }
+        required.push(ArgTree::from([(
+            "required-pool".to_string(),
+            pool_oid("test"),
+        )]));
+        for (id, required) in (100..).zip(required) {
+            st.parked.push(ParkedPoll {
+                id,
+                machine: None,
+                required,
+                lineage: Vec::new(),
+                matchable_until: now + Duration::from_secs(60),
+                reply: mpsc::channel().0,
+                tenure: None,
+            });
+        }
+        assert_eq!(generic_slots(&st), (0, 1));
+
+        let mac = mac_job("darwin-arm64/xcode", &native_image(), Phase::Inflight, now);
+        st.jobs.insert(9001, mac);
+        let mut host = mac_job("darwin-arm64/xcode", &native_image(), Phase::Inflight, now);
+        host.image_ref = "host://darwin-arm64/xcode".to_string();
+        host.arg_entries = ArgTree::new();
+        st.jobs.insert(9002, host);
+        assert_eq!(generic_slots(&st), (0, 1));
+
+        // Ordinary work goes to the generic poll at once: its slot is busy now.
+        pend(&mut st, "linux", 0, Duration::from_secs(1));
+        assert_eq!(generic_slots(&st), (1, 0));
     }
 
     /// A job that names a pool is invisible to the generic runner, which is the

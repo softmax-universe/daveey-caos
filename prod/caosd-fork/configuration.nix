@@ -70,6 +70,10 @@ in
 
   caos.datadog.enable = false;
 
+  # caosd-prod's autoscaling signal. The runners here follow queue-metric.nix, and
+  # this machine's role may not write to that namespace: it would fail every minute.
+  systemd.timers.caos-runner-slots.wantedBy = lib.mkForce [ ];
+
   nix.settings.substituters = lib.mkForce [ "https://cache.nixos.org" ];
 
   # What this machine and its containers send to its public address stays here.

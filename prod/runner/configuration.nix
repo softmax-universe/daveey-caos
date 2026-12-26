@@ -47,6 +47,9 @@ let
   # caos-secrets writes its files 0440.
   tokenFile = "/run/caos-runner-token";
 
+  # There while the host leaves its autoscaling group (caos-runner-drain below).
+  drainingMark = "/run/caos-runner-draining";
+
   # PID 1 of the container. Either member exiting takes the container down, and
   # the unit's Restart= brings it back: a runner whose gateway has died would
   # poll nothing and look idle, which is the failure worth being loud about.
@@ -239,6 +242,14 @@ in
         instance id, so metric history and monitors are unchanged.
       '';
     };
+    autoscaled = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        This host is in the runner-prod autoscaling group, and drains before the
+        group terminates it (caos-runner-drain; prod/README.md, "Autoscaling").
+      '';
+    };
     require = lib.mkOption {
       type = lib.types.str;
       default = "";
@@ -300,9 +311,20 @@ in
       "amazon-ssm-agent.service"
     ];
 
-    systemd.services.caos-runner = service "caos-runner" start // {
-      description = "caos runner: runnerd and its gateway to caosd-prod";
-    };
+    systemd.services.caos-runner = lib.mkMerge [
+      (
+        service "caos-runner" start
+        // {
+          description = "caos runner: runnerd and its gateway to caosd-prod";
+        }
+      )
+      # A drained runner exits, and must not be started again on a host that
+      # leaves. Not ConditionPathExists: systemd does not look at that when it
+      # restarts a unit.
+      (lib.mkIf cfg.autoscaled {
+        serviceConfig.ExecCondition = "${pkgs.coreutils}/bin/test ! -e ${drainingMark}";
+      })
+    ];
     systemd.services.caos-nix-runner = lib.mkIf (cfg.nixSlots > 0) (
       service "caos-nix-runner" startNix
       // {
@@ -311,5 +333,83 @@ in
     );
 
     users.users.ssm-user.extraGroups = [ "docker" ];
+
+    # Scale-in without losing work (prod/README.md, "Autoscaling"). The group's
+    # termination hook holds a host in Terminating:Wait, which instance metadata
+    # reports as a target lifecycle state of `Terminated`. A claimed job has no
+    # deadline and the server does not notice a dead worker, so a host that
+    # vanished with jobs in flight would leave their callers waiting forever.
+    # Instead runnerd stops taking jobs and the host waits for its workers.
+    # runnerd tells the resident ones (CAOS_RESIDENT=1, an agent's daemon) to
+    # leave, and exits after the last. One from an older image does not know the
+    # signal; it is stopped once the rest are done, and a lapsed lease fails a
+    # job it held instead of hanging it. Then the host tells the group to go on. The names are those of metta's devops/tf/caos/runner.tf; the
+    # hook's own timeout terminates the host if this never answers.
+    systemd.services.caos-runner-drain = lib.mkIf cfg.autoscaled {
+      description = "Drain this runner before its autoscaling group terminates it";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "caos-runner.service" ];
+      path = [
+        pkgs.curl
+        pkgs.gnugrep
+        pkgs.awscli2
+        config.virtualisation.docker.package
+      ];
+      serviceConfig = {
+        Restart = "on-failure";
+        RestartSec = 30;
+      };
+      script = ''
+        set -euo pipefail
+        imds() {
+          local token
+          token=$(curl -sf -X PUT http://169.254.169.254/latest/api/token \
+            -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
+          curl -sf -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1"
+        }
+        until [ "$(imds autoscaling/target-lifecycle-state)" = Terminated ]; do
+          sleep 5
+        done
+        echo "caos-runner-drain: terminating; taking no more jobs" >&2
+        touch ${drainingMark}
+        # It may be gone already: this unit starts again after a failure.
+        if [ -n "$(docker ps -q --filter name='^caos-runner$')" ]; then
+          docker kill --signal USR1 caos-runner >/dev/null
+        fi
+        workers() {
+          docker ps -q --filter label=caos.runnerd.owner
+        }
+        resident() {
+          local env
+          env=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$1")
+          [ -n "$(grep -x CAOS_RESIDENT=1 <<<"$env")" ]
+        }
+        deadline=$((SECONDS + 45 * 60))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+          running=0
+          for c in $(workers); do
+            if ! resident "$c"; then
+              running=$((running + 1))
+            fi
+          done
+          if [ "$running" -eq 0 ]; then
+            break
+          fi
+          echo "caos-runner-drain: $running worker(s) still running" >&2
+          sleep 10
+        done
+        left=$(workers)
+        if [ -n "$left" ]; then
+          echo "caos-runner-drain: stopping $(wc -w <<<"$left") remaining worker(s)" >&2
+          docker stop --time 30 $left >/dev/null
+        fi
+        aws autoscaling complete-lifecycle-action --region us-east-1 \
+          --auto-scaling-group-name caos-runner \
+          --lifecycle-hook-name caos-runner-drain \
+          --instance-id "$(imds instance-id)" \
+          --lifecycle-action-result CONTINUE
+        echo "caos-runner-drain: drained" >&2
+      '';
+    };
   };
 }
