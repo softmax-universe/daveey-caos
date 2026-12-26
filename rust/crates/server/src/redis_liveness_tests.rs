@@ -108,9 +108,14 @@ fn redis_liveness_failed_lease_read_does_not_restart_a_ticket() {
     let (key, pending) = peer_ticket(&fixture, &ticket);
     let config = std::sync::Arc::new(fixture.config.clone());
     let secrets = crate::secrets::Context::default();
-    start_work(&config, &ticket, "run".to_string(), &secrets, |_, _, _| {
-        Ok("tree x".to_string())
-    })
+    start_work(
+        &config,
+        &ticket,
+        "run".to_string(),
+        &secrets,
+        None,
+        |_, _, _| Ok("tree x".to_string()),
+    )
     .unwrap_or_else(|e| panic!("{}", e.message()));
     // A start that took the ticket over would have rewritten it before
     // returning, under this server's name or with its outcome.
@@ -302,6 +307,7 @@ fn redis_liveness_cancelled_ticket_stays_cancelled() {
         &ticket,
         "run".to_string(),
         &ours,
+        None,
         move |_, _, secrets| {
             assert!(secrets.call().is_some(), "the work knows its call");
             let _ = wait.recv();
@@ -323,10 +329,61 @@ fn redis_liveness_cancelled_ticket_stays_cancelled() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(result_of(&fixture, &ticket), answer);
-    start_work(&config, &ticket, "run".to_string(), &ours, |_, _, _| {
-        panic!("a cancelled ticket must not start again")
-    })
+    start_work(
+        &config,
+        &ticket,
+        "run".to_string(),
+        &ours,
+        None,
+        |_, _, _| panic!("a cancelled ticket must not start again"),
+    )
     .unwrap_or_else(|e| panic!("{}", e.message()));
     assert!(!live_tickets().lock().unwrap().contains_key(&ticket));
     assert_eq!(cancel(&ours), "ended\n");
+}
+
+/// A harness cancels by session and call id, which reach only a call of its own
+/// key, and a repeat of the call after a lost answer does not stand in the way.
+#[test]
+fn redis_liveness_a_named_call_is_cancelled_by_its_own_key_only() {
+    let fixture = Fixture::with_faults(|_| None);
+    let config = Arc::new(fixture.config.clone());
+    let ours = crate::secrets::Context::of_clients(&["ours"]);
+    let theirs = crate::secrets::Context::of_clients(&["theirs"]);
+    let name = CallName {
+        session: "cc/named".to_string(),
+        tool_use_id: "toolu_1".to_string(),
+    };
+    let cancel = |secrets: &crate::secrets::Context| {
+        cancel_named(&config, &name, secrets).unwrap_or_else(|e| panic!("{}", e.message()))
+    };
+    assert_eq!(cancel(&ours), CancelOutcome::Unknown);
+
+    // Two keys with a call of this name each.
+    let mut releases = Vec::new();
+    let mut start = |ticket: &str, secrets: &crate::secrets::Context| {
+        let (release, wait) = mpsc::channel::<()>();
+        releases.push(release);
+        start_work(
+            &config,
+            ticket,
+            "run".to_string(),
+            secrets,
+            Some(name.clone()),
+            move |_, _, _| {
+                let _ = wait.recv();
+                Ok("tree late".to_string())
+            },
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message()));
+    };
+    let (our_ticket, their_ticket) = ("1a".repeat(20), "2b".repeat(20));
+    start(&their_ticket, &theirs);
+    assert_eq!(cancel(&ours), CancelOutcome::NotYours);
+    start(&our_ticket, &ours);
+    start(&our_ticket, &ours);
+    assert_eq!(cancel(&ours), CancelOutcome::Cancelled);
+    let answer = format!("{}\n", cancelled_state());
+    assert_eq!(result_of(&fixture, &our_ticket), answer);
+    assert_eq!(result_of(&fixture, &their_ticket), "pending\n");
 }

@@ -74,11 +74,20 @@ enum Phase {
     Ended,
 }
 
+/// How a harness names a call it makes over MCP. It learns the ticket only with
+/// the answer, so this is what it can cancel by. Not a secret: whoever knows it
+/// still needs the call's keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CallName {
+    pub(crate) session: String,
+    pub(crate) tool_use_id: String,
+}
+
 #[derive(Debug)]
 struct CallState {
     phase: Phase,
-    /// The ticket was started more than once. The server cannot tell a second
-    /// caller from a repeat of the first, so it takes it for a second caller.
+    /// The ticket was started again, by what may be a second caller
+    /// ([`Call::started_again`]).
     started_again: bool,
     /// Requests of others that wait for a run of this call now.
     outsiders: usize,
@@ -90,13 +99,15 @@ struct CallState {
 pub(crate) struct Call {
     /// The keys it was started with (`secrets::Context::clients`).
     clients: Vec<String>,
+    name: Option<CallName>,
     state: Mutex<CallState>,
 }
 
 impl Call {
-    pub(crate) fn new(clients: &[String]) -> Arc<Call> {
+    pub(crate) fn new(clients: &[String], name: Option<CallName>) -> Arc<Call> {
         Arc::new(Call {
             clients: clients.to_vec(),
+            name,
             state: Mutex::new(CallState {
                 phase: Phase::Running,
                 started_again: false,
@@ -109,8 +120,19 @@ impl Call {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(crate) fn started_again(&self) {
-        self.state().started_again = true;
+    /// The same ticket was started with the keys `clients` under `name`. With the
+    /// name and keys of the first start it is the same call, sent again because
+    /// an answer was lost. Without a name nothing tells that from a second
+    /// caller, so it counts as one.
+    pub(crate) fn started_again(&self, clients: &[String], name: Option<&CallName>) {
+        let repeat = name.is_some() && self.name.as_ref() == name && self.clients == clients;
+        if !repeat {
+            self.state().started_again = true;
+        }
+    }
+
+    pub(crate) fn is_named(&self, name: &CallName) -> bool {
+        self.name.as_ref() == Some(name)
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -189,7 +211,7 @@ mod tests {
 
     #[test]
     fn only_the_keys_that_started_it_cancel_it() {
-        let call = Call::new(&key("a"));
+        let call = Call::new(&key("a"), None);
         assert_eq!(call.cancel(&key("b"), None), CancelOutcome::NotYours);
         assert_eq!(call.cancel(&[], None), CancelOutcome::NotYours);
         assert!(!call.is_cancelled());
@@ -198,30 +220,55 @@ mod tests {
         // A repeated request gets the same answer.
         assert_eq!(call.cancel(&key("a"), None), CancelOutcome::Cancelled);
         // One started without a key is nobody's.
-        assert_eq!(Call::new(&[]).cancel(&[], None), CancelOutcome::NotYours);
+        assert_eq!(
+            Call::new(&[], None).cancel(&[], None),
+            CancelOutcome::NotYours
+        );
     }
 
     #[test]
     fn a_call_others_wait_for_is_spared_while_they_wait() {
-        let call = Call::new(&key("a"));
+        let call = Call::new(&key("a"), None);
         let outsider = call.outsider().unwrap();
         assert_eq!(call.cancel(&key("a"), None), CancelOutcome::Shared);
         drop(outsider);
         assert_eq!(call.cancel(&key("a"), None), CancelOutcome::Cancelled);
         assert!(call.outsider().is_none());
 
-        let twice = Call::new(&key("a"));
-        twice.started_again();
+        let twice = Call::new(&key("a"), None);
+        twice.started_again(&key("a"), None);
         assert_eq!(twice.cancel(&key("a"), None), CancelOutcome::Shared);
     }
 
     #[test]
     fn an_obstacle_leaves_the_call_as_it_was() {
-        let call = Call::new(&key("a"));
+        let call = Call::new(&key("a"), None);
         let refused = call.cancel(&key("a"), Some(CancelOutcome::HostJob));
         assert_eq!(refused, CancelOutcome::HostJob);
         assert!(!call.is_cancelled());
         assert!(!call.end());
         assert_eq!(call.cancel(&key("a"), None), CancelOutcome::Ended);
+    }
+
+    /// A call whose answer was lost is sent again under the same name. That is
+    /// no second caller; the same name from another key is.
+    #[test]
+    fn a_named_call_may_be_repeated() {
+        let name = |id: &str| CallName {
+            session: "cc/s".to_string(),
+            tool_use_id: id.to_string(),
+        };
+        let call = Call::new(&key("a"), Some(name("1")));
+        call.started_again(&key("a"), Some(&name("1")));
+        assert_eq!(call.cancel(&key("a"), None), CancelOutcome::Cancelled);
+        for (keys, other) in [
+            (key("a"), Some(name("2"))),
+            (key("a"), None),
+            (key("b"), Some(name("1"))),
+        ] {
+            let call = Call::new(&key("a"), Some(name("1")));
+            call.started_again(&keys, other.as_ref());
+            assert_eq!(call.cancel(&key("a"), None), CancelOutcome::Shared);
+        }
     }
 }

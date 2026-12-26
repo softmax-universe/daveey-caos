@@ -86,7 +86,7 @@ anything; with every other word the call goes on as if nothing was asked.
 | `not-yours` | it was started with other keys, or with none |
 | `shared` | it was started more than once, or another call waits for a run of it |
 | `host-job` | it has a job for a Mac or another device |
-| `instance` | a long-lived instance (`affinity`) runs a job of it |
+| `instance` | a long-lived instance (`affinity`) runs a job of it. For a tool call over MCP this passes: the step that declares and records the call is one, for a moment before and after the tool |
 | `runner-not-listening` | a runner that never asks whether the job is still its own has it |
 
 The ticket then reads `failed 499 …` at once, for 24 hours, and starting the
@@ -94,7 +94,7 @@ same call in that time does not run it: a late repeat of the start must not
 bring it back. A ticket is named by its content, so **a caller that cancels must
 put an id of its own into each call** (an argument the worker ignores), or it
 cancels that call for everyone who asks the same. For the same reason a second
-start counts as a second caller, also when it was a retry.
+start counts as a second caller, also when it was a retry, except over MCP.
 
 A runner hears of it when it next renews, within about 5 seconds. What the job
 had done outside by then stays done. Not ended: what a job asked for in requests
@@ -237,6 +237,14 @@ follows, with the step (`X-Caos-Step`) as the `base` and the arguments
 | `start` | `POST /start/run` of the same call; the answer text carries the ticket |
 | `result` | `GET /result/<ticket>` |
 | `help`, `eval-path` | `/eval/run` of the step's `tool_help` / `eval_path` |
+
+`cancel` is a `tools/call` too, for the harness: `tools/list` does not name it. It
+ends the running call of the given `caos_session` and `caos_tool_use_id`, since a
+harness learns the ticket of a `run` only with its answer. The first text block
+is the word of `POST /cancel/<ticket>`, `unknown` also for a call that is over.
+Knowing the two ids is not enough, the keys must be those of the call. A call
+sent again with the same ids and keys, because its answer was lost, is no second
+caller. A cancel that comes before its call finds nothing and stops nothing.
 
 `start` answers with the ticket at once; the job declares the call and runs it.
 The model may end its turn first, which closes nothing the call needs: a

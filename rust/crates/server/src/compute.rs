@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::cancel::{cancelled_state, same_call, Call, CancelOutcome, Outsider};
+use crate::cancel::{cancelled_state, same_call, Call, CallName, CancelOutcome, Outsider};
 use crate::histogram::ByProbe;
 use crate::storage::{fetch_blob, fetch_object, fetch_tree, store_git_blob, store_git_tree};
 use crate::{Config, HttpError};
@@ -3820,7 +3820,7 @@ pub(crate) fn eval_expression_endpoint(
     params: &str,
     secrets: &crate::secrets::Context,
 ) -> Result<Vec<u8>, HttpError> {
-    let ticket = begin_expression(config, verb, params, secrets)?;
+    let ticket = begin_expression(config, verb, params, secrets, None)?;
     wait_ticket(config, &ticket)
 }
 
@@ -4049,12 +4049,45 @@ pub(crate) fn cancel_ticket(
         None => ticket_not_here(config, ticket)?,
     };
     if outcome == CancelOutcome::Cancelled {
-        // Whoever waits for the ticket reads this now. Its thread may be waiting
-        // for another call's run, and records the same when it ends.
-        record_cancelled(config, ticket)
-            .map_err(|e| HttpError::new(500, format!("cannot record ticket {ticket}: {e}")))?;
+        answer_cancelled(config, ticket)?;
     }
     Ok(format!("{}\n", outcome.word()).into_bytes())
+}
+
+/// Let whoever waits for a cancelled ticket read that now. Its thread may be
+/// waiting for another call's run, and records the same when it ends.
+fn answer_cancelled(config: &Config, ticket: &str) -> Result<(), HttpError> {
+    record_cancelled(config, ticket)
+        .map_err(|e| HttpError::new(500, format!("cannot record ticket {ticket}: {e}")))
+}
+
+/// [`cancel_ticket`] for the running call of this name, which only its harness's
+/// keys can cancel. It is `Unknown` once it is over.
+pub(crate) fn cancel_named(
+    config: &Config,
+    name: &CallName,
+    secrets: &crate::secrets::Context,
+) -> Result<CancelOutcome, HttpError> {
+    let named: Vec<(String, Arc<Call>)> = live_tickets()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, call)| call.is_named(name))
+        .map(|(ticket, call)| (ticket.clone(), Arc::clone(call)))
+        .collect();
+    // Another key may use the same name; its call says nothing about ours.
+    let mut answer = CancelOutcome::Unknown;
+    for (ticket, call) in named {
+        match crate::runner::cancel(&call, secrets.clients()) {
+            CancelOutcome::NotYours if answer != CancelOutcome::Unknown => {}
+            CancelOutcome::Cancelled => {
+                answer_cancelled(config, &ticket)?;
+                answer = CancelOutcome::Cancelled;
+            }
+            other => answer = other,
+        }
+    }
+    Ok(answer)
 }
 
 /// What there is to say of a ticket that this process is not running.
@@ -4091,8 +4124,19 @@ pub(crate) fn start_expression(
     params: &str,
     secrets: &crate::secrets::Context,
 ) -> Result<Vec<u8>, HttpError> {
-    let ticket = begin_expression(config, verb, params, secrets)?;
+    let ticket = begin_expression(config, verb, params, secrets, None)?;
     Ok(format!("{ticket}\n").into_bytes())
+}
+
+/// Start the `run` line that a tool call over MCP comes to, and return its
+/// ticket. `name` is the call's, where the harness gave it one.
+pub(crate) fn start_call(
+    config: &Arc<Config>,
+    params: &str,
+    secrets: &crate::secrets::Context,
+    name: Option<CallName>,
+) -> Result<String, HttpError> {
+    begin_expression(config, "run", params, secrets, name)
 }
 
 /// Start the line `verb` and `params` state, and return its ticket.
@@ -4101,6 +4145,7 @@ fn begin_expression(
     verb: &str,
     params: &str,
     secrets: &crate::secrets::Context,
+    name: Option<CallName>,
 ) -> Result<String, HttpError> {
     let expression = parse_expression(verb, params)?;
     let ticket = ticket_of(config, &expression, secrets)?;
@@ -4110,6 +4155,7 @@ fn begin_expression(
         &ticket,
         label,
         secrets,
+        name,
         move |config, ticket, secrets| eval_expression(config, &expression, ticket, secrets),
     )?;
     Ok(ticket)
@@ -4160,6 +4206,7 @@ pub(crate) fn start_bundle(
         &ticket,
         label,
         secrets,
+        None,
         move |config, ticket, secrets| {
             let (arg_tree, _granted) =
                 form_bundle(config, &json, secrets, token.as_deref(), Some(ticket))?;
@@ -4274,18 +4321,19 @@ fn start_work(
     ticket: &str,
     label: String,
     secrets: &crate::secrets::Context,
+    name: Option<CallName>,
     work: impl FnOnce(&Arc<Config>, &str, &crate::secrets::Context) -> Result<String, HttpError>
         + Send
         + 'static,
 ) -> Result<(), HttpError> {
     let key = ticket_key(config, ticket);
-    let call = Call::new(secrets.clients());
+    let call = Call::new(secrets.clients(), name.clone());
     let secrets = secrets.clone().of_call(Arc::clone(&call));
     {
         // Held across the read so two arrivals cannot both start it.
         let mut live = live_tickets().lock().unwrap();
         if let Some(running) = live.get(ticket) {
-            running.started_again();
+            running.started_again(secrets.clients(), name.as_ref());
             return Ok(());
         }
         if let Some(state) = cache_get_logged(&config.redis_addr, &key) {
@@ -4718,7 +4766,7 @@ mod single_flight_tests {
     fn a_cancelled_calls_flight_is_not_shared() {
         let request = "cancelled-calls-flight".to_string();
         let keys = ["key".to_string()];
-        let (ours, theirs) = (Call::new(&keys), Call::new(&keys));
+        let (ours, theirs) = (Call::new(&keys, None), Call::new(&keys, None));
         let owner = match join_flight(&request, &[], Some(&ours)) {
             Flight::Owner(owner) => owner,
             _ => panic!("the first request must own its flight"),

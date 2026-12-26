@@ -3303,7 +3303,7 @@ mod tests {
         let mut st = State::default();
         let now = Instant::now();
         let keys = ["key".to_string()];
-        let call = Call::new(&keys);
+        let call = Call::new(&keys, None);
 
         let poll = park_generic(&mut st);
         let (running, running_events) = submit(&mut st, args(&[("base", "b")]), "running");
@@ -3319,7 +3319,7 @@ mod tests {
         for id in [running, queued, pending] {
             of_call(&mut st, id, &call);
         }
-        let other = Call::new(&keys);
+        let other = Call::new(&keys, None);
         of_call(&mut st, behind, &other);
 
         let outcome = cancel_in(&mut st, &call, &keys, now);
@@ -3350,7 +3350,7 @@ mod tests {
             CancelOutcome::RunnerNotListening,
         ] {
             let mut st = State::default();
-            let call = Call::new(&keys);
+            let call = Call::new(&keys, None);
             let poll = park_generic(&mut st);
             let entries = match expected {
                 CancelOutcome::Instance => keyed("a"),
@@ -3380,7 +3380,7 @@ mod tests {
     #[test]
     fn a_cancelled_call_dispatches_nothing() {
         let keys = ["key".to_string()];
-        let call = Call::new(&keys);
+        let call = Call::new(&keys, None);
         assert_eq!(cancel(&call, &keys), CancelOutcome::Cancelled);
         let request = RequestMeta {
             call: Some(call),
