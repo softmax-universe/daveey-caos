@@ -133,6 +133,7 @@ if OFFSITE_TARGET=$dir/nowhere "$tool" once 2>/dev/null; then fail "a pack sent 
 "$tool" once > /dev/null
 [ "$(packs "$(newest)")" = 1 ] || fail "a new pack is not in the copy"
 touch "$OFFSITE_GIT"/objects/pack/*
+: > "$OFFSITE_STATE/seen" # as when the pack is older than the minute that copies overlap
 sleep 1.1
 step refs/heads/packed four
 "$tool" once > /dev/null
