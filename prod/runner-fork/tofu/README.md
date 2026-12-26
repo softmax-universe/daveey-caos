@@ -38,7 +38,8 @@ itself once its jobs are done, or stays if jobs wait. Workers that stay for late
 (`../../../design/daemons.md`) end with their job too, if their image was built with a
 `caos` that knows the signal; older ones keep the machine until something else ends them.
 
-The coglet group keeps the average CPU near 50%. Its machines share 8 fixed runtimes out
+The coglet group keeps the average CPU near 50% and the memory of its fullest machine near
+70%, whichever needs more machines. Its machines share 8 fixed runtimes out
 among them, so the coglets stay with their runtime while machines come and go
 (`../../coglet-runner/configuration.nix`). It may have as many machines as
 `coglet_runner_max` says; 0, the default, means none.

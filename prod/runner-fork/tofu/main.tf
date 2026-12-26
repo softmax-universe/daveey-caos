@@ -269,6 +269,19 @@ data "aws_iam_policy_document" "machine" {
     actions   = ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"]
     resources = [aws_s3_bucket.store.arn, "${aws_s3_bucket.store.arn}/*"]
   }
+  # A namespace of its own: the numbers in `daveey-caos` start container runners.
+  dynamic "statement" {
+    for_each = contains(each.value.tags, "caos-coglets") ? [1] : []
+    content {
+      actions   = ["cloudwatch:PutMetricData"]
+      resources = ["*"]
+      condition {
+        test     = "StringEquals"
+        variable = "cloudwatch:namespace"
+        values   = ["daveey-caos/coglets"]
+      }
+    }
+  }
   # A machine that is not needed, or never became a runner, removes itself.
   statement {
     actions   = ["autoscaling:DescribeAutoScalingInstances", "autoscaling:DescribeAutoScalingGroups"]
@@ -654,6 +667,27 @@ resource "aws_autoscaling_policy" "coglet_cpu" {
     target_value = 50
     predefined_metric_specification {
       predefined_metric_type = "ASGAverageCPUUtilization"
+    }
+  }
+}
+
+# A machine restarts a runtime when its coglets use 85% of the memory. The fullest
+# machine counts, not the average: runtimes differ in size and do not move by it. The
+# group shrinks only when both policies agree.
+resource "aws_autoscaling_policy" "coglet_memory" {
+  name                   = "memory"
+  autoscaling_group_name = aws_autoscaling_group.coglet_runner.name
+  policy_type            = "TargetTrackingScaling"
+  target_tracking_configuration {
+    target_value = 70
+    customized_metric_specification {
+      namespace   = "daveey-caos/coglets"
+      metric_name = "MemoryUsedPercent"
+      statistic   = "Maximum"
+      metric_dimension {
+        name  = "AutoScalingGroupName"
+        value = aws_autoscaling_group.coglet_runner.name
+      }
     }
   }
 }

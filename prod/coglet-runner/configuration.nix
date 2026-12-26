@@ -242,6 +242,38 @@ in
       };
     };
 
+    # The group grows by this too (../runner-fork/tofu): coglets that do little fill the
+    # memory long before the CPU. The fullest machine counts, so each reports for itself.
+    systemd.timers.coglet-memory-metric = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = "minutely";
+        AccuracySec = "1s";
+        RandomizedDelaySec = 20;
+      };
+    };
+    systemd.services.coglet-memory-metric = {
+      description = "Report how full the memory is to CloudWatch";
+      # `coglet-placement` writes it once it knows the machine's group.
+      unitConfig.ConditionPathExists = "/run/coglet-placement/.group";
+      path = [
+        pkgs.awscli2
+        pkgs.gawk
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        TimeoutStartSec = 50;
+      };
+      script = ''
+        set -euo pipefail
+        used=$(awk '/^MemTotal:/ { all = $2 } /^MemAvailable:/ { free = $2 }
+          END { print int(100 * (all - free) / all) }' /proc/meminfo)
+        aws cloudwatch put-metric-data --region ${region} --namespace daveey-caos/coglets \
+          --metric-name MemoryUsedPercent --unit Percent --value "$used" \
+          --dimensions "AutoScalingGroupName=$(< /run/coglet-placement/.group)"
+      '';
+    };
+
     # Restart one before the kernel starts choosing victims.
     systemd.slices.coglets.sliceConfig.MemoryMax = "85%";
     systemd.services."coglet-runner@" = {
