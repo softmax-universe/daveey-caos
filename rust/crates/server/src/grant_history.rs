@@ -336,7 +336,10 @@ mod tests {
         use crate::locator::tests::{assert_stopped_at_deadline, hang_ref_writes, Fixture};
         let fixture = Fixture::new("approval-hung");
         let store = Path::new(&fixture.config.git_dir);
-        hang_ref_writes(store);
+        let digest =
+            gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, b"").unwrap();
+        let memo = format!("{APPROVED_REF_PREFIX}{}/{digest}", fixture.rev);
+        hang_ref_writes(store, &memo);
         let started = std::time::Instant::now();
         let answer = tool_tree_endpoint(
             &fixture.config,
