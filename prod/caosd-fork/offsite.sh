@@ -17,6 +17,10 @@
 # names was stored before it, so it is in this copy or an earlier one. Every
 # OFFSITE_FULL_HOURS a copy has all objects and starts a new chain.
 #
+# A pack is copied once, by its name and size, not each time its file has a new time: git
+# touches the pack of every object that it is asked to store again, and a pack may be
+# gigabytes. What a pack has under one name never changes.
+#
 # It only reads the store and never holds a lock in it. If a copy fails, the next one
 # takes in what that one had.
 #
@@ -85,11 +89,20 @@ once() {
   # one saw.
   find "$git/objects" -ignore_readdir_race -name 'tmp_*' -prune -o -type f -newerct "@$((since > 60 ? since - 60 : 0))" \
     -printf 'objects/%P\0' | LC_ALL=C sort -z > "$work/seen"
+  find "$git/objects/pack" -ignore_readdir_race -name 'tmp_*' -prune -o -type f \
+    \( -name '*.pack' -o -name '*.idx' -o -name '*.rev' \) -printf 'objects/pack/%P\t%s\n' |
+    LC_ALL=C sort > "$work/packs"
   if [ "$kind" = full ]; then
     cp "$work/seen" "$work/files"
+    : > "$work/packs-had"
   else
-    LC_ALL=C comm -z -23 "$work/seen" "$state/seen" > "$work/files"
+    if [ -e "$state/packs" ]; then cp "$state/packs" "$work/packs-had"; else : > "$work/packs-had"; fi
+    LC_ALL=C comm -12 "$work/packs" "$work/packs-had" | cut -f1 | tr '\n' '\0' | LC_ALL=C sort -z > "$work/packs-skip"
+    LC_ALL=C comm -z -23 "$work/seen" "$state/seen" | LC_ALL=C comm -z -23 - "$work/packs-skip" > "$work/files"
   fi
+  # Only what this copy takes counts as copied, not a pack that came after the list above.
+  tr '\0' '\n' < "$work/files" | LC_ALL=C sort | LC_ALL=C join -t $'\t' - "$work/packs" |
+    LC_ALL=C sort -u - "$work/packs-had" > "$work/packs-copied"
   if [ "$kind" = part ] && [ ! -s "$work/files" ] && cmp -s "$work/refs" "$state/refs"; then
     say_age 0
     return 0
@@ -100,6 +113,7 @@ once() {
     zstd -q -3 | age --encrypt -i "$key" -o "$work/sealed"
   put "$work/sealed" "$name-$kind.tar.zst.age"
   mv "$work/refs" "$state/refs"
+  mv "$work/packs-copied" "$state/packs"
   mv "$work/seen" "$state/seen"
   mv "$work/recipient" "$state/recipient"
   if [ "$kind" = full ]; then echo "$now" > "$state/full"; fi
