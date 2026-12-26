@@ -12,6 +12,14 @@
 //! the listener really does speak dumbpipe's protocol — so a client that knows
 //! nothing of this crate reaches it.
 
+// A new variant of a closed enum must be handled where it is matched
+// (ENGINEERING.md, "Enforcement layers"). These lints do not reach every match;
+// see "Gaps" there.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -718,6 +726,10 @@ async fn ping(connection: &iroh::endpoint::Connection) -> Result<String, String>
     Ok(String::from_utf8(answer).unwrap())
 }
 
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "iroh's enum; every other variant fails the test the same way"
+)]
 fn assert_refused(error: &iroh::endpoint::ConnectionError) {
     match error {
         iroh::endpoint::ConnectionError::ApplicationClosed(close) => {
@@ -783,7 +795,8 @@ async fn a_client_taken_off_the_list_finishes_what_it_runs_and_no_more() {
         iroh::endpoint::ReadToEndError::Read(iroh::endpoint::ReadError::Reset(code)) => {
             assert_eq!(code, 403u32.into())
         }
-        other => panic!("not a refused stream: {other:?}"),
+        other @ (iroh::endpoint::ReadToEndError::Read(_)
+        | iroh::endpoint::ReadToEndError::TooLong) => panic!("not a refused stream: {other:?}"),
     }
     assert!(connection.close_reason().is_none());
 

@@ -41,6 +41,14 @@
 //! (`build-builtins.sh`) reproducible — it must match this byte for byte, or the
 //! seeded keys stop matching the keys resolution forms.
 
+// A new variant of a closed enum must be handled where it is matched
+// (ENGINEERING.md, "Enforcement layers"). These lints do not reach every match;
+// see "Gaps" there.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -18,6 +18,14 @@
 //! per-path, thread-safe mapping from CAS paths back to hashes, and what lets
 //! `get` expand a placeholder later.
 
+// A new variant of a closed enum must be handled where it is matched
+// (ENGINEERING.md, "Enforcement layers"). These lints do not reach every match;
+// see "Gaps" there.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+
 pub mod gitlinks;
 pub mod import_git;
 pub mod push_git;
@@ -3848,7 +3856,12 @@ fn client_base(t: &dyn Transport, ty: ArgType, value: &str) -> Result<Base, Stri
             })
         }
         ArgType::Remote => Ok(Base::Locator(value.to_string())),
-        _ => eval_base_with(t, None, ty, value, &Secrets::default()).map(Base::Ref),
+        ArgType::Literal
+        | ArgType::Commit
+        | ArgType::Hash
+        | ArgType::Docker
+        | ArgType::Host
+        | ArgType::Nix => eval_base_with(t, None, ty, value, &Secrets::default()).map(Base::Ref),
     }
 }
 
@@ -5192,7 +5205,7 @@ pub fn resolve_ref(name: &str) -> Result<String, String> {
             .tree_id()
             .map_err(|e| format!("{name} has no tree: {e}"))?
             .detach(),
-        other => {
+        other @ (gix::object::Kind::Blob | gix::object::Kind::Tag) => {
             return Err(format!(
                 "ref {name} points at a {other}, not a tree or commit"
             ))

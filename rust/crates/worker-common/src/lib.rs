@@ -28,6 +28,14 @@
 //! change. The latter is what a worker with mutable loop state wants — config
 //! rides along untouched, and only the state is unbound and rebound.
 
+// A new variant of a closed enum must be handled where it is matched
+// (ENGINEERING.md, "Enforcement layers"). These lints do not reach every match;
+// see "Gaps" there.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+
 pub mod files;
 
 use std::fs;
