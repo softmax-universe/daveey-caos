@@ -170,7 +170,7 @@ fails a ref move.
 
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
-| Pruning old request and result refs, on its own thread. It takes ref locks that pushes and pins also take | `main::spawn_request_ref_pruner` | yes: it fails no request; see below | not verified: no deadline on git | none |
+| Pruning old request and result refs, on its own thread. It takes ref locks that pushes and pins also take | `main::spawn_request_ref_pruner` | yes: it fails no request; see below | delays: up to 300 s, then git is stopped and a later sweep retries | `tests::a_sweep_whose_git_hangs_is_stopped_and_the_next_one_prunes` in `main.rs` (hang) |
 | Removing a crash's temporary objects, before the server listens | `loose::sweep_temporaries` | yes, not logged | **no** | none (success only) |
 | `/metrics`' count of keys, from Redis | `secrets::metrics` | yes, logged | delays the scrape | none |
 
