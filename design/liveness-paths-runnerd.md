@@ -113,7 +113,9 @@ and is not retried.
 ## In the container
 
 `main::container_runner` reads the job from stdin and hands it to
-`caos::runner::run`. It has no optional work of its own.
+`caos::runner::run`. Its only optional work is the line `main::main` writes when
+that fails. A failed write still ends the process with a nonzero status; whether
+the write can block there is not verified.
 
 ## `server_url.rs` (macOS backend only)
 
