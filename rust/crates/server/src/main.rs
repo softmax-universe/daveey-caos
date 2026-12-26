@@ -61,6 +61,13 @@
 //! [`mod git`]; this file is the entry point, the shared [`Config`]/[`HttpError`],
 //! and the request router.
 
+// A new variant of a closed enum must be handled where it is matched
+// (ENGINEERING.md, "Enforcement layers"). These lints do not reach every match;
+// see "Gaps" there.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
 // Refuses what the `eprintln!` below does not shadow: `eprint!` and
 // `std::eprintln!`, which panic on an unwritable stderr.
 #![deny(clippy::print_stderr)]
@@ -1186,7 +1193,14 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
                 runner::result(authorization.as_deref(), &body)
             }
         }
-        _ => Err(HttpError::new(404, "not found")),
+        Method::Post
+        | Method::Put
+        | Method::Delete
+        | Method::Connect
+        | Method::Options
+        | Method::Trace
+        | Method::Patch
+        | Method::NonStandard(_) => Err(HttpError::new(404, "not found")),
     }
 }
 

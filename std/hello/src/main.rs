@@ -27,7 +27,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use worker_common::{cas_hash, caos, entries, file_name, path, run_worker, scratch, ARGS};
+use worker_common::{caos, cas_hash, entries, file_name, path, run_worker, scratch, ARGS};
 
 fn main() -> ExitCode {
     run_worker("hello", run)

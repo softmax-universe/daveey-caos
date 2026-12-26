@@ -243,7 +243,7 @@ pub(crate) fn set_many_after(
                         Expected::Is(Value::Oid(want)) => {
                             return Err(conflict(&update.name, &current, want))
                         }
-                        _ => continue,
+                        Expected::Any | Expected::Is(Value::Absent) => continue,
                     }
                 }
                 if update.expected == Expected::Is(Value::Absent) {
@@ -366,7 +366,7 @@ fn conflict(name: &str, current: &Value, expected: &str) -> HttpError {
 fn object_kind(objects: &gix::Repository, oid: &str) -> Result<gix::object::Kind, HttpError> {
     gix::ObjectId::from_hex(oid.as_bytes())
         .ok()
-        .and_then(|id| objects.find_header(id).ok())
+        .and_then(|id| crate::storage::find_header(objects, id).ok())
         .map(|header| header.kind())
         .ok_or_else(|| {
             HttpError::new(

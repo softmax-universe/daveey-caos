@@ -413,7 +413,7 @@ fn raw_walk(
                     "{component:?} is a submodule; raw=1 does not enter one"
                 ))
             }
-            _ => "blob",
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => "blob",
         };
         hash = entry.oid.to_owned();
     }
@@ -3083,20 +3083,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     }
     let manifest: serde_json::Value = serde_json::from_slice(resp.as_bytes())
         .map_err(|e| format!("parsing base manifest: {e}"))?;
-    let layers = manifest["layers"]
-        .as_array()
-        .ok_or("base manifest has no layers")?
-        .iter()
-        .map(|l| {
-            let media = l["mediaType"]
-                .as_str()
-                .unwrap_or(OCI_LAYER_MEDIA_TYPE)
-                .to_string();
-            let digest = l["digest"].as_str().unwrap_or_default().to_string();
-            let size = l["size"].as_u64().unwrap_or_default();
-            (media, digest, size)
-        })
-        .collect::<Vec<_>>();
+    let layers = base_layers(base_ref, &manifest)?;
     let config_digest = manifest["config"]["digest"]
         .as_str()
         .ok_or("base manifest has no config digest")?;
@@ -3115,12 +3102,7 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
     }
     let cfg: serde_json::Value =
         serde_json::from_slice(resp.as_bytes()).map_err(|e| format!("parsing base config: {e}"))?;
-    let diff_ids = cfg["rootfs"]["diff_ids"]
-        .as_array()
-        .ok_or("base config has no rootfs.diff_ids")?
-        .iter()
-        .map(|d| d.as_str().unwrap_or_default().to_string())
-        .collect::<Vec<_>>();
+    let diff_ids = base_diff_ids(base_ref, &cfg)?;
     if layers.len() != diff_ids.len() {
         return Err(format!(
             "base layer/diff_id count mismatch: {} layers vs {} diff_ids",
@@ -3129,6 +3111,43 @@ fn fetch_base(config: &Config, base_ref: &str) -> Result<BaseLayers, String> {
         ));
     }
     Ok((layers, diff_ids))
+}
+
+/// The layers a base image's manifest lists. A layer without a `digest` or a
+/// `size` is an error: neither has a value that could stand in for it.
+fn base_layers(base_ref: &str, manifest: &serde_json::Value) -> Result<Vec<ManifestLayer>, String> {
+    manifest["layers"]
+        .as_array()
+        .ok_or("base manifest has no layers")?
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let missing =
+                |field: &str| format!("base image {base_ref}: manifest has no layers[{i}].{field}");
+            let media = l["mediaType"]
+                .as_str()
+                .unwrap_or(OCI_LAYER_MEDIA_TYPE)
+                .to_string();
+            let digest = l["digest"].as_str().ok_or_else(|| missing("digest"))?;
+            let size = l["size"].as_u64().ok_or_else(|| missing("size"))?;
+            Ok((media, digest.to_string(), size))
+        })
+        .collect()
+}
+
+/// The uncompressed layer digests a base image's config lists.
+fn base_diff_ids(base_ref: &str, config: &serde_json::Value) -> Result<Vec<String>, String> {
+    config["rootfs"]["diff_ids"]
+        .as_array()
+        .ok_or("base config has no rootfs.diff_ids")?
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            d.as_str().map(str::to_string).ok_or_else(|| {
+                format!("base image {base_ref}: config has no rootfs.diff_ids[{i}] string")
+            })
+        })
+        .collect()
 }
 
 /// Build (if not cached) and push the layer whose git tree is `layer_oid`,
@@ -4183,7 +4202,14 @@ pub(crate) fn cancel_named(
                 answer_cancelled(config, &ticket, &call)?;
                 answer = CancelOutcome::Cancelled;
             }
-            other => answer = other,
+            other @ (CancelOutcome::Ended
+            | CancelOutcome::Unknown
+            | CancelOutcome::Elsewhere
+            | CancelOutcome::NotYours
+            | CancelOutcome::Shared
+            | CancelOutcome::HostJob
+            | CancelOutcome::Instance
+            | CancelOutcome::RunnerNotListening) => answer = other,
         }
     }
     Ok(answer)
@@ -4514,10 +4540,22 @@ fn start_work(
 /// which is what lets a caller poll without risk of re-running a failure.
 pub(crate) fn expression_result(config: &Config, ticket: &str) -> Result<Vec<u8>, HttpError> {
     check_ticket(ticket)?;
-    let read = || {
+    let get = || {
         cache_get(&config.redis_addr, &ticket_key(config, ticket))
-            .map_err(|e| HttpError::new(500, format!("cannot read ticket {ticket}: {e}")))?
-            .ok_or_else(|| HttpError::new(404, format!("unknown ticket {ticket}")))
+            .map_err(|e| HttpError::new(500, format!("cannot read ticket {ticket}: {e}")))
+    };
+    let read = || {
+        if let Some(state) = get()? {
+            return Ok(state);
+        }
+        // Redis may have evicted the record of a call that still runs here. One
+        // that has just ended has left the set, but wrote its outcome before.
+        match live_tickets().lock().unwrap().get(ticket) {
+            Some(call) if call.is_cancelled() => return Ok(cancelled_state()),
+            Some(_) => return Ok(format!("pending {}", server_instance())),
+            None => {}
+        }
+        get()?.ok_or_else(|| HttpError::new(404, format!("unknown ticket {ticket}")))
     };
     let state = read()?;
     // What callers read is a bare `pending`: the owner is the servers' business.
@@ -4642,7 +4680,9 @@ mod single_flight_tests {
         let ancestor = "b".repeat(40);
         let owner = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
 
         // This caller read an older cached value while the existing executor
@@ -4687,11 +4727,15 @@ mod single_flight_tests {
         let request = "d".repeat(40);
         let owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("second arrival did not wait"),
+            Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("second arrival did not wait")
+            }
         };
         let outcome = Ok(format!("blob {}", "a".repeat(40)));
         owner.finish(&outcome);
@@ -4707,11 +4751,15 @@ mod single_flight_tests {
         // joins later and is the participant that requires durable publication.
         let owner = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("second arrival did not wait"),
+            Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("second arrival did not wait")
+            }
         };
 
         // A caught worker failure is itself a valid tree result, but is not
@@ -4723,7 +4771,9 @@ mod single_flight_tests {
         let outcome = owner.finish_with(Ok(caught_failure.clone()), |result| {
             let (late_rx, late_guard) = match join_flight(&request, &[], None) {
                 Flight::Waiter(rx, guard) => (rx, guard),
-                _ => panic!("flight was released before result publication"),
+                Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                    panic!("flight was released before result publication")
+                }
             };
             drop(late_rx);
             drop(late_guard);
@@ -4742,7 +4792,9 @@ mod single_flight_tests {
         // replace that result with its successful outcome.
         let successor = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("published flight did not admit a successor"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("published flight did not admit a successor")
+            }
         };
         let success = format!("tree {}", "5".repeat(40));
         let outcome = successor.finish_with(Ok(success.clone()), |result| {
@@ -4759,11 +4811,15 @@ mod single_flight_tests {
         let ancestor = "2".repeat(40);
         let owner = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("external arrival did not wait"),
+            Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("external arrival did not wait")
+            }
         };
 
         let outcome = owner.finish_with(Ok(format!("tree {}", "1".repeat(40))), |_| {
@@ -4775,7 +4831,9 @@ mod single_flight_tests {
 
         let replacement = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("publication failure did not release the flight"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("publication failure did not release the flight")
+            }
         };
         drop(replacement);
     }
@@ -4785,7 +4843,9 @@ mod single_flight_tests {
         let request = "9".repeat(40);
         let first_owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
 
         // This arrival observes a miss while the first owner is live, then is
@@ -4806,7 +4866,9 @@ mod single_flight_tests {
                     drop(rx);
                     drop(guard);
                 }
-                _ => panic!("cache re-read ran before flight ownership"),
+                Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                    panic!("cache re-read ran before flight ownership")
+                }
             }
             Ok(cached.clone())
         });
@@ -4832,7 +4894,9 @@ mod single_flight_tests {
 
         let replacement = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("cache-filled flight was not released"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("cache-filled flight was not released")
+            }
         };
         drop(replacement);
     }
@@ -4842,11 +4906,15 @@ mod single_flight_tests {
         let request = "e".repeat(40);
         let owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("second arrival did not wait"),
+            Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("second arrival did not wait")
+            }
         };
         drop(owner);
         let error = rx
@@ -4859,7 +4927,9 @@ mod single_flight_tests {
 
         let replacement = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("proven owner loss did not release the flight"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("proven owner loss did not release the flight")
+            }
         };
         drop(replacement);
     }
@@ -4874,7 +4944,9 @@ mod single_flight_tests {
         let (ours, theirs) = (Call::new(&keys, None), Call::new(&keys, None));
         let owner = match join_flight(&request, &[], Some(&ours)) {
             Flight::Owner(owner) => owner,
-            _ => panic!("the first request must own its flight"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("the first request must own its flight")
+            }
         };
         // A second branch of the same call is no other caller.
         let own = join_flight(&request, &[], Some(&ours));
@@ -4891,7 +4963,9 @@ mod single_flight_tests {
             std::thread::spawn(move || {
                 match claim_flight_after_miss(&request, &[], Some(&theirs), || Ok(None)) {
                     FlightDisposition::Run(Some(owner)) => owner.finish(&Ok("own".to_string())),
-                    _ => panic!("the newcomer must run the request itself"),
+                    FlightDisposition::Run(None) | FlightDisposition::Complete { .. } => {
+                        panic!("the newcomer must run the request itself")
+                    }
                 }
             })
         };
@@ -4912,11 +4986,15 @@ mod single_flight_tests {
         let ancestor = "1".repeat(40);
         let owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (rx, guard) = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("second arrival did not wait"),
+            Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("second arrival did not wait")
+            }
         };
         assert!(park_would_deadlock(
             &ancestor,
@@ -4942,24 +5020,32 @@ mod single_flight_tests {
         let ancestor = "2".repeat(40);
         let first_owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (first_rx, first_guard) =
             match join_flight(&request, std::slice::from_ref(&ancestor), None) {
                 Flight::Waiter(rx, guard) => (rx, guard),
-                _ => panic!("second arrival did not wait"),
+                Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                    panic!("second arrival did not wait")
+                }
             };
         let first_outcome = Ok(format!("blob {}", "c".repeat(40)));
         first_owner.finish(&first_outcome);
 
         let second_owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("completed flight did not admit a new owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("completed flight did not admit a new owner")
+            }
         };
         let (second_rx, second_guard) =
             match join_flight(&request, std::slice::from_ref(&ancestor), None) {
                 Flight::Waiter(rx, guard) => (rx, guard),
-                _ => panic!("new flight's second arrival did not wait"),
+                Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                    panic!("new flight's second arrival did not wait")
+                }
             };
         assert!(park_would_deadlock(
             &ancestor,
@@ -5576,6 +5662,62 @@ mod registry_deadline_tests {
         command.env_remove(SLEEPER_ENV);
         let status = status_within(&mut command, Duration::from_secs(60)).unwrap();
         assert!(status.is_some_and(|status| status.success()));
+    }
+}
+
+#[cfg(test)]
+mod base_image_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_good_base_image_is_read_whole() {
+        let manifest = json!({"layers": [
+            {"mediaType": "m", "digest": "sha256:aa", "size": 7},
+            {"digest": "sha256:bb", "size": 9},
+        ]});
+        assert_eq!(
+            base_layers("img", &manifest).unwrap(),
+            [
+                ("m".to_string(), "sha256:aa".to_string(), 7),
+                (OCI_LAYER_MEDIA_TYPE.to_string(), "sha256:bb".to_string(), 9),
+            ]
+        );
+        let config = json!({"rootfs": {"diff_ids": ["sha256:cc", "sha256:dd"]}});
+        assert_eq!(
+            base_diff_ids("img", &config).unwrap(),
+            ["sha256:cc", "sha256:dd"]
+        );
+    }
+
+    #[test]
+    fn a_layer_without_a_digest_is_an_error() {
+        let manifest = json!({"layers": [{"size": 7}]});
+        assert_eq!(
+            base_layers("img", &manifest).unwrap_err(),
+            "base image img: manifest has no layers[0].digest"
+        );
+    }
+
+    #[test]
+    fn a_layer_without_a_size_is_an_error() {
+        let manifest = json!({"layers": [
+            {"digest": "sha256:aa", "size": 7},
+            {"digest": "sha256:bb"},
+        ]});
+        assert_eq!(
+            base_layers("img", &manifest).unwrap_err(),
+            "base image img: manifest has no layers[1].size"
+        );
+    }
+
+    #[test]
+    fn a_diff_id_that_is_not_a_string_is_an_error() {
+        let config = json!({"rootfs": {"diff_ids": ["sha256:cc", null]}});
+        assert_eq!(
+            base_diff_ids("img", &config).unwrap_err(),
+            "base image img: config has no rootfs.diff_ids[1] string"
+        );
     }
 }
 

@@ -35,13 +35,7 @@ pub const EVAL_PATH: &str = "eval_path";
 pub fn is_inline(name: &str) -> bool {
     matches!(
         name,
-        "read"
-            | "ls"
-            | "write"
-            | "edit"
-            | "copy"
-            | "move"
-            | "remove"
+        "read" | "ls" | "write" | "edit" | "copy" | "move" | "remove"
     )
 }
 
@@ -376,7 +370,6 @@ impl Bound {
             _ => None,
         }
     }
-
 }
 
 /// Parse one `@param` tag's payload (everything after the tag) into a
@@ -802,13 +795,15 @@ pub fn writer_result(result: &str) -> Result<WriterResult, String> {
     let prop = path(&prop).to_string();
     let kind = worker_common::cas_kind(&prop)?;
     if kind != "tree" && kind != "commit" {
-        return Err(format!("a writer's `prop` must be a tree or a commit, not a {kind}"));
+        return Err(format!(
+            "a writer's `prop` must be a tree or a commit, not a {kind}"
+        ));
     }
     // `out` is REQUIRED. Substituting a generic line for a tool that forgot it
     // would hide the tool's silence behind the harness's voice, and the whole
     // point of the entry is that the model learns what happened.
-    let out = blob("out")?
-        .ok_or("a writer's result has no `out` entry — the text for the model")?;
+    let out =
+        blob("out")?.ok_or("a writer's result has no `out` entry — the text for the model")?;
     Ok(WriterResult {
         prop,
         kind,
@@ -1015,11 +1010,7 @@ fn is_oid(value: &str) -> bool {
 /// A path cannot name a commit, because `caos resolve` traverses a gitlink to
 /// the tree inside it — so `{commit}` takes an oid, and says so when it does
 /// not get one.
-pub fn resolve_object(
-    value: &str,
-    want: &str,
-    session: Option<&str>,
-) -> Result<Bound, String> {
+pub fn resolve_object(value: &str, want: &str, session: Option<&str>) -> Result<Bound, String> {
     let materialized = fresh("arg-object");
     if is_oid(value) {
         caos(["get-hash", value, &materialized])
@@ -1858,7 +1849,10 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(doc.contains("The tree to test."), "keeps the author's text");
-        assert!(doc.contains("session-relative path"), "says how to name one");
+        assert!(
+            doc.contains("session-relative path"),
+            "says how to name one"
+        );
         let doc = d["input_schema"]["properties"]["against"]["description"]
             .as_str()
             .unwrap();
@@ -1967,7 +1961,10 @@ mod tests {
 
     #[test]
     fn root_is_a_required_first_parameter() {
-        let h = parse_help("t", "Edits a file.\n@param text The text.\n@writer\n@root\n@in");
+        let h = parse_help(
+            "t",
+            "Edits a file.\n@param text The text.\n@writer\n@root\n@in",
+        );
         assert!(h.root && h.writer);
         let tool = TreeTool::new("t", h);
         assert_eq!(tool.args[0].name, ROOT);
@@ -2007,7 +2004,11 @@ mod tests {
         // `@params x` is NOT `@param` with `s x` after it — that once minted an
         // arg named `s` and silently lost the real one.
         let h = parse_help("t", "d\n@params hash The hash.");
-        assert!(h.args.is_empty(), "got {:?}", h.args.first().map(|a| &a.name));
+        assert!(
+            h.args.is_empty(),
+            "got {:?}",
+            h.args.first().map(|a| &a.name)
+        );
 
         // An `@` inside prose is not a tag. Both of these appear in help and
         // commit text today.
@@ -2152,8 +2153,14 @@ mod tests {
         assert!(new_ws.is_none());
         assert_eq!(block["is_error"], json!(true));
         let text = block["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("edit takes no \"old_string\" argument"), "{text}");
-        assert!(text.contains("declared: file-path, old-string, new-string, replace-all"), "{text}");
+        assert!(
+            text.contains("edit takes no \"old_string\" argument"),
+            "{text}"
+        );
+        assert!(
+            text.contains("declared: file-path, old-string, new-string, replace-all"),
+            "{text}"
+        );
         // Plumbing the hook adds is not the model's mistake.
         let plumbing = json!({"name": "read",
             "input": {"file-path": "a", "caos_session": "s", "source_tree": "main"}});
@@ -2194,7 +2201,9 @@ mod tests {
             // name, as for write and edit.
             assert!(!props.contains_key("paths"), "{name}");
             assert!(!props.contains_key("message"), "{name}");
-            assert!(props.keys().all(|k| required.as_array().unwrap().contains(&json!(k))));
+            assert!(props
+                .keys()
+                .all(|k| required.as_array().unwrap().contains(&json!(k))));
         }
     }
 
@@ -2364,8 +2373,7 @@ mod tests {
 
         // Scalars are stringified, since a `{string}` arg reaches the script as
         // a blob.
-        let bound =
-            tree_tool_args(&call(json!({"word": 7, "suffix": true})), &tool, None).unwrap();
+        let bound = tree_tool_args(&call(json!({"word": 7, "suffix": true})), &tool, None).unwrap();
         assert_eq!(
             bound,
             vec![
@@ -2375,9 +2383,9 @@ mod tests {
         );
 
         for bad in [
-            json!({}),                             // required arg missing
+            json!({}),                            // required arg missing
             json!({"word": "x", "color": "red"}), // undeclared arg
-            json!({"word": ["banana"]}),           // non-scalar value
+            json!({"word": ["banana"]}),          // non-scalar value
         ] {
             let block = tree_tool_args(&call(bad), &tool, None).unwrap_err();
             assert_eq!(block["is_error"], true);

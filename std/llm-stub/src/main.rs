@@ -111,7 +111,9 @@ fn match_rule(dir: &str, body: &[u8]) -> Option<(String, Vec<u8>)> {
                 .map(str::to_owned)
                 .collect()
         };
-        let matches = needles("contains").iter().all(|n| body.contains(n.as_str()))
+        let matches = needles("contains")
+            .iter()
+            .all(|n| body.contains(n.as_str()))
             && !needles("lacks").iter().any(|n| body.contains(n.as_str()));
         if !matches {
             return None;

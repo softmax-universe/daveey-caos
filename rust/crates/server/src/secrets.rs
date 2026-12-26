@@ -470,6 +470,10 @@ fn session_head(config: &Config, session: &str) -> Result<Option<String>, String
     }) else {
         return Ok(None);
     };
+    // If the commit's own file can't be read, this loads the index of the pack that has it.
+    if let Some(id) = reference.try_id() {
+        let _ = crate::storage::find_object(&repo, id.detach());
+    }
     let tree = reference
         .peel_to_commit()
         .map_err(|e| format!("{refname}: {e}"))?

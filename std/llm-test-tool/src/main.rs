@@ -748,9 +748,8 @@ fn resolve_head(
             Ok(head)
         }
         None => {
-            let refname = refname.ok_or_else(|| {
-                ToolError::new(format!("{command} needs either --head or --ref"))
-            })?;
+            let refname = refname
+                .ok_or_else(|| ToolError::new(format!("{command} needs either --head or --ref")))?;
             store
                 .fetch_ref(refname)?
                 .ok_or_else(|| ToolError::new(format!("ref {refname} is absent")))
@@ -1299,10 +1298,7 @@ fn wait_terminal(
 
 /// How the turn whose entries start at `from` ended, if it has: `Ok` for an
 /// answer or an interruption, `Err` with the step's failure message.
-fn turn_outcome(
-    view: &Session<'_>,
-    from: u64,
-) -> Result<Option<Result<(), String>>, ToolError> {
+fn turn_outcome(view: &Session<'_>, from: u64) -> Result<Option<Result<(), String>>, ToolError> {
     for ordinal in (from..view.transcript_len()?).rev() {
         let (_, entry) = view
             .transcript_entry(ordinal)?
@@ -1329,9 +1325,7 @@ fn parents(
     let mut found_started_tool = started_tool.is_none();
     loop {
         if current == g3() {
-            return Err(ToolError::new(
-                "session spine reached G3 without a root",
-            ));
+            return Err(ToolError::new("session spine reached G3 without a root"));
         }
         let info = store.read_commit(&current).map_err(String::from)?;
         let kind = Kind::parse_message(&info.message)?;

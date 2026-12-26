@@ -159,7 +159,10 @@ async fn serve_command(args: &[String]) -> Result<(), String> {
     if !rest.is_empty() {
         return Err(USAGE.to_string());
     }
-    let suffix: Arc<str> = flags.get("suffix").map_or("localhost", String::as_str).into();
+    let suffix: Arc<str> = flags
+        .get("suffix")
+        .map_or("localhost", String::as_str)
+        .into();
     let rewrite: Option<Arc<str>> = flags.get("host").map(|h| h.as_str().into());
     // `x.localhost` resolves to ::1 on some systems and to 127.0.0.1 on others,
     // and not every client retries the other family, so listen on both unless
@@ -195,7 +198,14 @@ async fn serve_command(args: &[String]) -> Result<(), String> {
     let dialer = Arc::new(Dialer::default());
     let loops: Vec<_> = listeners
         .into_iter()
-        .map(|listener| tokio::spawn(accept_loop(listener, dialer.clone(), suffix.clone(), rewrite.clone())))
+        .map(|listener| {
+            tokio::spawn(accept_loop(
+                listener,
+                dialer.clone(),
+                suffix.clone(),
+                rewrite.clone(),
+            ))
+        })
         .collect();
     for task in loops {
         task.await.map_err(|e| format!("accept loop: {e}"))??;
@@ -216,15 +226,24 @@ async fn pin_command(args: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("{arg:?} is not ADDR=TICKET-FILE\n{USAGE}"))?;
         let text = std::fs::read_to_string(file).map_err(|e| format!("reading {file}: {e}"))?;
         let text = text.trim().to_string();
-        let ticket: EndpointTicket = text.parse().map_err(|e| format!("{file} does not hold a ticket: {e}"))?;
-        let listener = TcpListener::bind(addr).await.map_err(|e| format!("binding {addr}: {e}"))?;
-        eprintln!("iroh-vhost: {addr} -> {}", ticket.endpoint_addr().id.fmt_short());
+        let ticket: EndpointTicket = text
+            .parse()
+            .map_err(|e| format!("{file} does not hold a ticket: {e}"))?;
+        let listener = TcpListener::bind(addr)
+            .await
+            .map_err(|e| format!("binding {addr}: {e}"))?;
+        eprintln!(
+            "iroh-vhost: {addr} -> {}",
+            ticket.endpoint_addr().id.fmt_short()
+        );
         pins.push((listener, text, ticket));
     }
     let dialer = Arc::new(Dialer::default());
     let loops: Vec<_> = pins
         .into_iter()
-        .map(|(listener, text, ticket)| tokio::spawn(pin_loop(listener, dialer.clone(), text, ticket)))
+        .map(|(listener, text, ticket)| {
+            tokio::spawn(pin_loop(listener, dialer.clone(), text, ticket))
+        })
         .collect();
     for task in loops {
         task.await.map_err(|e| format!("accept loop: {e}"))??;
@@ -238,9 +257,17 @@ async fn pin_loop(
     text: String,
     ticket: EndpointTicket,
 ) -> Result<(), String> {
-    let pinned = Arc::new(Pinned { dialer, text, ticket, open: Mutex::default() });
+    let pinned = Arc::new(Pinned {
+        dialer,
+        text,
+        ticket,
+        open: Mutex::default(),
+    });
     loop {
-        let (tcp, _) = listener.accept().await.map_err(|e| format!("accept: {e}"))?;
+        let (tcp, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("accept: {e}"))?;
         let pinned = pinned.clone();
         tokio::spawn(async move {
             if let Err(error) = splice_pinned(tcp, &pinned).await {
@@ -292,7 +319,11 @@ struct Shared {
 impl Shared {
     fn new(connection: Connection) -> Self {
         let watch = tokio::spawn(silence(connection.clone()));
-        Self { connection, in_use: Arc::new(()), watch }
+        Self {
+            connection,
+            in_use: Arc::new(()),
+            watch,
+        }
     }
 }
 
@@ -321,10 +352,16 @@ impl Pinned {
                 open.retain(|shared| {
                     shared.connection.close_reason().is_none() && !shared.watch.is_finished()
                 });
-                match open.iter().find(|shared| Arc::strong_count(&shared.in_use) <= STREAMS) {
+                match open
+                    .iter()
+                    .find(|shared| Arc::strong_count(&shared.in_use) <= STREAMS)
+                {
                     Some(shared) => (shared.connection.clone(), shared.in_use.clone(), false),
                     None => {
-                        let connection = self.dialer.connection(&self.text, &self.ticket, PIN_DIAL).await?;
+                        let connection = self
+                            .dialer
+                            .connection(&self.text, &self.ticket, PIN_DIAL)
+                            .await?;
                         let shared = Shared::new(connection.clone());
                         let in_use = shared.in_use.clone();
                         open.push(shared);
@@ -346,7 +383,9 @@ impl Pinned {
 /// failed dial with, so the client sees a hangup and the reason goes to stderr.
 async fn splice_pinned(tcp: TcpStream, pinned: &Pinned) -> Result<(), String> {
     let (mut send, mut recv, _in_use) = pinned.stream().await?;
-    send.write_all(HANDSHAKE).await.map_err(|e| format!("handshake: {e}"))?;
+    send.write_all(HANDSHAKE)
+        .await
+        .map_err(|e| format!("handshake: {e}"))?;
     let (mut local_read, mut local_write) = tcp.into_split();
     let id = pinned.ticket.endpoint_addr().id.fmt_short();
     // Each direction ends on its own, as in `handle`.
@@ -373,7 +412,10 @@ async fn accept_loop(
     rewrite: Option<Arc<str>>,
 ) -> Result<(), String> {
     loop {
-        let (stream, _) = listener.accept().await.map_err(|e| format!("accept: {e}"))?;
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("accept: {e}"))?;
         let (dialer, suffix, rewrite) = (dialer.clone(), suffix.clone(), rewrite.clone());
         tokio::spawn(async move {
             if let Err(error) = handle(stream, &dialer, &suffix, rewrite.as_deref()).await {
@@ -398,7 +440,12 @@ struct Dialer {
 }
 
 impl Dialer {
-    async fn connection(&self, key: &str, ticket: &EndpointTicket, limit: Duration) -> Result<Connection, String> {
+    async fn connection(
+        &self,
+        key: &str,
+        ticket: &EndpointTicket,
+        limit: Duration,
+    ) -> Result<Connection, String> {
         let mut addr = ticket.endpoint_addr().clone();
         // Debugging aid: keep only the endpoint id and relay, which is how a
         // listener on another network is reached, and which a listener on this
@@ -448,7 +495,10 @@ async fn endpoint_for(addr: &iroh::EndpointAddr) -> Result<Endpoint, String> {
             .map_err(|e| format!("the ticket's relay is unusable: {e}"))?;
         builder.relay_mode(RelayMode::Custom(map))
     };
-    builder.bind().await.map_err(|e| format!("binding an iroh endpoint: {e}"))
+    builder
+        .bind()
+        .await
+        .map_err(|e| format!("binding an iroh endpoint: {e}"))
 }
 
 async fn handle(
@@ -462,7 +512,10 @@ async fn handle(
     let mut head = Vec::new();
     let mut chunk = [0u8; 4096];
     let host = loop {
-        let n = tcp.read(&mut chunk).await.map_err(|e| format!("reading request: {e}"))?;
+        let n = tcp
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("reading request: {e}"))?;
         if n == 0 {
             return Ok(());
         }
@@ -512,7 +565,9 @@ async fn handle(
         .open_bi()
         .await
         .map_err(|e| format!("opening a stream: {e}"))?;
-    send.write_all(HANDSHAKE).await.map_err(|e| format!("handshake: {e}"))?;
+    send.write_all(HANDSHAKE)
+        .await
+        .map_err(|e| format!("handshake: {e}"))?;
     let (mut local_read, mut local_write) = tcp.into_split();
     // Each direction ends on its own: a client that has sent its request may
     // half-close while the response is still coming.
@@ -629,7 +684,10 @@ fn header_value(head: &[u8], name: &str) -> Option<String> {
     let text = String::from_utf8_lossy(&head[..end]);
     text.split("\r\n").skip(1).find_map(|line| {
         let (field, value) = line.split_once(':')?;
-        field.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+        field
+            .trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_string())
     })
 }
 
@@ -693,7 +751,9 @@ fn rewrite_head(head: &[u8], rewrite: &Rewrite) -> (Vec<u8>, Framing) {
         if i > 0 && rewrite.drop_ticket_header && is_ticket_header(line) {
             continue;
         }
-        let field = std::str::from_utf8(line).ok().and_then(|t| t.split_once(':'));
+        let field = std::str::from_utf8(line)
+            .ok()
+            .and_then(|t| t.split_once(':'));
         let replaced = match field {
             _ if i == 0 => strip.and_then(|ticket| strip_request_line(line, ticket)),
             Some((name, value)) => {
@@ -791,7 +851,10 @@ async fn forward_requests(
     first: Vec<u8>,
     rewrite: &Rewrite<'_>,
 ) -> io::Result<()> {
-    let mut local = Buffered { read: local, buf: first };
+    let mut local = Buffered {
+        read: local,
+        buf: first,
+    };
     loop {
         let end = loop {
             if let Some(at) = local.buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -879,7 +942,12 @@ mod tests {
     async fn pinned(ticket: EndpointTicket) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(pin_loop(listener, Arc::new(Dialer::default()), "ticket".to_string(), ticket));
+        tokio::spawn(pin_loop(
+            listener,
+            Arc::new(Dialer::default()),
+            "ticket".to_string(),
+            ticket,
+        ));
         addr
     }
 
@@ -921,7 +989,9 @@ mod tests {
             open: Mutex::default(),
         };
         drop(pinned.stream().await.unwrap());
-        pinned.open.lock().await[0].connection.close(0u32.into(), b"");
+        pinned.open.lock().await[0]
+            .connection
+            .close(0u32.into(), b"");
         drop(pinned.stream().await.unwrap());
         assert_eq!(connections.load(Ordering::Relaxed), 2);
         drop(endpoint);
@@ -932,7 +1002,10 @@ mod tests {
         let ticket = "a".repeat(150);
         let host = encode_host(&ticket, "localhost").unwrap();
         assert!(host.split('.').all(|l| l.len() <= LABEL_MAX));
-        assert_eq!(decode_host(&format!("{host}:8080"), "localhost").unwrap(), ticket);
+        assert_eq!(
+            decode_host(&format!("{host}:8080"), "localhost").unwrap(),
+            ticket
+        );
     }
 
     #[test]
@@ -943,22 +1016,51 @@ mod tests {
     #[test]
     fn rewrites_host_and_frames_the_body() {
         let head = b"POST /x HTTP/1.1\r\nHost: a.b.localhost:8080\r\nOrigin: http://a.b.localhost:8080\r\nContent-Length: 5\r\n\r\n";
-        let (out, framing) = rewrite_head(head, &Rewrite { host: Some("127.0.0.1:9119"), ..Default::default() });
+        let (out, framing) = rewrite_head(
+            head,
+            &Rewrite {
+                host: Some("127.0.0.1:9119"),
+                ..Default::default()
+            },
+        );
         assert_eq!(
             out,
             b"POST /x HTTP/1.1\r\nHost: 127.0.0.1:9119\r\nOrigin: http://127.0.0.1:9119\r\nContent-Length: 5\r\n\r\n"
         );
         assert!(matches!(framing, Framing::Length(5)));
         let ws = b"GET /ws HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n\r\n";
-        assert!(matches!(rewrite_head(ws, &Rewrite { host: Some("z"), ..Default::default() }).1, Framing::Upgrade));
+        assert!(matches!(
+            rewrite_head(
+                ws,
+                &Rewrite {
+                    host: Some("z"),
+                    ..Default::default()
+                }
+            )
+            .1,
+            Framing::Upgrade
+        ));
         let te = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert!(matches!(rewrite_head(te, &Rewrite { host: Some("z"), ..Default::default() }).1, Framing::Chunked));
+        assert!(matches!(
+            rewrite_head(
+                te,
+                &Rewrite {
+                    host: Some("z"),
+                    ..Default::default()
+                }
+            )
+            .1,
+            Framing::Chunked
+        ));
     }
 
     #[test]
     fn splits_the_ticket_off_a_path() {
         let split = |t| split_ticket_segment(t);
-        assert_eq!(split("/abc/x/y?q=1"), Some(("abc".into(), "/x/y?q=1".into())));
+        assert_eq!(
+            split("/abc/x/y?q=1"),
+            Some(("abc".into(), "/x/y?q=1".into()))
+        );
         assert_eq!(split("/ab.c"), Some(("abc".into(), "/".into())));
         assert_eq!(split("/ABC?q=1"), Some(("abc".into(), "/?q=1".into())));
         assert_eq!(split("/"), None);
@@ -968,9 +1070,15 @@ mod tests {
     #[test]
     fn strips_the_ticket_from_each_request_line() {
         let head = b"GET /abc/dash?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
-        let path = Rewrite { strip_path: Some("abc"), ..Default::default() };
+        let path = Rewrite {
+            strip_path: Some("abc"),
+            ..Default::default()
+        };
         let (out, _) = rewrite_head(head, &path);
-        assert_eq!(out, b"GET /dash?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
+        assert_eq!(
+            out,
+            b"GET /dash?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"
+        );
         // No prefix, or another ticket's: forwarded as it came.
         let bare = b"GET /static/a.js HTTP/1.1\r\nHost: h\r\n\r\n";
         assert_eq!(rewrite_head(bare, &path).0, bare);
@@ -993,19 +1101,34 @@ mod tests {
         let get = |target: &str, host: &str, extra: &str| {
             format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n")
         };
-        assert_eq!(places(get("/x", &format!("{t}.localhost:1"), "")), ["hostname"]);
+        assert_eq!(
+            places(get("/x", &format!("{t}.localhost:1"), "")),
+            ["hostname"]
+        );
         assert_eq!(places(get(&format!("/{t}/x"), "127.0.0.1:1", "")), ["path"]);
         let header = format!("iroh-ticket: {t}\r\n");
-        assert_eq!(places(get("/assets/a.js", "127.0.0.1:1", &header)), ["header"]);
-        assert_eq!(places(get(&format!("/{t}/x"), "127.0.0.1:1", &header)), ["path", "header"]);
+        assert_eq!(
+            places(get("/assets/a.js", "127.0.0.1:1", &header)),
+            ["header"]
+        );
+        assert_eq!(
+            places(get(&format!("/{t}/x"), "127.0.0.1:1", &header)),
+            ["path", "header"]
+        );
         assert!(places(get("/assets/a.js", "127.0.0.1:1", "")).is_empty());
     }
 
     #[test]
     fn drops_the_ticket_header() {
         let head = b"GET / HTTP/1.1\r\nHost: h\r\nIroh-Ticket: endpointabc\r\nAccept: */*\r\n\r\n";
-        let drop = Rewrite { drop_ticket_header: true, ..Default::default() };
-        assert_eq!(rewrite_head(head, &drop).0, b"GET / HTTP/1.1\r\nHost: h\r\nAccept: */*\r\n\r\n");
+        let drop = Rewrite {
+            drop_ticket_header: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            rewrite_head(head, &drop).0,
+            b"GET / HTTP/1.1\r\nHost: h\r\nAccept: */*\r\n\r\n"
+        );
     }
 
     #[test]

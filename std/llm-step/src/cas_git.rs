@@ -224,10 +224,7 @@ fn publish_new(
                 let bytes = source.read_blob(&entry.oid).map_err(String::from)?;
                 let stored = target.write_blob(&bytes).map_err(String::from)?;
                 if stored != entry.oid {
-                    return Err(format!(
-                        "the server stored blob {} as {stored}",
-                        entry.oid
-                    ));
+                    return Err(format!("the server stored blob {} as {stored}", entry.oid));
                 }
             }
         }

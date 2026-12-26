@@ -102,7 +102,10 @@ pub fn leave() {
         }
     };
     if let Err(error) = std::fs::write(&file, text) {
-        eprintln!("llm-step: timing not left: writing {}: {error}", file.display());
+        eprintln!(
+            "llm-step: timing not left: writing {}: {error}",
+            file.display()
+        );
         return;
     }
     if let Err(error) = worker_common::caos(["put", &file.to_string_lossy(), "/cas/out-trace"]) {
@@ -116,8 +119,14 @@ mod tests {
 
     #[test]
     fn render_is_a_header_and_one_line_per_phase() {
-        let phases = vec![(3, 2, "state.open".to_string()), (40, 9, "exit".to_string())];
-        assert_eq!(render(&phases), "llm-step timing v2\n3\t2\tstate.open\n40\t9\texit\n");
+        let phases = vec![
+            (3, 2, "state.open".to_string()),
+            (40, 9, "exit".to_string()),
+        ];
+        assert_eq!(
+            render(&phases),
+            "llm-step timing v2\n3\t2\tstate.open\n40\t9\texit\n"
+        );
     }
 
     #[test]
