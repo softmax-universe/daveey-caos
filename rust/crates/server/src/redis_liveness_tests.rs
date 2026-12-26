@@ -537,8 +537,7 @@ fn redis_liveness_failed_layer_memo_is_logged_and_the_layer_converts() {
     let log = log_of(
         "redis_liveness_failed_layer_memo_is_logged_and_the_layer_converts",
         || {
-            let fixture =
-                Fixture::with_faults(|args| layer_memo(args).then_some(Fault::Fails));
+            let fixture = Fixture::with_faults(|args| layer_memo(args).then_some(Fault::Fails));
             convert_layer(&fixture);
         },
     );
@@ -629,7 +628,10 @@ fn admit_held_key(fixture: &Fixture) {
     assert!(updated.success());
     let context = crate::secrets::Context::admit(config, &key, None)
         .unwrap_or_else(|e| panic!("{}", e.message()));
-    assert_eq!(context.reader_digests(), [crate::blacklist::key_digest(&key)]);
+    assert_eq!(
+        context.reader_digests(),
+        [crate::blacklist::key_digest(&key)]
+    );
 }
 
 #[test]
