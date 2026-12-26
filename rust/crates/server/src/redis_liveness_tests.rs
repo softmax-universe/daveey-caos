@@ -301,6 +301,52 @@ fn redis_liveness_connect_to_a_swallowing_address_is_bounded() {
     assert!(outcome.is_err());
 }
 
+/// Remove `key` as Redis does when it is out of memory (`allkeys-lru`).
+fn evict(fixture: &Fixture, key: &str) {
+    let mut stream = redis_connect(&fixture.config.redis_addr).unwrap();
+    stream.write_all(&resp_command(&["DEL", key])).unwrap();
+    read_status_reply(&mut BufReader::new(stream)).unwrap();
+}
+
+/// A call that still runs here answers `pending` without its record, and its
+/// outcome once it ends. A ticket nobody runs is still unknown.
+#[test]
+fn redis_liveness_evicted_ticket_of_a_running_call_is_pending() {
+    let fixture = Fixture::with_faults(|_| None);
+    let config = Arc::new(fixture.config.clone());
+    let ticket = "9".repeat(40);
+    let (release, wait) = mpsc::channel::<()>();
+    start_work(
+        &config,
+        &ticket,
+        "run".to_string(),
+        &crate::secrets::Context::default(),
+        None,
+        move |_, _, _| {
+            let _ = wait.recv();
+            Ok("tree late".to_string())
+        },
+    )
+    .unwrap_or_else(|e| panic!("{}", e.message()));
+    let key = ticket_key(&config, &ticket);
+    evict(&fixture, &key);
+    assert_eq!(cache_get(&config.redis_addr, &key).unwrap(), None);
+    assert_eq!(result_of(&fixture, &ticket), "pending\n");
+
+    release.send(()).unwrap();
+    let answer = wait_ticket(&config, &ticket).unwrap_or_else(|e| panic!("{}", e.message()));
+    assert_eq!(String::from_utf8(answer).unwrap().trim(), "tree late");
+
+    evict(&fixture, &key);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live_tickets().lock().unwrap().contains_key(&ticket) {
+        assert!(Instant::now() < deadline, "the ticket's thread never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let unknown = expression_result(&config, &ticket).expect_err("unknown");
+    assert!(unknown.message().contains("unknown ticket"));
+}
+
 /// A cancelled ticket answers at once, keeps that answer when its work ends, and
 /// is not started again by a repeat of its start. Only its own caller can cancel
 /// it.

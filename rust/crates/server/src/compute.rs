@@ -4540,10 +4540,20 @@ fn start_work(
 /// which is what lets a caller poll without risk of re-running a failure.
 pub(crate) fn expression_result(config: &Config, ticket: &str) -> Result<Vec<u8>, HttpError> {
     check_ticket(ticket)?;
-    let read = || {
+    let get = || {
         cache_get(&config.redis_addr, &ticket_key(config, ticket))
-            .map_err(|e| HttpError::new(500, format!("cannot read ticket {ticket}: {e}")))?
-            .ok_or_else(|| HttpError::new(404, format!("unknown ticket {ticket}")))
+            .map_err(|e| HttpError::new(500, format!("cannot read ticket {ticket}: {e}")))
+    };
+    let read = || {
+        if let Some(state) = get()? {
+            return Ok(state);
+        }
+        // Redis may have evicted the record of a call that still runs here. One
+        // that has just ended has left the set, but wrote its outcome before.
+        if live_tickets().lock().unwrap().contains_key(ticket) {
+            return Ok(format!("pending {}", server_instance()));
+        }
+        get()?.ok_or_else(|| HttpError::new(404, format!("unknown ticket {ticket}")))
     };
     let state = read()?;
     // What callers read is a bare `pending`: the owner is the servers' business.
