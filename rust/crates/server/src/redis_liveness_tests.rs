@@ -50,6 +50,20 @@ fn redis_liveness_result_is_delivered_when_writes_fail() {
     deliver(|args| (trace_write(args) || result_write(args)).then_some(Fault::Fails));
 }
 
+/// The cache's failures are logged on the request's own threads, so a log line
+/// that cannot be written must not fail the request.
+#[cfg(target_os = "linux")]
+#[test]
+fn redis_liveness_result_is_delivered_when_stderr_is_unwritable_too() {
+    let test = "redis_liveness_result_is_delivered_when_stderr_is_unwritable_too";
+    crate::unwritable_stderr::run(module_path!(), test, || {
+        deliver(|args| {
+            (matches!(args[0].as_str(), "GET" | "SET") && args[1].starts_with("caos:result:"))
+                .then_some(Fault::Fails)
+        });
+    });
+}
+
 #[test]
 fn redis_liveness_hung_trace_writes_do_not_delay_the_result() {
     let (_, waited) = deliver(|args| trace_write(args).then_some(Fault::Hangs));
