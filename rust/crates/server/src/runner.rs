@@ -416,7 +416,7 @@ struct ParkedPoll {
     id: u64,
     required: ArgTree,
     /// The required sets of the runner's ancestors (outermost first). A pending
-    /// job nothing matches kicks the deepest poll whose lineage could serve it.
+    /// job nothing matches kicks a poll whose lineage could serve it.
     lineage: Vec<ArgTree>,
     /// Stops matching here — the TTL minus a margin, so a job isn't handed to
     /// a connection the runner is about to abandon.
@@ -1597,7 +1597,7 @@ fn offer_held(st: &mut State, clients: &[String]) {
 }
 
 /// Try to hand pending job `id` to a parked poll: the most specific match wins,
-/// ties go LIFO. If nothing matches, kick the deepest parked poll whose lineage
+/// ties go LIFO. If nothing matches, kick the cheapest, then deepest parked poll whose lineage
 /// could serve the job (its exit lets an ancestor poll — the anti-starvation
 /// cascade).
 fn offer_job(st: &mut State, id: u64) {
@@ -1623,7 +1623,8 @@ fn offer_job(st: &mut State, id: u64) {
     let now = Instant::now();
     let (arg_entries, block_generic) = generic_block(&st.jobs[&id], now);
     let live = |p: &ParkedPoll| now < p.matchable_until;
-    // No match: kick the deepest poll whose lineage covers the job. One kick
+    // No match: kick a poll whose lineage covers the job, first the one that is
+    // cheapest to start again ([`idle_period`]), then the deepest. One kick
     // per offer — the freed parent's poll either matches or is kicked in turn.
     // An owner idle for less than `evict_after_idle` is skipped: the sweep
     // evicts it for this job, if it is still waiting, once it has been idle
@@ -1639,7 +1640,10 @@ fn offer_job(st: &mut State, id: u64) {
                     .any(|l| !(block_generic && l.is_empty()) && matches(l, &arg_entries))
         })
         .filter(|(_, p)| p.tenure.as_ref().is_none_or(|t| evictable(st, t, now)))
-        .max_by_key(|(_, p)| (p.required.len(), p.id))
+        .max_by_key(|(_, p)| {
+            let worth = std::cmp::Reverse(idle_period(st, p.tenure.as_deref()));
+            (worth, p.required.len(), p.id)
+        })
         .map(|(i, _)| i);
     if let Some(i) = kick {
         let poll = st.parked.remove(i);
@@ -2339,12 +2343,23 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
     Ok(true)
 }
 
+/// How long a parked runner is kept idle against waiting jobs, which is about
+/// what it costs to start it again: for an owner its image's idle period, or
+/// `evict_after_idle` when its image declares none, and nothing for the rest. Of
+/// several that may leave for a job, the one with the shortest goes.
+fn idle_period(st: &State, tenure: Option<&str>) -> Duration {
+    tenure
+        .and_then(|tenure| st.owners.get(tenure))
+        .map_or(Duration::ZERO, |owner| {
+            owner.evict_after_idle.unwrap_or(st.evict_after_idle)
+        })
+}
+
 /// Whether `tenure`'s owner may be evicted at `now`: it is idle, and has been
-/// for at least its image's idle period, or `evict_after_idle` when its image
-/// declares none.
+/// for at least its [`idle_period`].
 fn evictable(st: &State, tenure: &str, now: Instant) -> bool {
     st.owners.get(tenure).is_some_and(|owner| {
-        let keep = owner.evict_after_idle.unwrap_or(st.evict_after_idle);
+        let keep = idle_period(st, Some(tenure));
         owner
             .idle_since
             .is_some_and(|since| now.saturating_duration_since(since) >= keep)
@@ -2395,7 +2410,8 @@ fn evict_idle_owners(st: &mut State) {
             .filter(|p| now < p.matchable_until)
             .filter_map(|p| p.tenure.as_ref().map(|t| (p, t)))
             .filter(|(_, t)| evictable(st, t, now))
-            .find_map(|(p, t)| first_waiting(st, &p.lineage, now).map(|id| (p.id, t.clone(), id)));
+            .filter_map(|(p, t)| first_waiting(st, &p.lineage, now).map(|id| (p.id, t.clone(), id)))
+            .min_by_key(|(_, t, _)| idle_period(st, Some(t)));
         let Some((poll_id, tenure, id)) = found else {
             return;
         };
@@ -4366,6 +4382,53 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
         assert!(st.owners.is_empty() && st.by_key.is_empty());
         assert!(st.jobs[&other].kicked);
+    }
+
+    /// Of the runners that may leave for a job, the one that is cheapest to start
+    /// again goes, whether the job's arrival or the sweep makes it leave: a warm
+    /// runner before any owner, and an owner with a short idle period before one
+    /// whose image asks for a long one.
+    #[test]
+    fn the_cheapest_idle_runner_leaves_first() {
+        let leaves = |rx: &mpsc::Receiver<PollReply>| matches!(rx.try_recv(), Ok(PollReply::Exit));
+        for by_sweep in [false, true] {
+            let mut st = keeping_state();
+            // The builder parks last: the order of parking must not decide.
+            let owners = [("tool", None), ("builder", Some(180))].map(|(key, own)| {
+                let first = park_generic(&mut st);
+                let (job, _r) = submit(&mut st, keyed(key), key);
+                let tenure = answered_job(&first)["tenure"].as_str().unwrap().to_string();
+                st.jobs.remove(&job);
+                settle_owner_idle(&mut st, &tenure, true, own.map(Duration::from_secs));
+                let (parked, rx) = owner_polls(&mut st, &tenure);
+                assert!(parked);
+                (tenure, rx)
+            });
+            let warm = park_generic(&mut st);
+            let poll = st.parked.last_mut().expect("just parked");
+            poll.required = args(&[("base", "another")]);
+            poll.lineage = vec![ArgTree::new()];
+
+            let [(tool, tool_rx), (builder, builder_rx)] = &owners;
+            if by_sweep {
+                let (_a, _ra) = submit(&mut st, args(&[("base", "x")]), "a");
+                assert!(leaves(&warm), "a warm runner is never kept");
+                let (_b, _rb) = submit(&mut st, args(&[("base", "y")]), "b");
+            }
+            for tenure in [tool, builder] {
+                idle_for(&mut st, tenure, Duration::from_secs(200));
+            }
+            if by_sweep {
+                evict_idle_owners(&mut st);
+            } else {
+                let (_a, _ra) = submit(&mut st, args(&[("base", "x")]), "a");
+                assert!(leaves(&warm));
+                assert!(tool_rx.try_recv().is_err(), "one leaves for one job");
+                let (_b, _rb) = submit(&mut st, args(&[("base", "y")]), "b");
+            }
+            assert!(leaves(tool_rx), "the tool goes before the builder");
+            assert!(builder_rx.try_recv().is_err(), "the builder stays");
+        }
     }
 
     /// With a longest idle time an owner leaves though nothing waits, later if its
