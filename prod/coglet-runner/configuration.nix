@@ -244,6 +244,7 @@ in
 
     # The group grows by this too (../runner-fork/tofu): coglets that do little fill the
     # memory long before the CPU. The fullest machine counts, so each reports for itself.
+    # Beside it, how large the files of its coglets are: how much memory they will need.
     systemd.timers.coglet-memory-metric = {
       wantedBy = [ "timers.target" ];
       timerConfig = {
@@ -253,10 +254,11 @@ in
       };
     };
     systemd.services.coglet-memory-metric = {
-      description = "Report how full the memory is to CloudWatch";
+      description = "Report memory and size of the coglets to CloudWatch";
       # `coglet-placement` writes it once it knows the machine's group.
       unitConfig.ConditionPathExists = "/run/coglet-placement/.group";
       path = [
+        config.systemd.package
         pkgs.awscli2
         pkgs.gawk
       ];
@@ -268,9 +270,32 @@ in
         set -euo pipefail
         used=$(awk '/^MemTotal:/ { all = $2 } /^MemAvailable:/ { free = $2 }
           END { print int(100 * (all - free) / all) }' /proc/meminfo)
+        group="Dimensions=[{Name=AutoScalingGroupName,Value=$(< /run/coglet-placement/.group)}]"
+        metrics=("MetricName=MemoryUsedPercent,Unit=Percent,Value=$used,$group")
+
+        # Each runtime says it every 5 minutes, from the first turn of a coglet on. An older
+        # cogorad does not say it at all: then there is no number rather than a 0.
+        files=0
+        known=
+        for i in ${lib.escapeShellArgs cfg.names}; do
+          unit="coglet-runner@$i.service"
+          if ! systemctl is-active --quiet "$unit"; then continue; fi
+          mib=$(journalctl --unit "$unit" --since "-11 min" --output cat | awk '
+            { gsub(/\033\[[0-9;]*m/, "") }
+            /size of the coglets/ && match($0, /files_mib=[0-9]+/) {
+              last = substr($0, RSTART + 10, RLENGTH - 10)
+            }
+            END { print last }')
+          if [ -n "$mib" ]; then
+            files=$((files + mib))
+            known=1
+          fi
+        done
+        if [ -n "$known" ]; then
+          metrics+=("MetricName=CogletFiles,Unit=Megabytes,Value=$files,$group")
+        fi
         aws cloudwatch put-metric-data --region ${region} --namespace daveey-caos/coglets \
-          --metric-name MemoryUsedPercent --unit Percent --value "$used" \
-          --dimensions "AutoScalingGroupName=$(< /run/coglet-placement/.group)"
+          --metric-data "''${metrics[@]}"
       '';
     };
 

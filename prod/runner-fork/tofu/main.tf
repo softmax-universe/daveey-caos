@@ -735,3 +735,20 @@ resource "aws_autoscaling_policy" "coglet_memory" {
     }
   }
 }
+
+# The files of a coglet take many times their size as memory while it is loaded, so this
+# says sooner than the memory that a machine has too many. It only warns: which coglets
+# live where is decided in Cogora.
+resource "aws_cloudwatch_metric_alarm" "coglet_files" {
+  alarm_name          = "daveey-caos-coglet-files"
+  alarm_description   = "The coglets of one machine have 80 MiB of files or more."
+  namespace           = "daveey-caos/coglets"
+  metric_name         = "CogletFiles"
+  dimensions          = { AutoScalingGroupName = aws_autoscaling_group.coglet_runner.name }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = 80
+  treat_missing_data  = "ignore"
+}
