@@ -491,6 +491,76 @@ hook "{\"hook_event_name\":\"Stop\",\"session_id\":\"$behind\",\"last_assistant_
 
 close_server
 
+echo "== the caller of a running call can cancel it by its session and id ==" >&2
+# A harness that gives up on a call has no ticket yet: the server answers `run`
+# only when it is over. So `cancel` takes what the harness knows, and only a
+# caller with the call's own key may use it.
+cancelled="mcp-cancel-$(date +%s)-$$"
+made_sessions+=("$cancelled")
+own_key=$(printf '%s' "$cancelled" | sha256sum | cut -d' ' -f1)
+other_key=$(printf 'not %s' "$cancelled" | sha256sum | cut -d' ' -f1)
+printf '{"hook_event_name":"UserPromptSubmit","session_id":"%s","prompt":"run slow"}\n' "$cancelled" \
+  | "$CAOS_CLI" $CAOS_MCP_SERVER mcp hook $CAOS_MCP_ARGS "--secret-readers=$own_key" "$(mcp_base_arg)"
+cancelled_ref="refs/caos/v4/sessions/$(printf 'cc/%s' "$cancelled" | od -An -tx1 | tr -d ' \n')/head"
+cancel_call() { # <rpc id>
+  jq -nc --argjson id "$1" --arg session "$cancelled" \
+    '{jsonrpc:"2.0",id:$id,method:"tools/call",params:{name:"cancel",arguments:{
+      caos_session:$session,caos_tool_use_id:"cancelled-500"}}}'
+}
+# Its gate is never opened.
+open_server "$CAOS_MCP_SERVER" "$CAOS_MCP_ARGS --secret-readers=$own_key"
+send "$(jq -nc --arg session "$cancelled" --arg path "${prefix}slow" --arg request_id "$cancelled" --arg gate "$(new_gate)" \
+  '{jsonrpc:"2.0",id:500,method:"tools/call",params:{name:"run",arguments:{
+    caos_session:$session,caos_tool_use_id:"cancelled-500",path:$path,
+    arguments:{gate:$gate,"request-id":$request_id}}}}')"
+running=""
+# A queue, not a latency (AGENTS.md, "A salted suite queues").
+for _ in $(seq 300); do
+  if git fetch -q caos "+$cancelled_ref:$cancelled_ref" 2>/dev/null; then
+    case "$(git log -4 --format=%s "$cancelled_ref")" in
+      *tool.start*) running=yes; break ;;
+    esac
+  fi
+  sleep 1
+done
+[ -n "$running" ] || fail "the call to cancel was never started"
+refused=$(cancel_call 501 \
+  | "$CAOS_CLI" $CAOS_MCP_SERVER mcp serve $CAOS_MCP_ARGS "--secret-readers=$other_key")
+case "$refused" in
+  *not-yours*) ;;
+  *) fail "another key's cancel was not refused: $refused" ;;
+esac
+send "$(cancel_call 502)"
+# Both answers are due now, in either order.
+word="" ended=""
+for _ in 1 2; do
+  line=$(await '"jsonrpc"' 60) || fail "no answer after the cancel (cancel: $word; call: $ended)"
+  case "$line" in
+    *'"id":502'*) word=$line ;;
+    *'"id":500'*) ended=$line ;;
+    *) fail "an answer to nothing that was asked: $line" ;;
+  esac
+done
+case "$word" in
+  *'"text":"cancelled"'*) ;;
+  *) fail "the call was not cancelled: $word" ;;
+esac
+case "$ended" in
+  *'its caller cancelled this call'*) ;;
+  *) fail "the cancelled call did not say so: $ended" ;;
+esac
+# The session is not held up by it: its next call runs.
+send "$(jq -nc --arg session "$cancelled" --arg path "${prefix}slow" --arg request_id "$cancelled-after" \
+  '{jsonrpc:"2.0",id:503,method:"tools/call",params:{name:"run",arguments:{
+    caos_session:$session,caos_tool_use_id:"cancelled-503",path:$path,
+    arguments:{gate:"none","request-id":$request_id}}}}')"
+after=$(await '"id":503' 300) || fail "the call after the cancelled one never answered"
+case "$after" in
+  *'released none'*) ;;
+  *) fail "the call after the cancelled one failed: $after" ;;
+esac
+close_server
+
 echo "== an unreachable caos server is named, not waited on ==" >&2
 # A server named at an address nothing listens on, keeping the step the session
 # would have used. A caos server reached through a dead tunnel ACCEPTS and never

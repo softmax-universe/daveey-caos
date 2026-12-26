@@ -20,6 +20,7 @@ POST /start/<verb>?<params>   -> <ticket>        an expression (a .caos-expr lin
 POST /start  (JSON body)      -> <ticket>        a bundled request (what `caos-cli run` sends)
 GET  /result/<ticket>         -> pending | ok <kind> <hash> | failed <status> <message>
 GET  /wait/<ticket>           -> <kind> <hash>   blocks until the ticket has an answer
+POST /cancel/<ticket>         -> cancelled | why not   the caller gives the call up
 GET|POST /eval/<verb>?<params> = POST /start/<verb> followed by GET /wait/<ticket>
 ```
 
@@ -69,6 +70,38 @@ with its recorded status code and message as the HTTP status and body (500 if
 the recorded status is unusable). Nothing is dispatched, so a client can
 `/start`, go away, and `/wait` later or from somewhere else. Unknown and
 malformed tickets are `404` and `400`, as for `/result`.
+
+### `POST /cancel/<ticket>`
+
+Ends a running call for the caller that started it, named by the same
+SecretReaderKeys. It answers 200 with one word. Only `cancelled` changes
+anything; with every other word the call goes on as if nothing was asked.
+
+| body | meaning |
+|---|---|
+| `cancelled` | waiting jobs are gone, running ones are being stopped, nothing more starts. Also the answer to a repeat while the work winds down |
+| `ended` | it was over already, or the server that ran it is gone |
+| `unknown` | no call has this ticket |
+| `elsewhere` | another server of the same redis runs it |
+| `not-yours` | it was started with other keys, or with none |
+| `shared` | it was started more than once, or another call waits for a run of it |
+| `host-job` | it has a job for a Mac or another device |
+| `instance` | a long-lived instance (`affinity`) runs a job of it. For a tool call over MCP this passes: the step that declares and records the call is one, for a moment before and after the tool |
+| `runner-not-listening` | a runner that never asks whether the job is still its own has it |
+
+The ticket then reads `failed 499 …` at once. A start of the same call with the
+same keys (over MCP also the same `caos_session` and `caos_tool_use_id`) runs
+nothing for 5 minutes, because it may be a late repeat of the one that was
+cancelled. Any other start of it runs at once. A ticket is named by its content,
+so **a caller that cancels should put an id of its own into each call** (an
+argument the worker ignores), or over MCP give each call an id of its own. A
+second start counts as a second caller, also when it was a retry, except over
+MCP, and a call with two callers cannot be cancelled.
+
+A runner hears of it when it next renews, within about 5 seconds. What the job
+had done outside by then stays done. Not ended: what a job asked for in requests
+of its own (a worker's own `/run` or `/start`), and an image conversion under
+way. A server from before this route answers 404.
 
 ### `GET /status/<ticket>`
 
@@ -206,6 +239,14 @@ follows, with the step (`X-Caos-Step`) as the `base` and the arguments
 | `start` | `POST /start/run` of the same call; the answer text carries the ticket |
 | `result` | `GET /result/<ticket>` |
 | `help`, `eval-path` | `/eval/run` of the step's `tool_help` / `eval_path` |
+
+`cancel` is a `tools/call` too, for the harness: `tools/list` does not name it. It
+ends the running call of the given `caos_session` and `caos_tool_use_id`, since a
+harness learns the ticket of a `run` only with its answer. The first text block
+is the word of `POST /cancel/<ticket>`, `unknown` also for a call that is over.
+Knowing the two ids is not enough, the keys must be those of the call. A call
+sent again with the same ids and keys, because its answer was lost, is no second
+caller. A cancel that comes before its call finds nothing and stops nothing.
 
 `start` answers with the ticket at once; the job declares the call and runs it.
 The model may end its turn first, which closes nothing the call needs: a

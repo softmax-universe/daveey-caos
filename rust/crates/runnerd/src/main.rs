@@ -67,6 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod load;
 mod macos;
 mod server_url;
 
@@ -135,9 +136,10 @@ fn owner_id() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// How long each generic poll hangs. Purely a reconnect cadence — a generic
-/// runner never idles out, it just polls again.
-pub(crate) const POLL_TTL: Duration = Duration::from_secs(60);
+/// How long each generic poll hangs. A generic runner never idles out, it just
+/// polls again, so this is a reconnect cadence and how old the server's idea of
+/// this machine's load can get ([`load`]).
+pub(crate) const POLL_TTL: Duration = Duration::from_secs(15);
 
 /// Backoff after a failed poll (server down or restarting).
 pub(crate) const POLL_RETRY: Duration = Duration::from_secs(2);
@@ -804,12 +806,15 @@ pub(crate) fn poll_job(
     required: serde_json::Value,
     renews: bool,
 ) -> Result<Option<(Job, serde_json::Value)>, String> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "required": required,
         "lineage": [],
         "ttl_ms": POLL_TTL.as_millis() as u64,
         "renews": renews,
     });
+    if let Some(machine) = load::machine() {
+        body["machine"] = machine;
+    }
     let url = format!("{}/runner/poll", server_url.trim_end_matches('/'));
     let mut req = minreq::post(&url)
         .with_header("content-type", "application/json")
