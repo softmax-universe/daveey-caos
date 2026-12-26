@@ -110,7 +110,12 @@ for dep in llm-client worker-common; do
 done
 run_tests llm-call
 
-put llm-client llm-client
+# A library, laid out as the one member of a workspace so that no src/lib.rs
+# lands at the root. The cargo worker copies a tree over its baked workspace
+# root without pruning it, and a src/lib.rs left there gives a later job in the
+# same container a lib target its tree does not have.
+put llm-client llm-client/llm-client
+printf '[workspace]\nmembers = ["llm-client"]\nresolver = "2"\n' > llm-client/Cargo.toml
 run_tests llm-client
 
 # Built by cargo, not rustc, so its Cargo.toml names its path dependencies under
