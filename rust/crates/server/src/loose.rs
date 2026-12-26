@@ -704,14 +704,6 @@ mod tests {
             for id in &ids {
                 fs::remove_file(object_path(&objects, id).1).unwrap();
             }
-            // An empty file, as a power cut can leave one, doesn't hide the pack.
-            let hidden = object_path(&objects, &ids[1]).1;
-            fs::write(&hidden, b"").unwrap();
-            for repo in [&old, &shared.to_thread_local()] {
-                let found = crate::storage::look(repo, || repo.find_object(ids[1]));
-                assert_eq!(found.unwrap().data, content(1));
-            }
-            fs::remove_file(&hidden).unwrap();
             for repo in [&old, &shared.to_thread_local()] {
                 for (n, id) in ids.iter().enumerate() {
                     assert!(repo.has_object(*id));

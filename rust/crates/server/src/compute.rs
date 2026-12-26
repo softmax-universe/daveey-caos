@@ -4550,8 +4550,10 @@ pub(crate) fn expression_result(config: &Config, ticket: &str) -> Result<Vec<u8>
         }
         // Redis may have evicted the record of a call that still runs here. One
         // that has just ended has left the set, but wrote its outcome before.
-        if live_tickets().lock().unwrap().contains_key(ticket) {
-            return Ok(format!("pending {}", server_instance()));
+        match live_tickets().lock().unwrap().get(ticket) {
+            Some(call) if call.is_cancelled() => return Ok(cancelled_state()),
+            Some(_) => return Ok(format!("pending {}", server_instance())),
+            None => {}
         }
         get()?.ok_or_else(|| HttpError::new(404, format!("unknown ticket {ticket}")))
     };

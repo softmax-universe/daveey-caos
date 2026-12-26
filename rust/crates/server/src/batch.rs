@@ -221,8 +221,7 @@ fn read(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpError> {
         };
         let blobs = entries.into_iter().filter(|(_, is_blob)| *is_blob);
         for (id, _) in blobs.take(MAX_BLOBS) {
-            let size = storage::look(&repo, || repo.find_header(id))
-                .map_or(u64::MAX, |header| header.size());
+            let size = storage::find_header(&repo, id).map_or(u64::MAX, |header| header.size());
             if size <= upto && size <= room as u64 {
                 room = room.saturating_sub(send(id)?);
             }
@@ -237,11 +236,15 @@ fn read(config: &Config, body: &[u8]) -> Result<Vec<u8>, HttpError> {
 /// The tree of the commit `id`, and what is directly in it: each entry's id, and
 /// whether it is a blob. `None` if `id` is not a stored commit.
 fn root_of(repo: &gix::Repository, id: ObjectId) -> Option<(ObjectId, Vec<(ObjectId, bool)>)> {
-    let commit = storage::look(repo, || repo.find_object(id))
+    let commit = storage::find_object(repo, id)
         .ok()?
         .try_into_commit()
         .ok()?;
-    let tree = storage::look(repo, || commit.tree()).ok()?;
+    let tree = commit.tree_id().ok()?.detach();
+    let tree = storage::find_object(repo, tree)
+        .ok()?
+        .try_into_tree()
+        .ok()?;
     let entries = tree
         .iter()
         .filter_map(Result::ok)
@@ -310,6 +313,11 @@ mod tests {
                 rest = after;
             }
             (values, ids)
+        }
+
+        /// As after a start of the server: no pack's index is loaded.
+        fn reopen(&mut self) {
+            self.0.repo = gix::open(&self.1).unwrap().into_sync();
         }
 
         fn has(&self, object: &Object) -> bool {
@@ -413,6 +421,47 @@ mod tests {
             format!("{}\n", c.id)
         );
         assert_eq!(store.store(json!({"updates": []}), &[]).unwrap(), "");
+    }
+
+    /// As a power cut can leave them: gix stops at an empty file, and doesn't look
+    /// into a pack that it hasn't loaded yet.
+    #[test]
+    fn an_empty_file_does_not_hide_a_packed_object() {
+        let mut store = Store::new();
+        let a = blob("a");
+        let root = tree(&[("100644", "a", &a)]);
+        let first = commit(&root, &[]);
+        store
+            .store(to(&first, "absent"), &[&a, &root, &first])
+            .unwrap();
+        let packed = std::process::Command::new("git")
+            .args(["--git-dir", &store.0.git_dir, "repack", "-q", "-a"])
+            .output()
+            .unwrap();
+        assert!(packed.status.success(), "{packed:?}");
+        for object in [&a, &root, &first] {
+            let file = store.1.join("objects").join(&object.id[..2]);
+            let file = file.join(&object.id[2..]);
+            std::fs::remove_file(&file).unwrap();
+            std::fs::write(&file, b"").unwrap();
+        }
+        for object in [&a, &root, &first] {
+            store.reopen();
+            let read = storage::get_object(&store.0, &object.id);
+            assert_eq!(
+                read.unwrap_or_else(|e| panic!("{}", e.message())),
+                object.raw
+            );
+            store.reopen();
+            assert!(store.has(object));
+        }
+        store.reopen();
+        let question = json!({"refs": [{"name": REF, "have": [], "blobs_upto": 100}]});
+        assert_eq!(store.read(question).1.len(), 3);
+        // As the parent and the tree of what is stored next.
+        store.reopen();
+        let next = commit(&root, &[&first]);
+        store.store(to(&next, &first.id), &[&next]).unwrap();
     }
 
     #[test]

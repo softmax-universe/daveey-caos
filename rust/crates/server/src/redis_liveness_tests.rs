@@ -382,6 +382,8 @@ fn redis_liveness_cancelled_ticket_stays_cancelled() {
     assert_eq!(cancel(&ours), "cancelled\n");
     let answer = format!("{}\n", cancelled_state());
     assert_eq!(result_of(&fixture, &ticket), answer);
+    evict(&fixture, &ticket_key(&config, &ticket));
+    assert_eq!(result_of(&fixture, &ticket), answer);
 
     release.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
