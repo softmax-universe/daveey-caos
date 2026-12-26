@@ -176,8 +176,8 @@ fails a ref move.
 
 The git calls with a deadline above are sent SIGTERM at it, on which git
 removes its lock files. A git that SIGTERM does not end is killed a second
-later and can leave them: `<ref>.lock`, and for a deletion `packed-refs.lock`,
-which refuses every later ref deletion until someone removes it. The pruner
-then deletes nothing: no request fails, but refs pile up, and
+later and can leave them: `<ref>.lock`, which refuses every later write of that
+ref, and for a deletion `packed-refs.lock`, which refuses every later ref
+deletion, until someone removes them. The pruner then deletes nothing: no request fails, but refs pile up, and
 `main::spawn_request_ref_pruner`'s comment records suite runs slowing as they
 did.
