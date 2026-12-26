@@ -227,7 +227,7 @@ locals {
         [aws_ssm_parameter.deployed_revision.arn, aws_ssm_parameter.core_revisions.arn],
         var.runner_coglets ? [aws_ssm_parameter.cogorad_release.arn] : [],
       )
-      tags = concat(["caos-leaving"], var.runner_coglets ? ["caos-coglets"] : [])
+      tags = concat(["caos-leaving", "caos-images"], var.runner_coglets ? ["caos-coglets"] : [])
     }
     coglet-runner = {
       secrets    = [for s in aws_secretsmanager_secret.coglet_runner : s.arn]
