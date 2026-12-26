@@ -4,28 +4,59 @@ Changes must meet the rules in [ENGINEERING.md](ENGINEERING.md).
 
 # Running the tests
 
-An agent session runs them with `caos-std/caos-test`, not `cargo test` (there is
-no shell). It compiles the tree it is given inside workers and runs the unit
-tests plus every `tests/<name>`:
+Two kinds of check, on two tools. Do the first while you work and the second
+once, at the end.
+
+**Formatting, Clippy, unit tests and lint: `caos-tools/linux-rust`.** It keeps
+`target/` between calls, so a later call builds only what changed:
 
 ```
-run_tool(path="caos-std/caos-test",
-         arguments={"root": "sources/caos/<layer>", "only": "lint unit-fmt unit-clippy unit-test git-import"})
+run(path="caos-tools/linux-rust",
+    arguments={"root": "sources/caos/<layer>", "cwd": "rust", "cmd": "cargo fmt --all --check"})
 ```
 
+The commands are those of `.github/workflows/test.yml`:
+
+- `cargo clippy --locked -p <crate> --all-targets -- -D warnings` and
+  `cargo test --locked -p <crate>` for each crate you changed. Before you
+  finish, run both once with `--workspace` in place of `-p <crate>`.
+- With `cwd` left out: `bash tests/lint/lint-flake-src.sh . && bash
+  tests/lint/lint-bake-anchor.sh .`. For the crates under `std/`:
+  `bash tests/llm-step-unit/host.sh`.
+- If you changed doc comments:
+  `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps`.
+- Use `set -o pipefail` when you pipe a test. `cargo test | tail` ends with exit
+  code 0 although tests failed.
+
+Do not run `unit-fmt`, `unit-clippy`, `unit-test`, `unit-doc`, `llm-step-unit` or
+`lint` through `caos-test`; put them into its `only` just when the session has no
+`caos-tools/linux-rust`.
+(They build for the musl target, `linux-rust` for glibc, as CI does.)
+
+**Tests that need a stack: `caos-std/caos-test`.** Each call starts a whole Caos
+stack from the tree and holds it, however few tests it names:
+
+```
+run(path="caos-std/caos-test",
+    arguments={"root": "sources/caos/<layer>", "only": "git-import"})
+```
+
+- **Run one `caos-test` at a time**, and put every test you need into its
+  `only`. Never start a second call before the first has answered. Each stack takes
+  disk and memory of a build machine that other sessions share.
 - `root` is the source tree you edited. It is required: nothing is implied by
   where the tool sits.
 - `only` takes bare `tests/` directory names, space-separated, no `tests/`
-  prefix. **Always pass it, also before you finish.** Name `lint unit-fmt
-  unit-clippy unit-test` and every `tests/<name>` that covers what you changed,
-  and list in the PR what ran and what did not. Compare the report with the names
-  you passed: a misspelled one is skipped without an error. A card or comment
-  that says "run `caos-std/caos-test`" or "run the suite" means with `only`, and
-  so does "Before committing" in SPEC.md. Run everything only if a person asks
-  in this session for the whole suite without `only`. In this repository no
-  whole-suite run from an agent job is recorded as finishing (16 tries, December
-  2026). Six died after 24 to 29 minutes, cause unknown, and a run holds a full
-  stack on a build machine that others share.
+  prefix. **Always pass it, also before you finish.** Name every `tests/<name>`
+  that covers what you changed, and list in the PR what ran and what did not. If
+  none covers it, `caos-test` is not needed: say so in the PR. Compare the report
+  with the names you passed: a misspelled one is skipped without an error. A card
+  or comment that says "run `caos-std/caos-test`" or "run the suite" means both
+  kinds of check, with `only`, and so does "Before committing" in SPEC.md. Run
+  everything only if a person asks in this session for the whole suite without
+  `only`. In this repository no whole-suite run from an agent job is recorded as
+  finishing (16 tries, December 2026). Six died after 24 to 29 minutes, cause
+  unknown.
 - `test-salt=<fresh value>` re-runs cached tests. Use it for anything on a push
   path (see below).
 - `caos-std/caos-test-result` with a hash from the report prints one test's
@@ -398,9 +429,10 @@ concurrency.
     the xcframework build; Swift.
   - The unit tests of the Rust crates under `std/` are in `tests/llm-step-unit`
     (all of them, despite the name). The `test` check runs them too, on every pull
-    request that changes more than documents, and a failing one fails it. The
-    suite builds them for musl: put the entry in `only` when you change one of
-    those crates or a crate it builds with. A std crate that gets its first test
+    request that changes more than documents, and a failing one fails it. Run
+    `bash tests/llm-step-unit/host.sh` through `linux-rust` when you change one
+    of those crates or a crate it builds with. (The suite's entry builds them for
+    musl.) A std crate that gets its first test
     is added to that entry's `crates.sh` and `DEPS`; both runs read them.
   - The tests of the scripts that pack the server's git store and back it up
     (`prod/caosd-fork/pack-test.sh`, `offsite-test.sh`) are in
