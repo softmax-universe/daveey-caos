@@ -311,10 +311,20 @@ fn stage_binaries(
 
 /// Copy the fetched source tree into the workspace root as real, writable
 /// files with fresh mtimes. The root itself already exists (it holds the
-/// baked `target/`); a top-level `target` entry in the input is skipped —
-/// it's build output (gitignored in any sane workspace), and letting it
-/// shadow the baked artifacts would defeat the image.
+/// baked `target/`, the only thing the image puts there); a top-level `target`
+/// entry in the input is skipped — it's build output (gitignored in any sane
+/// workspace), and letting it shadow the baked artifacts would defeat the
+/// image.
+///
+/// Everything else at the root is removed first: a warm runner keeps its
+/// filesystem between jobs, and a file left by an earlier tree is one cargo
+/// would autodiscover.
 pub(crate) fn materialize(src: &Path, ws: &Path) -> Result<(), String> {
+    for entry in entries(path(ws))? {
+        if file_name(&entry) != "target" {
+            remove(&entry)?;
+        }
+    }
     for entry in entries(path(src))? {
         if file_name(&entry) == "target" {
             continue;
@@ -322,6 +332,17 @@ pub(crate) fn materialize(src: &Path, ws: &Path) -> Result<(), String> {
         copy_into(&entry, &ws.join(file_name(&entry)))?;
     }
     Ok(())
+}
+
+/// Delete a file, symlink (not what it points at) or directory tree.
+fn remove(entry: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(entry).map_err(|e| format!("{}: {e}", entry.display()))?;
+    if meta.is_dir() {
+        fs::remove_dir_all(entry)
+    } else {
+        fs::remove_file(entry)
+    }
+    .map_err(|e| format!("removing {}: {e}", entry.display()))
 }
 
 pub(crate) fn copy_into(src: &Path, dst: &Path) -> Result<(), String> {
