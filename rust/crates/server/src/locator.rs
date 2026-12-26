@@ -333,7 +333,7 @@ pub(crate) mod tests {
         let fixture = Fixture::new("locator-hung");
         let rev = "a".repeat(40);
         let memo = format!("{TREE_REF_PREFIX}{rev}");
-        hang_ref_writes(Path::new(&fixture.config.git_dir));
+        hang_ref_writes(Path::new(&fixture.config.git_dir), &memo);
         let locator = format!("git+file:///unused?rev={rev}");
         let git_ref = git_locator::parse_git_ref(&locator).unwrap();
         let fetched = gix::ObjectId::from_hex(fixture.tree.as_bytes()).unwrap();
