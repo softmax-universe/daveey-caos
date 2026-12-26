@@ -71,6 +71,14 @@ in
     caos.runner.ticketPrefix = "daveey-caos/runner-ticket";
     caos.runner.token = true;
     caos.runner.nixSlots = lib.mkDefault 3;
+    # A container's start unmounts an overlay, and Linux then writes out all data of the
+    # disk that is still in memory. By default that may be 20% of it, 12 GB here, and one
+    # job that writes a lot kept every start on its machine waiting for minutes. With this
+    # they took 6 s, and a large Rust build took as long as before.
+    boot.kernel.sysctl = {
+      "vm.dirty_bytes" = 256 * 1024 * 1024;
+      "vm.dirty_background_bytes" = 64 * 1024 * 1024;
+    };
 
     assertions = [
       {
