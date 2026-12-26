@@ -375,7 +375,7 @@ concurrency.
 - **A green `test` check on a pull request is NOT the suite.**
   `.github/workflows/test.yml` runs on a plain GitHub runner with no stack, so
   run `caos-test` as above for what it leaves out. A pull request that changes
-  only `*.md` and `LICENSE` skips the `rust`, `clippy`, `go` and `lint` jobs. In
+  only `*.md` and `LICENSE` skips the `rust`, `clippy`, `std`, `go` and `lint` jobs. In
   `softmax-universe/caos` this check is named `host-test`, and `test` is the
   suite.
   - Covered: `cargo fmt --check`, `cargo test --locked` and
@@ -386,14 +386,17 @@ concurrency.
     `go vet` of the single-file Go scripts; `gofmt -l` of every tracked `.go`
     file; `tests/lint`'s two scripts; the
     Python tests of `integrations/hermes/tests` and
-    `integrations/delta/protocol`.
+    `integrations/delta/protocol`; `cargo test` of the Rust crates under `std/`
+    that have tests (`tests/llm-step-unit/host.sh`, on the glibc host target).
   - Not covered: every other `tests/<name>`, which needs a stack; `unit-doc`;
     `go vet` of the `tests/go-build/multi` fixture; `nix build`;
-    the Rust outside `rust/` (`std/*`, `tools/`, `ios/`); Swift.
+    the Rust under `tools/` and `ios/`; Swift.
   - The unit tests of the Rust crates under `std/` are in `tests/llm-step-unit`
-    (all of them, despite the name). Put it in `only` when you change one of
+    (all of them, despite the name). The `test` check runs them too, on every pull
+    request that changes more than documents, and a failing one fails it. The
+    suite builds them for musl: put the entry in `only` when you change one of
     those crates or a crate it builds with. A std crate that gets its first test
-    is added to that entry's `worker.sh` and `DEPS`.
+    is added to that entry's `crates.sh` and `DEPS`; both runs read them.
   - The tests of the scripts that pack the server's git store and back it up
     (`prod/caosd-fork/pack-test.sh`, `offsite-test.sh`) are in
     `tests/caosd-fork-store`. Put it in `only` when you change `pack.sh`,
