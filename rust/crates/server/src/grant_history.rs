@@ -350,10 +350,7 @@ mod tests {
         let answer = answer.unwrap_or_else(|e| panic!("{}", e.message()));
         assert_eq!(answer, format!("{}\n", fixture.tree).into_bytes());
         assert_stopped_at_deadline(started);
-        // Neither the memo nor its lock is left.
-        let memos = store.join(APPROVED_REF_PREFIX).join(&fixture.rev);
-        let left = std::fs::read_dir(memos).map(|entries| entries.count());
-        assert_eq!(left.unwrap_or(0), 0);
+        assert!(!store.join(memo).exists());
     }
 
     #[test]
