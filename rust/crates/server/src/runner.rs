@@ -411,9 +411,13 @@ pub(crate) enum Note {
 
 /// A hanging `POST /runner/poll`, parked until matched, kicked, or expired.
 struct ParkedPoll {
-    /// Monotone arrival id — ties between equally specific polls go to the
-    /// largest (LIFO: concentrate work on a hot runner, let the tail idle out).
+    /// Monotone arrival id: the last word between equally specific polls goes to
+    /// the largest (LIFO: concentrate work on a hot runner, let the tail idle out).
     id: u64,
+    /// The machine that asks, if its runner says how loaded it is. Between
+    /// equally specific polls the one with the most free processors wins
+    /// ([`free_processors`]).
+    machine: Option<Machine>,
     required: ArgTree,
     /// The required sets of the runner's ancestors (outermost first). A pending
     /// job nothing matches kicks the deepest poll whose lineage could serve it.
@@ -425,6 +429,54 @@ struct ParkedPoll {
     /// Set on the poll of a key's OWNER: the tenure it polls on behalf of. Such
     /// a poll is answered only from that owner's queue.
     tenure: Option<String>,
+}
+
+/// What a poll says about the machine it comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Machine {
+    /// The same for every runner on the machine.
+    id: String,
+    /// Processors that nothing used in the seconds before the poll, in thousandths.
+    free_millicpus: i64,
+}
+
+/// The `machine` of a poll's body; absent from a runner that cannot tell.
+fn poll_machine(v: &serde_json::Value) -> Result<Option<Machine>, HttpError> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let bad = || HttpError::new(400, "machine must be {id, free_millicpus}");
+    let free = v["free_millicpus"].as_u64().ok_or_else(bad)?;
+    Ok(Some(Machine {
+        id: v["id"].as_str().ok_or_else(bad)?.to_string(),
+        free_millicpus: i64::try_from(free).map_err(|_| bad())?,
+    }))
+}
+
+/// For this long a job is not in its machine's own numbers yet, or not in full.
+const JOB_SETTLES: Duration = Duration::from_secs(20);
+
+/// What such a job is taken to use, in thousandths of a processor, so that jobs
+/// that arrive together do not all go to the machine that was free a moment ago.
+const NEW_JOB_MILLICPUS: i64 = 2000;
+
+/// How many processors the machine of `poll` has free, in thousandths, less what
+/// the jobs it was just given will use. A machine that says nothing counts as
+/// having none free, so it gets a job before one that is overloaded.
+fn free_processors(st: &State, poll: &ParkedPoll, now: Instant) -> i64 {
+    let Some(machine) = &poll.machine else {
+        return 0;
+    };
+    let new_jobs = st
+        .jobs
+        .values()
+        .filter(|job| {
+            matches!(job.phase, Phase::Inflight)
+                && job.machine.as_ref() == Some(&machine.id)
+                && now.saturating_duration_since(job.since) < JOB_SETTLES
+        })
+        .count();
+    machine.free_millicpus - NEW_JOB_MILLICPUS * new_jobs as i64
 }
 
 /// A dispatched job's lifecycle phase.
@@ -496,6 +548,8 @@ struct Job {
     /// slowly (SIGTERM, then a grace period), and the job is still pending
     /// when the second parks.
     kicked: bool,
+    /// The [`Machine::id`] it was last handed to, if that said one.
+    machine: Option<String>,
 }
 
 /// The runner that owns one key: the only one that is ever handed a job for it.
@@ -1165,6 +1219,7 @@ pub(crate) fn dispatch(
                 key,
                 tenure: None,
                 kicked: false,
+                machine: None,
             },
         );
         // From here on the job itself is counted.
@@ -1596,10 +1651,9 @@ fn offer_held(st: &mut State, clients: &[String]) {
     }
 }
 
-/// Try to hand pending job `id` to a parked poll: the most specific match wins,
-/// ties go LIFO. If nothing matches, kick the deepest parked poll whose lineage
-/// could serve the job (its exit lets an ancestor poll — the anti-starvation
-/// cascade).
+/// Try to hand pending job `id` to a parked poll ([`claim_parked`]). If nothing
+/// matches, kick the deepest parked poll whose lineage could serve the job (its
+/// exit lets an ancestor poll — the anti-starvation cascade).
 fn offer_job(st: &mut State, id: u64) {
     // A keyed job whose key has an owner is the owner's, and goes to nobody
     // else: not to a warm runner, not to the generic pool, and not into the
@@ -1672,7 +1726,8 @@ fn generic_block(job: &Job, now: Instant) -> (ArgTree, bool) {
 }
 
 /// Hand pending job `id` to the parked poll that fits it best, if one fits and
-/// the job is not [`held`]. Returns whether it was handed out.
+/// the job is not [`held`]: the most specific, then the one whose machine has the
+/// most processors free, then the newest. Returns whether it was handed out.
 fn claim_parked(st: &mut State, id: u64) -> bool {
     if held(st, &st.jobs[&id]) {
         return false;
@@ -1685,13 +1740,13 @@ fn claim_parked(st: &mut State, id: u64) -> bool {
         .enumerate()
         .filter(|(_, p)| now < p.matchable_until && matches(&p.required, &arg_entries))
         .filter(|(_, p)| !(block_generic && p.required.is_empty()))
-        .max_by_key(|(_, p)| (p.required.len(), p.id))
+        .max_by_key(|(_, p)| (p.required.len(), free_processors(st, p, now), p.id))
         .map(|(i, _)| i);
     let Some(i) = best else {
         return false;
     };
     let poll = st.parked.remove(i);
-    claim(st, id, &poll.reply);
+    claim(st, id, &poll.reply, poll.machine.as_ref());
     true
 }
 
@@ -1699,7 +1754,7 @@ fn claim_parked(st: &mut State, id: u64) -> bool {
 /// keyed and its key has no owner yet, the poll's runner becomes the owner in
 /// this same step, under the one lock that every offer takes — so two first
 /// messages cannot both claim, and the second finds an owner and queues.
-fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
+fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>, machine: Option<&Machine>) {
     let key = st.jobs.get(&id).and_then(|job| job.key.clone());
     if let Some(key) = key {
         if !st.by_key.contains_key(&key) {
@@ -1708,6 +1763,7 @@ fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
     }
     let job = st.jobs.get_mut(&id).expect("job present under lock");
     job.phase = Phase::Inflight;
+    job.machine = machine.map(|m| m.id.clone());
     QUEUE_SECONDS.observe(job.probe, job.since.elapsed());
     job.since = Instant::now();
     if !job.started {
@@ -1807,7 +1863,7 @@ fn drain_owner(st: &mut State, tenure: &str) {
     owner.current = Some(id);
     owner.idle_since = None;
     st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
-    claim(st, id, &poll.reply);
+    claim(st, id, &poll.reply, poll.machine.as_ref());
 }
 
 /// Take from `tenure`'s queue the job to hand out next, by [`dispatch_order`]:
@@ -2132,6 +2188,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
 
     let tenure = v["tenure"].as_str().map(str::to_string);
     let renews = v["renews"].as_bool() == Some(true);
+    let machine = poll_machine(&v["machine"])?;
 
     let (reply_tx, reply_rx) = mpsc::channel();
     let poll_id = {
@@ -2190,6 +2247,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             );
             let poll = ParkedPoll {
                 id,
+                machine,
                 required,
                 lineage,
                 matchable_until: Instant::now() + ttl - margin,
@@ -2219,7 +2277,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             consume_repoll_grace(&mut st, &pool_name, Instant::now());
             // A pending job may already be waiting for exactly this runner.
             if let Some(id) = best_pending(&st, &required) {
-                claim(&mut st, id, &reply_tx);
+                claim(&mut st, id, &reply_tx, machine.as_ref());
                 match reply_rx.recv() {
                     Ok(PollReply::Job(payload)) => return reply_job(&mut st, &payload, renews),
                     _ => return Err(HttpError::new(500, "poll reply lost")),
@@ -2229,6 +2287,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             st.next_id += 1;
             st.parked.push(ParkedPoll {
                 id,
+                machine,
                 required,
                 lineage,
                 matchable_until: Instant::now() + ttl - margin,
@@ -2308,7 +2367,7 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
         owner.current = Some(id);
         owner.idle_since = None;
         st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
-        claim(st, id, &poll.reply);
+        claim(st, id, &poll.reply, poll.machine.as_ref());
         return Ok(false);
     }
     // `offer_job` can only evict an owner that is parked when a job is
@@ -2793,7 +2852,7 @@ mod tests {
             let (id, _events) = submit(&mut st, entries, "first-lease");
             st.jobs.get_mut(&id).unwrap().image_ref = image.to_string();
             let (reply, _answer) = mpsc::channel();
-            claim(&mut st, id, &reply);
+            claim(&mut st, id, &reply, None);
             let owner = st.owners.values().next().expect("the job is keyed");
             owner.lease_until.duration_since(Instant::now())
         };
@@ -2899,6 +2958,7 @@ mod tests {
                 events,
                 tenure: None,
                 kicked: false,
+                machine: None,
             },
         );
         offer_job(st, id);
@@ -2911,6 +2971,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id,
             required: ArgTree::new(),
             lineage: Vec::new(),
@@ -2921,12 +2982,93 @@ mod tests {
         rx
     }
 
+    /// A generic poll from the machine `name`, with so many processors free.
+    fn park_on(st: &mut State, name: &str, free: i64) -> mpsc::Receiver<PollReply> {
+        let rx = park_generic(st);
+        st.parked.last_mut().expect("just parked").machine = Some(Machine {
+            id: name.to_string(),
+            free_millicpus: free * 1000,
+        });
+        rx
+    }
+
+    fn got_job(poll: &mpsc::Receiver<PollReply>) -> bool {
+        matches!(poll.try_recv(), Ok(PollReply::Job(_)))
+    }
+
+    #[test]
+    fn a_job_goes_to_the_machine_with_the_most_free_processors() {
+        let mut st = State::default();
+        let idle = park_on(&mut st, "idle", 14);
+        let busy = park_on(&mut st, "busy", 2);
+        let silent = park_generic(&mut st);
+        let overloaded = park_on(&mut st, "overloaded", 0);
+        let mut jobs = Vec::new();
+        for (tag, poll) in ["a", "b", "c", "d"]
+            .iter()
+            .zip([&idle, &busy, &overloaded, &silent])
+        {
+            jobs.push(submit(&mut st, args(&[("base", tag)]), tag));
+            assert!(got_job(poll), "{tag}");
+        }
+    }
+
+    /// Jobs that arrive together are shared out before any of them shows in the
+    /// machines' own numbers. One that has ended counts no more.
+    #[test]
+    fn jobs_that_arrive_together_do_not_all_go_to_one_machine() {
+        let mut st = State::default();
+        let large: Vec<_> = (0..4).map(|_| park_on(&mut st, "large", 10)).collect();
+        let small: Vec<_> = (0..4).map(|_| park_on(&mut st, "small", 7)).collect();
+        let taken =
+            |polls: &[mpsc::Receiver<PollReply>]| polls.iter().filter(|p| got_job(p)).count();
+        let jobs: Vec<_> = (0..4)
+            .map(|n| submit(&mut st, args(&[("base", "b")]), &n.to_string()))
+            .collect();
+        assert_eq!((taken(&large), taken(&small)), (3, 1));
+        for (id, _) in &jobs {
+            remove_job(&mut st, *id);
+        }
+        let _job = submit(&mut st, args(&[("base", "b")]), "after");
+        assert_eq!((taken(&large), taken(&small)), (1, 0));
+    }
+
+    /// A warm runner for the job still comes first, however busy its machine is.
+    #[test]
+    fn a_more_specific_poll_beats_a_free_machine() {
+        let mut st = State::default();
+        let warm = park_on(&mut st, "busy", 0);
+        st.parked.last_mut().unwrap().required = args(&[("base", "b")]);
+        let generic = park_on(&mut st, "idle", 16);
+        let _job = submit(&mut st, args(&[("base", "b")]), "job");
+        assert!(got_job(&warm));
+        assert!(!got_job(&generic));
+    }
+
+    #[test]
+    fn a_poll_may_leave_its_machine_out_but_not_garble_it() {
+        let read = |text: &str| poll_machine(&serde_json::from_str(text).unwrap());
+        assert_eq!(
+            read("null").unwrap_or_else(|e| panic!("{}", e.message())),
+            None
+        );
+        assert!(read(r#"{"id":"m","free_millicpus":1500}"#).is_ok_and(|m| m.is_some()));
+        for bad in [
+            r#"{"id":"m"}"#,
+            r#"{"free_millicpus":1}"#,
+            r#"{"id":"m","free_millicpus":-1}"#,
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
     /// An owner's poll, the way `caos next` makes it. `true` if it parked.
     fn owner_polls(st: &mut State, tenure: &str) -> (bool, mpsc::Receiver<PollReply>) {
         let (reply, rx) = mpsc::channel();
         let id = st.next_id;
         st.next_id += 1;
         let poll = ParkedPoll {
+            machine: None,
             id,
             required: keyed("a"),
             lineage: vec![ArgTree::new()],
@@ -3089,6 +3231,7 @@ mod tests {
         // The owner's own late poll is refused rather than parked.
         let (reply, _rx) = mpsc::channel();
         let poll = ParkedPoll {
+            machine: None,
             id: 99,
             required: keyed("a"),
             lineage: Vec::new(),
@@ -3280,6 +3423,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         let poll = ParkedPoll {
+            machine: None,
             id,
             required: nix_job(instance),
             lineage: vec![args(&[("required-nix", "true")])],
@@ -3304,6 +3448,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id,
             required: args(&[("required-nix", "true")]),
             lineage: Vec::new(),
@@ -3338,6 +3483,7 @@ mod tests {
             let id = st.next_id;
             st.next_id += 1;
             st.parked.push(ParkedPoll {
+                machine: None,
                 id,
                 required: args(&[("required-nix", "true")]),
                 lineage: Vec::new(),
@@ -3394,6 +3540,7 @@ mod tests {
         let warm_id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id: warm_id,
             required: args(&[("base", "linux-img")]),
             lineage: vec![ArgTree::new()],
@@ -3431,6 +3578,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
             },
         );
         offer_job(&mut st, job_id);
@@ -3460,7 +3608,7 @@ mod tests {
         let host_required = args(&[("base", host_base)]);
         assert_eq!(best_pending(&st, &host_required), Some(job_id));
         let (host_tx, host_rx) = mpsc::channel();
-        claim(&mut st, job_id, &host_tx);
+        claim(&mut st, job_id, &host_tx, None);
         assert!(host_rx.try_recv().is_ok());
 
         // Requeue without defer_generic_until still preserves `allow_generic = false`.
@@ -3489,6 +3637,7 @@ mod tests {
         let _cold2 = park_generic(&mut st);
         let (wtx, _wrx) = mpsc::channel();
         st.parked.push(ParkedPoll {
+            machine: None,
             id: 9001,
             required: args(&[("base", "docker://warm-image")]),
             lineage: vec![ArgTree::new()],
@@ -3502,6 +3651,7 @@ mod tests {
         let xcode_oid = pool_oid("host://darwin-arm64/xcode");
         let (ntx, _nrx) = mpsc::channel();
         st.parked.push(ParkedPoll {
+            machine: None,
             id: 9002,
             required: args(&[("base", &"f".repeat(40))]),
             lineage: vec![args(&[(caos_world::REQUIRED_NIX_ARG, &nix_oid)])],
@@ -3513,6 +3663,7 @@ mod tests {
         // 1 parked Mac Mini xcode poll + 1 1-for-1 repoll_grace token for iphone-paired.
         let (mtx, _mrx) = mpsc::channel();
         st.parked.push(ParkedPoll {
+            machine: None,
             id: 9003,
             required: args(&[("base", &xcode_oid)]),
             lineage: Vec::new(),
@@ -3549,6 +3700,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
             },
         );
         let (jtx2, _jrx2) = mpsc::channel();
@@ -3576,6 +3728,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
             },
         );
         let (jtx3, _jrx3) = mpsc::channel();
@@ -3603,6 +3756,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
             },
         );
 
@@ -3652,6 +3806,7 @@ mod tests {
             key: None,
             tenure: None,
             kicked: false,
+            machine: None,
         };
         let limit = Duration::from_secs(2100);
         assert!(!host_job_inflight_expired(
@@ -3706,6 +3861,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
             },
         );
         // Parked generic Linux runner (required: {}) must NOT count as capacity for host://.
@@ -3746,6 +3902,7 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
             },
         );
         assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
@@ -3780,6 +3937,7 @@ mod tests {
             key: None,
             tenure: None,
             kicked: false,
+            machine: None,
         }
     }
 
@@ -3808,6 +3966,7 @@ mod tests {
         .enumerate()
         {
             st.parked.push(ParkedPoll {
+                machine: None,
                 id: id as u64,
                 required: args(&[("base", &base), (REQUIRED_MAC_ARG, &pool_oid(profile))]),
                 lineage: Vec::new(),
@@ -3859,6 +4018,7 @@ mod tests {
         let base = pool_oid("docker://unforged@sha256:0");
         for (id, tenure) in [(9001, None), (9002, Some("t".to_string()))] {
             st.parked.push(ParkedPoll {
+                machine: None,
                 id,
                 required: args(&[("base", &base), ("affinity", &pool_oid("ec2-1"))]),
                 lineage: Vec::new(),
@@ -4012,7 +4172,7 @@ mod tests {
         let (reply, rx) = mpsc::channel();
         let id = best_pending(&st, &ArgTree::new()).expect("a pending job");
         assert_eq!(id, urgent);
-        claim(&mut st, id, &reply);
+        claim(&mut st, id, &reply, None);
         assert_eq!(payload_req(&rx), "new-urgent");
     }
 
@@ -4238,7 +4398,7 @@ mod tests {
         let id = pend(&mut st, "requeued", 8, Duration::from_secs(120));
         let enqueued = st.jobs[&id].enqueued;
         let (reply, _rx) = mpsc::channel();
-        claim(&mut st, id, &reply);
+        claim(&mut st, id, &reply, None);
         requeue(&mut st, id, None);
         assert!(matches!(st.jobs[&id].phase, Phase::Pending { .. }));
         assert_eq!(st.jobs[&id].priority, 8);
@@ -4252,6 +4412,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id,
             required: args(&[("required-nix", "true")]),
             lineage: Vec::new(),
@@ -4310,6 +4471,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id,
             required: args(&[("required-nix", "true")]),
             lineage: Vec::new(),
@@ -4432,6 +4594,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id,
             required: args(&[("required-nix", "true")]),
             lineage: Vec::new(),
