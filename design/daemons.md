@@ -49,7 +49,9 @@ Where the code differs from, or settles, what the sections below say:
   running, then one per later job; the worker answers `done` or `error <text>`.
 - **Knobs:** `CAOS_LEASE_SECS` (15), `CAOS_LEASE_START_SECS` (600) on the server;
   `CAOS_LEASE_RENEW_MS` (5000), `CAOS_RESIDENT_POLL_MS` (10000) and
-  `CAOS_NEXT_SOCKET` on the runner.
+  `CAOS_NEXT_SOCKET` on the runner. Until an owner's first renewal the runner of
+  its first job is watched as well: silent for `CAOS_JOB_SILENCE_SECS` (120), it
+  has died while the container was starting, and the key is free again.
 - **`start` does not reply early.** One job at a time per key means `status`
   would queue behind a `start` still bringing the stack up, so replying with the
   ticket before the stack is ready would not let anyone ask how far it got. It
@@ -381,7 +383,8 @@ whose queue is empty and that has been idle for `CAOS_EVICT_AFTER_IDLE_SECS`
 leaves), when an owner parks (an owner that was busy at enqueue leaves for the
 job still waiting), and by the server's one-second sweep (an owner skipped at
 either point because it had only just become idle leaves once it has been idle
-long enough). A waiting job evicts one owner, not one per owner that parks.
+long enough). A waiting job evicts one owner, not one per owner that parks: the one
+idle longest, and none while a warm runner that belongs to nobody could leave instead.
 
 The idle period exists because eviction under pressure feeds itself: an owner
 evicted the moment it parks makes its instance's next message pay a cold start,

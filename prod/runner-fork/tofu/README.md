@@ -5,7 +5,7 @@ Two auto-scaling groups in daveey-caos's AWS account, beside its server:
 | group | machines | what each runs |
 |---|---|---|
 | `daveey-caos-runner` | 0 to 3 m7i.4xlarge, 200 GB at 500 MB/s | `runner-fork`: container jobs, 8 at a time, and 3 nix jobs |
-| `daveey-caos-coglet-runner` | 1 to 4 m7i.large, or none, 30 GB | `coglet-runner-fork`: Wasm coglets |
+| `daveey-caos-coglet-runner` | 2 to 4 m7i.large, or none, 30 GB | `coglet-runner-fork`: Wasm coglets |
 
 As in production, a machine boots a bare NixOS image and switches itself to the
 revision in an SSM parameter, takes its tickets from Secrets Manager and its system
@@ -15,7 +15,9 @@ Nix jobs (`required-nix=true`: every flake build) go to a second runner on the s
 machine, `caos-nix-runner`. Production has one machine for them, whose disk stays. Here
 their store is on the machine's own disk and goes with it. A new machine first copies
 the core of the commits in `/daveey-caos/core-revisions` from the Nix cache
-(`../store-fill.nix`), so its first build needs no compiling of dependencies.
+(`../store-fill.nix`), so its first build needs no compiling of dependencies. It also
+fetches the large worker images that the other machines run, for at most three minutes
+(`../image-fill.nix`).
 
 Different from production: the groups follow the work. The container group:
 
@@ -24,7 +26,8 @@ Different from production: the groups follow the work. The container group:
   nine jobs and more. The server's own slots take the first jobs. With no machine at
   all, another alarm acts after one such minute. And one adds a machine when the
   processors of the group were 65% busy for two minutes: heavy jobs fill them while
-  slots are still free.
+  slots are still free. When one machine alone was 85% busy for three minutes, one adds
+  a machine too, but only to a group at its minimum.
 * **Fewer.** Jobs are spread over all machines, so none is idle for long. Each machine
   asks the server every minute whether the others could do all the work with a quarter
   of their slots to spare, and of their processors, judged by its own load. After 15
@@ -38,7 +41,8 @@ itself once its jobs are done, or stays if jobs wait. Workers that stay for late
 (`../../../design/daemons.md`) end with their job too, if their image was built with a
 `caos` that knows the signal; older ones keep the machine until something else ends them.
 
-The coglet group keeps the average CPU near 50%. Its machines share 8 fixed runtimes out
+The coglet group keeps the average CPU near 50% and the memory of its fullest machine near
+70%, whichever needs more machines. Its machines share 8 fixed runtimes out
 among them, so the coglets stay with their runtime while machines come and go
 (`../../coglet-runner/configuration.nix`). It may have as many machines as
 `coglet_runner_max` says; 0, the default, means none.

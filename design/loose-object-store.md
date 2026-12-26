@@ -178,7 +178,12 @@ EBS's acknowledged writes, so a disk that loses its own cache is out of scope.
   Every git and gix reader handles it. The object id hashes the
   uncompressed bytes, so the level never changes an id, and objects written
   at other levels (git's, or level 0 by an earlier draft) sit beside them.
-- **Never packed.** `objects/pack` stays empty. Nothing deletes or rewrites an
+- **Packed on the fork's own host only** (`prod/caosd-fork/pack.sh`): every hour,
+  objects that have been files for an hour go into one more pack if they are many, and a run later
+  the files go. Packs are only ever added, never rewritten or removed, so no reader
+  sees one move, and a `.keep` keeps `caosd up` from exploding them. Agents' tool
+  calls leave dozens of small objects each, a block and an inode apiece.
+- **Never packed otherwise.** `objects/pack` stays empty. Nothing deletes or rewrites an
   object except a future collector, by unlink.
 - **Volume**: prod's `/data` as it is: ext4, `data=ordered`, no
   `fast_commit`, 1 TiB gp3 at 4,000 IOPS. No host configuration changes.

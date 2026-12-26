@@ -31,11 +31,12 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::cancel::{cancelled_state, same_call, Call, CallName, CancelOutcome, Outsider};
 use crate::histogram::ByProbe;
 use crate::storage::{fetch_blob, fetch_object, fetch_tree, store_git_blob, store_git_tree};
 use crate::{Config, HttpError};
@@ -837,7 +838,7 @@ fn run_prepared_request(
     let WorkRequest {
         arg_tree,
         stack,
-        secrets: _,
+        secrets,
         asker: _,
     } = *request;
     // Unpack the ArgTree's reserved worker `base` (an embedded tree for a git
@@ -869,6 +870,7 @@ fn run_prepared_request(
     serve_request(
         arg_tree,
         stack,
+        secrets.call(),
         || match cache_get(&config.redis_addr, key) {
             Ok(Some(result)) => {
                 eprintln!("cache hit: arg_tree={arg_tree} -> {result}");
@@ -904,13 +906,14 @@ fn run_prepared_request(
 fn serve_request(
     arg_tree: &str,
     stack: &[String],
+    call: Option<&Arc<Call>>,
     lookup: impl FnOnce() -> Result<Option<String>, String>,
     reread: impl FnOnce() -> Result<Option<String>, String>,
     execute: impl FnOnce() -> Result<String, (u16, String)>,
     publish: impl FnOnce(&str) -> Result<(), HttpError>,
 ) -> Result<(String, Origin), (u16, String)> {
     if let Ok(Some(result)) = lookup() {
-        return complete_cache_hit(arg_tree, stack, result, publish)
+        return complete_cache_hit(arg_tree, stack, call, result, publish)
             .map(|result| (result, Origin::CacheHit));
     }
 
@@ -943,7 +946,7 @@ fn serve_request(
     // errors cleanly. An owner guard clears and broadcasts if its thread
     // unwinds; a waiter never promotes itself merely because a valid run is
     // slow, since duplicate execution may repeat external side effects.
-    let (outcome, owner, origin) = match claim_flight_after_miss(arg_tree, stack, reread) {
+    let (outcome, owner, origin) = match claim_flight_after_miss(arg_tree, stack, call, reread) {
         FlightDisposition::Run(owner) => (execute(), owner, Origin::Executed),
         FlightDisposition::Complete {
             outcome,
@@ -1071,6 +1074,7 @@ fn run_dispatch_inner(
                 reader_digests: secrets.reader_digests().to_vec(),
                 clients: secrets.clients().to_vec(),
                 admission: secrets.admission(),
+                call: secrets.call().cloned(),
             },
             |sub_request| start_sub_run(config, sub_request, &child_stack, secrets),
             |note| match note {
@@ -1175,6 +1179,8 @@ struct FlightEntry {
     /// At least one participant is a top-level HTTP run and therefore needs
     /// the result pinned before the flight completes.
     publish_result: bool,
+    /// The started call whose work it is (`mod cancel`).
+    call: Option<Arc<Call>>,
 }
 
 /// In-flight runs: ArgTree hash → the flight's waiters and publication need.
@@ -1238,6 +1244,9 @@ enum Flight {
     /// Someone is: park here for their outcome. The guard unregisters the
     /// waits-for edge when the wait ends (either way).
     Waiter(mpsc::Receiver<Outcome>, ParkGuard),
+    /// Someone is, for another call that was cancelled: its end is to be waited
+    /// for, but its outcome is not this request's.
+    Cancelled(mpsc::Receiver<Outcome>, ParkGuard),
     /// Someone is, but parking would deadlock: run independently.
     Unsafe,
 }
@@ -1265,10 +1274,11 @@ enum FlightDisposition {
 fn claim_flight_after_miss(
     arg_tree: &str,
     stack: &[String],
+    call: Option<&Arc<Call>>,
     reread_cache: impl FnOnce() -> Result<Option<String>, String>,
 ) -> FlightDisposition {
-    match join_flight(arg_tree, stack) {
-        Flight::Owner(owner) => match reread_cache() {
+    match join_live_flight(arg_tree, stack, call) {
+        LiveFlight::Owner(owner) => match reread_cache() {
             Ok(Some(result)) => {
                 eprintln!("cache hit after single-flight claim: arg_tree={arg_tree} -> {result}");
                 let outcome = Ok(result);
@@ -1286,7 +1296,7 @@ fn claim_flight_after_miss(
                 FlightDisposition::Run(Some(owner))
             }
         },
-        Flight::Unsafe => match reread_cache() {
+        LiveFlight::Unsafe => match reread_cache() {
             Ok(Some(result)) => {
                 eprintln!("cache hit before cycle-breaking run: arg_tree={arg_tree} -> {result}");
                 FlightDisposition::Complete {
@@ -1308,7 +1318,7 @@ fn claim_flight_after_miss(
                 FlightDisposition::Run(None)
             }
         },
-        Flight::Waiter(rx, guard) => {
+        LiveFlight::Waiter(rx, guard) => {
             let outcome = wait_for_flight(arg_tree, rx, guard);
             FlightDisposition::Complete {
                 outcome,
@@ -1328,16 +1338,17 @@ fn claim_flight_after_miss(
 fn complete_cache_hit(
     arg_tree: &str,
     stack: &[String],
+    call: Option<&Arc<Call>>,
     result: String,
     publish: impl FnOnce(&str) -> Result<(), HttpError>,
 ) -> Outcome {
     if !stack.is_empty() {
         return Ok(result);
     }
-    match join_flight(arg_tree, stack) {
-        Flight::Owner(owner) => owner.finish_with(Ok(result), publish),
-        Flight::Waiter(rx, guard) => wait_for_flight(arg_tree, rx, guard),
-        Flight::Unsafe => Err((
+    match join_live_flight(arg_tree, stack, call) {
+        LiveFlight::Owner(owner) => owner.finish_with(Ok(result), publish),
+        LiveFlight::Waiter(rx, guard) => wait_for_flight(arg_tree, rx, guard),
+        LiveFlight::Unsafe => Err((
             500,
             format!("top-level cache hit for {arg_tree} could not join its result flight"),
         )),
@@ -1420,6 +1431,8 @@ impl Drop for FlightOwner {
 /// Removes this waiter's waits-for edge on drop.
 struct ParkGuard {
     id: u64,
+    /// Keeps the call it waits for from being cancelled, if that is another's.
+    _outsider: Option<Outsider>,
 }
 
 impl Drop for ParkGuard {
@@ -1431,7 +1444,29 @@ impl Drop for ParkGuard {
     }
 }
 
-fn join_flight(arg_tree: &str, stack: &[String]) -> Flight {
+/// [`Flight`] without one of a cancelled call.
+enum LiveFlight {
+    Owner(FlightOwner),
+    Waiter(mpsc::Receiver<Outcome>, ParkGuard),
+    Unsafe,
+}
+
+/// [`join_flight`], after any run that a cancelled call leaves behind.
+fn join_live_flight(arg_tree: &str, stack: &[String], call: Option<&Arc<Call>>) -> LiveFlight {
+    loop {
+        match join_flight(arg_tree, stack, call) {
+            Flight::Owner(owner) => return LiveFlight::Owner(owner),
+            Flight::Waiter(rx, guard) => return LiveFlight::Waiter(rx, guard),
+            Flight::Unsafe => return LiveFlight::Unsafe,
+            Flight::Cancelled(rx, guard) => {
+                let _ = rx.recv();
+                drop(guard);
+            }
+        }
+    }
+}
+
+fn join_flight(arg_tree: &str, stack: &[String], call: Option<&Arc<Call>>) -> Flight {
     let mut table = flights().lock().expect("flights lock");
     match table.get_mut(arg_tree) {
         Some(flight) => {
@@ -1441,6 +1476,14 @@ fn join_flight(arg_tree: &str, stack: &[String]) -> Flight {
             if park_would_deadlock(arg_tree, stack) {
                 return Flight::Unsafe;
             }
+            let (outsider, cancelled) = match &flight.call {
+                Some(owner) if !same_call(Some(owner), call) => {
+                    let outsider = owner.outsider();
+                    let cancelled = outsider.is_none();
+                    (outsider, cancelled)
+                }
+                Some(_) | None => (None, false),
+            };
             let (tx, rx) = mpsc::channel();
             let id = {
                 let mut parked = parked().lock().expect("parked lock");
@@ -1463,7 +1506,15 @@ fn join_flight(arg_tree: &str, stack: &[String]) -> Flight {
             if stack.is_empty() {
                 flight.publish_result = true;
             }
-            Flight::Waiter(rx, ParkGuard { id })
+            let guard = ParkGuard {
+                id,
+                _outsider: outsider,
+            };
+            if cancelled {
+                Flight::Cancelled(rx, guard)
+            } else {
+                Flight::Waiter(rx, guard)
+            }
         }
         None => {
             table.insert(
@@ -1471,6 +1522,7 @@ fn join_flight(arg_tree: &str, stack: &[String]) -> Flight {
                 FlightEntry {
                     waiters: Vec::new(),
                     publish_result: stack.is_empty(),
+                    call: call.cloned(),
                 },
             );
             Flight::Owner(FlightOwner {
@@ -3831,7 +3883,7 @@ pub(crate) fn eval_expression_endpoint(
     params: &str,
     secrets: &crate::secrets::Context,
 ) -> Result<Vec<u8>, HttpError> {
-    let ticket = begin_expression(config, verb, params, secrets)?;
+    let ticket = begin_expression(config, verb, params, secrets, None)?;
     wait_ticket(config, &ticket)
 }
 
@@ -3887,9 +3939,9 @@ pub(crate) fn wait_ticket(config: &Config, ticket: &str) -> Result<Vec<u8>, Http
 /// a lease in redis ([`hold_lease`]): a pending ticket is dead only when its
 /// owner is not this process and redis answers that it holds no lease
 /// ([`Peer::Gone`]).
-fn live_tickets() -> &'static Mutex<HashSet<String>> {
-    static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    LIVE.get_or_init(|| Mutex::new(HashSet::new()))
+fn live_tickets() -> &'static Mutex<HashMap<String, Arc<Call>>> {
+    static LIVE: OnceLock<Mutex<HashMap<String, Arc<Call>>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// This server process's name as a ticket owner: random, so a restarted server
@@ -4002,6 +4054,7 @@ fn ticket_key(config: &Config, ticket: &str) -> String {
 struct TicketGuard {
     config: std::sync::Arc<Config>,
     ticket: String,
+    call: Arc<Call>,
     outcome: Option<String>,
 }
 
@@ -4018,12 +4071,148 @@ impl Drop for TicketGuard {
             .outcome
             .take()
             .unwrap_or_else(|| "failed 500 the evaluation panicked".to_string());
-        let key = ticket_key(&self.config, &self.ticket);
-        if let Err(e) = cache_set(&self.config.redis_addr, &key, &state) {
+        let recorded = if self.call.end() {
+            record_cancelled(&self.config, &self.ticket, &self.call)
+        } else {
+            let key = ticket_key(&self.config, &self.ticket);
+            cache_set(&self.config.redis_addr, &key, &state)
+        };
+        if let Err(e) = recorded {
             eprintln!("ticket {}: cannot record {state:?}: {e}", self.ticket);
         }
-        live_tickets().lock().unwrap().remove(&self.ticket);
+        let mut live = live_tickets().lock().unwrap();
+        if same_call(live.get(&self.ticket), Some(&self.call)) {
+            live.remove(&self.ticket);
+        }
     }
+}
+
+/// How long a cancelled ticket can be read as that, unless it is started anew.
+const CANCELLED_TICKET_SECS: u64 = 24 * 60 * 60;
+
+/// How long a repeat of a cancelled call's start is refused. A ticket is named
+/// by its content, so the same caller may want the same call again later: this
+/// is as long as a request that was sent before the cancel can still arrive.
+const REPEAT_REFUSED: Duration = Duration::from_secs(5 * 60);
+
+/// Cancelled calls by ticket, each with the time of its end.
+type CancelledCalls = HashMap<String, (Arc<Call>, Instant)>;
+
+/// Those of the last [`REPEAT_REFUSED`]. Its lock is taken inside the
+/// [`live_tickets`] lock.
+fn cancelled_calls() -> &'static Mutex<CancelledCalls> {
+    static CANCELLED: OnceLock<Mutex<CancelledCalls>> = OnceLock::new();
+    CANCELLED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Whether a start of `ticket` is a cancelled call's own, sent again.
+fn repeats_cancelled(ticket: &str, clients: &[String], name: Option<&CallName>) -> bool {
+    let cancelled = cancelled_calls().lock().unwrap();
+    cancelled.get(ticket).is_some_and(|(call, since)| {
+        since.elapsed() < REPEAT_REFUSED && call.is_repeated_by(clients, name)
+    })
+}
+
+/// Record that `call` was cancelled, unless its ticket has been started anew.
+fn record_cancelled(config: &Config, ticket: &str, call: &Arc<Call>) -> Result<(), String> {
+    // Held across the write, so that a new start's `pending` is not replaced.
+    let live = live_tickets().lock().unwrap();
+    if !same_call(live.get(ticket), Some(call)) {
+        return Ok(());
+    }
+    {
+        let mut cancelled = cancelled_calls().lock().unwrap();
+        cancelled.retain(|_, (_, since)| since.elapsed() < REPEAT_REFUSED);
+        cancelled.insert(ticket.to_string(), (Arc::clone(call), Instant::now()));
+    }
+    cache_set_ex(
+        &config.redis_addr,
+        &ticket_key(config, ticket),
+        &cancelled_state(),
+        CANCELLED_TICKET_SECS,
+    )
+}
+
+/// `POST /cancel/<ticket>` — end a call for the caller that started it, and
+/// answer with the [`CancelOutcome`]'s word.
+pub(crate) fn cancel_ticket(
+    config: &Config,
+    ticket: &str,
+    secrets: &crate::secrets::Context,
+) -> Result<Vec<u8>, HttpError> {
+    check_ticket(ticket)?;
+    // Its own statement, so the lock is not held across what follows.
+    let call = live_tickets().lock().unwrap().get(ticket).cloned();
+    let outcome = match call {
+        Some(call) => {
+            let outcome = crate::runner::cancel(&call, secrets.clients());
+            if outcome == CancelOutcome::Cancelled {
+                answer_cancelled(config, ticket, &call)?;
+            }
+            outcome
+        }
+        None => ticket_not_here(config, ticket)?,
+    };
+    Ok(format!("{}\n", outcome.word()).into_bytes())
+}
+
+/// Let whoever waits for a cancelled ticket read that now. Its thread may be
+/// waiting for another call's run, and records the same when it ends.
+fn answer_cancelled(config: &Config, ticket: &str, call: &Arc<Call>) -> Result<(), HttpError> {
+    record_cancelled(config, ticket, call)
+        .map_err(|e| HttpError::new(500, format!("cannot record ticket {ticket}: {e}")))
+}
+
+/// [`cancel_ticket`] for the running call of this name, which only its harness's
+/// keys can cancel. It is `Unknown` once it is over.
+pub(crate) fn cancel_named(
+    config: &Config,
+    name: &CallName,
+    secrets: &crate::secrets::Context,
+) -> Result<CancelOutcome, HttpError> {
+    let named: Vec<(String, Arc<Call>)> = live_tickets()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, call)| call.is_named(name))
+        .map(|(ticket, call)| (ticket.clone(), Arc::clone(call)))
+        .collect();
+    // Another key may use the same name; its call says nothing about ours.
+    let mut answer = CancelOutcome::Unknown;
+    for (ticket, call) in named {
+        match crate::runner::cancel(&call, secrets.clients()) {
+            CancelOutcome::NotYours if answer != CancelOutcome::Unknown => {}
+            CancelOutcome::Cancelled => {
+                answer_cancelled(config, &ticket, &call)?;
+                answer = CancelOutcome::Cancelled;
+            }
+            other => answer = other,
+        }
+    }
+    Ok(answer)
+}
+
+/// What there is to say of a ticket that this process is not running.
+fn ticket_not_here(config: &Config, ticket: &str) -> Result<CancelOutcome, HttpError> {
+    let state = cache_get(&config.redis_addr, &ticket_key(config, ticket))
+        .map_err(|e| HttpError::new(500, format!("cannot read ticket {ticket}: {e}")))?;
+    let Some(state) = state else {
+        return Ok(CancelOutcome::Unknown);
+    };
+    Ok(match pending_owner(&state) {
+        Some(owner) => match peer_of(config, owner) {
+            Peer::Alive | Peer::Unknown => CancelOutcome::Elsewhere,
+            Peer::Gone => CancelOutcome::Ended,
+        },
+        None => CancelOutcome::Ended,
+    })
+}
+
+fn check_ticket(ticket: &str) -> Result<(), HttpError> {
+    if ticket.len() != 40 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HttpError::new(400, format!("invalid ticket: {ticket:?}")));
+    }
+    Ok(())
 }
 
 /// `POST /start/<verb>` — begin an evaluation and return its ticket at once.
@@ -4037,8 +4226,19 @@ pub(crate) fn start_expression(
     params: &str,
     secrets: &crate::secrets::Context,
 ) -> Result<Vec<u8>, HttpError> {
-    let ticket = begin_expression(config, verb, params, secrets)?;
+    let ticket = begin_expression(config, verb, params, secrets, None)?;
     Ok(format!("{ticket}\n").into_bytes())
+}
+
+/// Start the `run` line that a tool call over MCP comes to, and return its
+/// ticket. `name` is the call's, where the harness gave it one.
+pub(crate) fn start_call(
+    config: &Arc<Config>,
+    params: &str,
+    secrets: &crate::secrets::Context,
+    name: Option<CallName>,
+) -> Result<String, HttpError> {
+    begin_expression(config, "run", params, secrets, name)
 }
 
 /// Start the line `verb` and `params` state, and return its ticket.
@@ -4047,14 +4247,20 @@ fn begin_expression(
     verb: &str,
     params: &str,
     secrets: &crate::secrets::Context,
+    name: Option<CallName>,
 ) -> Result<String, HttpError> {
+    crate::drain::check(&config.git_dir)?;
     let expression = parse_expression(verb, params)?;
     let ticket = ticket_of(config, &expression, secrets)?;
-    let secrets = secrets.clone();
     let label = trace_label(verb, expression.args.iter().map(String::as_str));
-    start_work(config, &ticket, label, move |config, ticket| {
-        eval_expression(config, &expression, ticket, &secrets)
-    })?;
+    start_work(
+        config,
+        &ticket,
+        label,
+        secrets,
+        name,
+        move |config, ticket, secrets| eval_expression(config, &expression, ticket, secrets),
+    )?;
     Ok(ticket)
 }
 
@@ -4071,7 +4277,7 @@ pub(crate) fn start_bundle(
 ) -> Result<Vec<u8>, HttpError> {
     let json = parse_bundle_body(body)?;
     let ticket = bundle_ticket(config, &json, secrets)?;
-    let (secrets, token) = (secrets.clone(), token.map(str::to_string));
+    let token = token.map(str::to_string);
     // A locator is mostly its URL and a 40-character rev, which fill a label
     // before it reaches the one part that says what runs: the `dir=`.
     let base = json["base"]["value"].as_str().unwrap_or_default();
@@ -4098,21 +4304,28 @@ pub(crate) fn start_bundle(
                 .filter_map(serde_json::Value::as_str),
         ),
     };
-    start_work(config, &ticket, label, move |config, ticket| {
-        let (arg_tree, _granted) =
-            form_bundle(config, &json, &secrets, token.as_deref(), Some(ticket))?;
-        crate::status::child(config, ticket, "request", "request", &arg_tree);
-        // A ticket's run is top-level, whichever way it was started.
-        run_work_request(
-            config,
-            &WorkRequest {
-                arg_tree: &arg_tree,
-                stack: &[],
-                secrets: &secrets,
-                asker: Asker::Client,
-            },
-        )
-    })?;
+    start_work(
+        config,
+        &ticket,
+        label,
+        secrets,
+        None,
+        move |config, ticket, secrets| {
+            let (arg_tree, _granted) =
+                form_bundle(config, &json, secrets, token.as_deref(), Some(ticket))?;
+            crate::status::child(config, ticket, "request", "request", &arg_tree);
+            // A ticket's run is top-level, whichever way it was started.
+            run_work_request(
+                config,
+                &WorkRequest {
+                    arg_tree: &arg_tree,
+                    stack: &[],
+                    secrets,
+                    asker: Asker::Client,
+                },
+            )
+        },
+    )?;
     Ok(format!("{ticket}\n").into_bytes())
 }
 
@@ -4201,7 +4414,8 @@ pub(crate) const EVAL_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// trace that it was requested, started and ended. Starting what is already
 /// running joins it, and what has succeeded is already answered; a FAILED one
 /// is started afresh, because a failure is not an answer (the same rule the
-/// result cache keeps).
+/// result cache keeps). So is a cancelled one, but not by a late repeat of the
+/// start that was cancelled.
 ///
 /// The trace events are what let `watch` and `status` take a ticket: the ticket
 /// is a node like any other, and whatever `work` dispatches or evaluates is
@@ -4210,14 +4424,30 @@ fn start_work(
     config: &std::sync::Arc<Config>,
     ticket: &str,
     label: String,
-    work: impl FnOnce(&std::sync::Arc<Config>, &str) -> Result<String, HttpError> + Send + 'static,
+    secrets: &crate::secrets::Context,
+    name: Option<CallName>,
+    work: impl FnOnce(&Arc<Config>, &str, &crate::secrets::Context) -> Result<String, HttpError>
+        + Send
+        + 'static,
 ) -> Result<(), HttpError> {
     let key = ticket_key(config, ticket);
+    let call = Call::new(secrets.clients(), name.clone());
+    let secrets = secrets.clone().of_call(Arc::clone(&call));
     {
         // Held across the read so two arrivals cannot both start it.
         let mut live = live_tickets().lock().unwrap();
-        if live.contains(ticket) {
+        // A late repeat must not bring back what its caller wanted over.
+        if repeats_cancelled(ticket, secrets.clients(), name.as_ref()) {
             return Ok(());
+        }
+        // A cancelled call still ending is not for a new one to join: the new
+        // one takes its ticket, and waits for its runs (`join_live_flight`).
+        if let Some(running) = live.get(ticket) {
+            let repeat = running.is_repeated_by(secrets.clients(), name.as_ref());
+            if repeat || !running.is_cancelled() {
+                running.started_again(secrets.clients(), name.as_ref());
+                return Ok(());
+            }
         }
         if let Some(state) = cache_get_logged(&config.redis_addr, &key) {
             if state.starts_with("ok ") {
@@ -4244,11 +4474,12 @@ fn start_work(
             &format!("pending {}", server_instance()),
         )
         .map_err(|e| HttpError::new(500, format!("cannot record ticket {ticket}: {e}")))?;
-        live.insert(ticket.to_string());
+        live.insert(ticket.to_string(), Arc::clone(&call));
     }
     let guard = TicketGuard {
         config: std::sync::Arc::clone(config),
         ticket: ticket.to_string(),
+        call,
         outcome: None,
     };
     let spawned = crate::threads::run(move || {
@@ -4263,7 +4494,7 @@ fn start_work(
                 &guard.ticket,
             );
         }
-        let outcome = work(&guard.config, &guard.ticket);
+        let outcome = work(&guard.config, &guard.ticket, &secrets);
         crate::status::ended(&guard.config, &guard.ticket, outcome.is_ok());
         guard.finish(match outcome {
             Ok(result) => format!("ok {result}"),
@@ -4285,9 +4516,7 @@ fn start_work(
 /// `failed <status> <message>`. It only reads: asking never dispatches work,
 /// which is what lets a caller poll without risk of re-running a failure.
 pub(crate) fn expression_result(config: &Config, ticket: &str) -> Result<Vec<u8>, HttpError> {
-    if ticket.len() != 40 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(HttpError::new(400, format!("invalid ticket: {ticket:?}")));
-    }
+    check_ticket(ticket)?;
     let read = || {
         cache_get(&config.redis_addr, &ticket_key(config, ticket))
             .map_err(|e| HttpError::new(500, format!("cannot read ticket {ticket}: {e}")))?
@@ -4299,7 +4528,7 @@ pub(crate) fn expression_result(config: &Config, ticket: &str) -> Result<Vec<u8>
         None => state,
         Some(owner) => {
             // Its own statement, so the lock is not held across the lease read.
-            let here = live_tickets().lock().unwrap().contains(ticket);
+            let here = live_tickets().lock().unwrap().contains_key(ticket);
             // `pending` when the lease cannot be read: every caller asks again
             // on it, while some end on an error.
             let running = here
@@ -4414,7 +4643,7 @@ mod single_flight_tests {
     fn top_level_cache_hit_waits_for_an_existing_flights_outcome() {
         let request = "0".repeat(40);
         let ancestor = "b".repeat(40);
-        let owner = match join_flight(&request, std::slice::from_ref(&ancestor)) {
+        let owner = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
             _ => panic!("first arrival was not the owner"),
         };
@@ -4425,7 +4654,7 @@ mod single_flight_tests {
         let stale_cache = format!("tree {}", "c".repeat(40));
         let request_for_hit = request.clone();
         let cache_hit = std::thread::spawn(move || {
-            complete_cache_hit(&request_for_hit, &[], stale_cache, |_| {
+            complete_cache_hit(&request_for_hit, &[], None, stale_cache, |_| {
                 panic!("cache-hit waiter attempted to publish")
             })
         });
@@ -4459,11 +4688,11 @@ mod single_flight_tests {
     #[test]
     fn waiter_receives_the_owners_outcome() {
         let request = "d".repeat(40);
-        let owner = match join_flight(&request, &[]) {
+        let owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
             _ => panic!("first arrival was not the owner"),
         };
-        let (rx, guard) = match join_flight(&request, &[]) {
+        let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
             _ => panic!("second arrival did not wait"),
         };
@@ -4479,11 +4708,11 @@ mod single_flight_tests {
         let ancestor = "4".repeat(40);
         // Promise resolution may be the executor even though an external run
         // joins later and is the participant that requires durable publication.
-        let owner = match join_flight(&request, std::slice::from_ref(&ancestor)) {
+        let owner = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
             _ => panic!("first arrival was not the owner"),
         };
-        let (rx, guard) = match join_flight(&request, &[]) {
+        let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
             _ => panic!("second arrival did not wait"),
         };
@@ -4495,7 +4724,7 @@ mod single_flight_tests {
         let caught_failure = format!("tree {}", "6".repeat(40));
         let mut published = None;
         let outcome = owner.finish_with(Ok(caught_failure.clone()), |result| {
-            let (late_rx, late_guard) = match join_flight(&request, &[]) {
+            let (late_rx, late_guard) = match join_flight(&request, &[], None) {
                 Flight::Waiter(rx, guard) => (rx, guard),
                 _ => panic!("flight was released before result publication"),
             };
@@ -4514,7 +4743,7 @@ mod single_flight_tests {
 
         // Only after publication completes may the retry become owner and
         // replace that result with its successful outcome.
-        let successor = match join_flight(&request, &[]) {
+        let successor = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
             _ => panic!("published flight did not admit a successor"),
         };
@@ -4531,11 +4760,11 @@ mod single_flight_tests {
     fn publication_failure_is_broadcast_before_a_retry_can_own() {
         let request = "3".repeat(40);
         let ancestor = "2".repeat(40);
-        let owner = match join_flight(&request, std::slice::from_ref(&ancestor)) {
+        let owner = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
             _ => panic!("first arrival was not the owner"),
         };
-        let (rx, guard) = match join_flight(&request, &[]) {
+        let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
             _ => panic!("external arrival did not wait"),
         };
@@ -4547,7 +4776,7 @@ mod single_flight_tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), outcome);
         drop(guard);
 
-        let replacement = match join_flight(&request, std::slice::from_ref(&ancestor)) {
+        let replacement = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
             _ => panic!("publication failure did not release the flight"),
         };
@@ -4557,7 +4786,7 @@ mod single_flight_tests {
     #[test]
     fn a_stale_cache_miss_rereads_after_becoming_owner() {
         let request = "9".repeat(40);
-        let first_owner = match join_flight(&request, &[]) {
+        let first_owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
             _ => panic!("first arrival was not the owner"),
         };
@@ -4571,10 +4800,10 @@ mod single_flight_tests {
         first_owner.finish(&Ok(cached_result.clone()));
 
         let mut reread_saw_new_owner = false;
-        let disposition = claim_flight_after_miss(&request, &[], || {
+        let disposition = claim_flight_after_miss(&request, &[], None, || {
             // The re-read happens only after this stale arrival has claimed a
             // new flight, so another arrival must observe it as a waiter.
-            match join_flight(&request, &[]) {
+            match join_flight(&request, &[], None) {
                 Flight::Waiter(rx, guard) => {
                     reread_saw_new_owner = true;
                     drop(rx);
@@ -4604,7 +4833,7 @@ mod single_flight_tests {
             }
         }
 
-        let replacement = match join_flight(&request, &[]) {
+        let replacement = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
             _ => panic!("cache-filled flight was not released"),
         };
@@ -4614,11 +4843,11 @@ mod single_flight_tests {
     #[test]
     fn losing_an_owner_wakes_waiters_and_allows_a_new_owner() {
         let request = "e".repeat(40);
-        let owner = match join_flight(&request, &[]) {
+        let owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
             _ => panic!("first arrival was not the owner"),
         };
-        let (rx, guard) = match join_flight(&request, &[]) {
+        let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
             _ => panic!("second arrival did not wait"),
         };
@@ -4631,22 +4860,64 @@ mod single_flight_tests {
         assert!(error.1.contains("owner"), "{}", error.1);
         drop(guard);
 
-        let replacement = match join_flight(&request, &[]) {
+        let replacement = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
             _ => panic!("proven owner loss did not release the flight"),
         };
         drop(replacement);
     }
 
+    /// Another call's waiter keeps a call from being cancelled. Once it is
+    /// cancelled, a newcomer does not get its failure: it waits for the run to
+    /// end, and then runs the request itself.
+    #[test]
+    fn a_cancelled_calls_flight_is_not_shared() {
+        let request = "cancelled-calls-flight".to_string();
+        let keys = ["key".to_string()];
+        let (ours, theirs) = (Call::new(&keys, None), Call::new(&keys, None));
+        let owner = match join_flight(&request, &[], Some(&ours)) {
+            Flight::Owner(owner) => owner,
+            _ => panic!("the first request must own its flight"),
+        };
+        // A second branch of the same call is no other caller.
+        let own = join_flight(&request, &[], Some(&ours));
+        assert!(matches!(own, Flight::Waiter(..)));
+        for other in [Some(&theirs), None] {
+            let other = join_flight(&request, &[], other);
+            assert!(matches!(other, Flight::Waiter(..)));
+            assert_eq!(ours.cancel(&keys, None), CancelOutcome::Shared);
+        }
+        assert_eq!(ours.cancel(&keys, None), CancelOutcome::Cancelled);
+
+        let newcomer = {
+            let request = request.clone();
+            std::thread::spawn(move || {
+                match claim_flight_after_miss(&request, &[], Some(&theirs), || Ok(None)) {
+                    FlightDisposition::Run(Some(owner)) => owner.finish(&Ok("own".to_string())),
+                    _ => panic!("the newcomer must run the request itself"),
+                }
+            })
+        };
+        // Three have joined above; the fourth is the newcomer.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while flights().lock().unwrap()[&request].waiters.len() < 4 {
+            assert!(std::time::Instant::now() < deadline, "nobody waits");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!newcomer.is_finished());
+        owner.finish(&Err((499, "cancelled".to_string())));
+        newcomer.join().unwrap();
+    }
+
     #[test]
     fn completed_flight_removes_wait_edges_before_waiters_wake() {
         let request = "f".repeat(40);
         let ancestor = "1".repeat(40);
-        let owner = match join_flight(&request, &[]) {
+        let owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
             _ => panic!("first arrival was not the owner"),
         };
-        let (rx, guard) = match join_flight(&request, std::slice::from_ref(&ancestor)) {
+        let (rx, guard) = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Waiter(rx, guard) => (rx, guard),
             _ => panic!("second arrival did not wait"),
         };
@@ -4672,26 +4943,27 @@ mod single_flight_tests {
     fn old_waiter_guard_cannot_remove_a_new_flights_edge() {
         let request = "a".repeat(40);
         let ancestor = "2".repeat(40);
-        let first_owner = match join_flight(&request, &[]) {
+        let first_owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
             _ => panic!("first arrival was not the owner"),
         };
-        let (first_rx, first_guard) = match join_flight(&request, std::slice::from_ref(&ancestor)) {
-            Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("second arrival did not wait"),
-        };
+        let (first_rx, first_guard) =
+            match join_flight(&request, std::slice::from_ref(&ancestor), None) {
+                Flight::Waiter(rx, guard) => (rx, guard),
+                _ => panic!("second arrival did not wait"),
+            };
         let first_outcome = Ok(format!("blob {}", "c".repeat(40)));
         first_owner.finish(&first_outcome);
 
-        let second_owner = match join_flight(&request, &[]) {
+        let second_owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
             _ => panic!("completed flight did not admit a new owner"),
         };
-        let (second_rx, second_guard) = match join_flight(&request, std::slice::from_ref(&ancestor))
-        {
-            Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("new flight's second arrival did not wait"),
-        };
+        let (second_rx, second_guard) =
+            match join_flight(&request, std::slice::from_ref(&ancestor), None) {
+                Flight::Waiter(rx, guard) => (rx, guard),
+                _ => panic!("new flight's second arrival did not wait"),
+            };
         assert!(park_would_deadlock(
             &ancestor,
             std::slice::from_ref(&request)
@@ -4963,6 +5235,7 @@ mod receipt_tests {
             serve_request(
                 arg_tree,
                 &[],
+                None,
                 get,
                 get,
                 || {

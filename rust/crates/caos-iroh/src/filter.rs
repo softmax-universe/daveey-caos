@@ -569,6 +569,7 @@ mod tests {
             ("POST", "/start/x"),
             ("GET", "/wait/x"),
             ("GET", "/result/x"),
+            ("POST", "/cancel/x"),
             ("POST", "/submit"),
             ("GET", "/version"),
             ("GET", "/resolve-image"),

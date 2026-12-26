@@ -32,6 +32,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
+use crate::cancel::{cancelled_error, same_call, Call, CancelOutcome};
 use crate::histogram::ByProbe;
 use crate::HttpError;
 
@@ -368,6 +369,8 @@ enum Outcome {
     Done(String),
     /// The runner reported failure.
     Failed(String),
+    /// The caller of the job's call cancelled it (`mod cancel`).
+    Cancelled,
 }
 
 /// Messages delivered to the compute thread that owns an in-flight job. A
@@ -412,9 +415,13 @@ pub(crate) enum Note {
 
 /// A hanging `POST /runner/poll`, parked until matched, kicked, or expired.
 struct ParkedPoll {
-    /// Monotone arrival id — ties between equally specific polls go to the
-    /// largest (LIFO: concentrate work on a hot runner, let the tail idle out).
+    /// Monotone arrival id: the last word between equally specific polls goes to
+    /// the largest (LIFO: concentrate work on a hot runner, let the tail idle out).
     id: u64,
+    /// The machine that asks, if its runner says how loaded it is. Between
+    /// equally specific polls the one with the most free processors wins
+    /// ([`free_processors`]).
+    machine: Option<Machine>,
     required: ArgTree,
     /// The required sets of the runner's ancestors (outermost first). A pending
     /// job nothing matches kicks the deepest poll whose lineage could serve it.
@@ -426,6 +433,54 @@ struct ParkedPoll {
     /// Set on the poll of a key's OWNER: the tenure it polls on behalf of. Such
     /// a poll is answered only from that owner's queue.
     tenure: Option<String>,
+}
+
+/// What a poll says about the machine it comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Machine {
+    /// The same for every runner on the machine.
+    id: String,
+    /// Processors that nothing used in the seconds before the poll, in thousandths.
+    free_millicpus: i64,
+}
+
+/// The `machine` of a poll's body; absent from a runner that cannot tell.
+fn poll_machine(v: &serde_json::Value) -> Result<Option<Machine>, HttpError> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let bad = || HttpError::new(400, "machine must be {id, free_millicpus}");
+    let free = v["free_millicpus"].as_u64().ok_or_else(bad)?;
+    Ok(Some(Machine {
+        id: v["id"].as_str().ok_or_else(bad)?.to_string(),
+        free_millicpus: i64::try_from(free).map_err(|_| bad())?,
+    }))
+}
+
+/// For this long a job is not in its machine's own numbers yet, or not in full.
+const JOB_SETTLES: Duration = Duration::from_secs(20);
+
+/// What such a job is taken to use, in thousandths of a processor, so that jobs
+/// that arrive together do not all go to the machine that was free a moment ago.
+const NEW_JOB_MILLICPUS: i64 = 2000;
+
+/// How many processors the machine of `poll` has free, in thousandths, less what
+/// the jobs it was just given will use. A machine that says nothing counts as
+/// having none free, so it gets a job before one that is overloaded.
+fn free_processors(st: &State, poll: &ParkedPoll, now: Instant) -> i64 {
+    let Some(machine) = &poll.machine else {
+        return 0;
+    };
+    let new_jobs = st
+        .jobs
+        .values()
+        .filter(|job| {
+            matches!(job.phase, Phase::Inflight)
+                && job.machine.as_ref() == Some(&machine.id)
+                && now.saturating_duration_since(job.since) < JOB_SETTLES
+        })
+        .count();
+    machine.free_millicpus - NEW_JOB_MILLICPUS * new_jobs as i64
 }
 
 /// A dispatched job's lifecycle phase.
@@ -499,6 +554,10 @@ struct Job {
     /// slowly (SIGTERM, then a grace period), and the job is still pending
     /// when the second parks.
     kicked: bool,
+    /// The [`Machine::id`] it was last handed to, if that said one.
+    machine: Option<String>,
+    /// The started call it is a part of (`mod cancel`).
+    call: Option<Arc<Call>>,
 }
 
 /// How long a job has been [`Phase::Queued`], over all its stays there. The rest
@@ -536,6 +595,9 @@ struct Owner {
     key: String,
     /// The owner is gone if its lease is not renewed by then.
     lease_until: Instant,
+    /// Whether it has renewed its lease yet. Until then its container may be
+    /// starting, and only the runner of its first job can say that it is there.
+    renewed: bool,
     /// Keyed jobs waiting for the owner, in arrival order. The next one handed
     /// out is chosen by [`dispatch_order`] when it is handed out, not kept in
     /// order here: aging moves effective priorities while jobs wait.
@@ -589,6 +651,9 @@ struct State {
     /// Jobs in flight whose runner says that it is still there, by nonce
     /// ([`watch`]).
     watched: HashMap<String, Watch>,
+    /// Nonces of cancelled jobs whose runner has not reported yet, and since
+    /// when: [`lease`] tells it to stop.
+    cancelled: HashMap<String, Instant>,
     /// How long an owner must have been idle before a waiting job may evict
     /// it ([`evict_after_idle`] in the server; zero in a `State::default()`,
     /// which unit tests use to evict at once).
@@ -1054,6 +1119,8 @@ pub(crate) struct RequestMeta {
     pub(crate) clients: Vec<String>,
     /// The request's place among those that wait, until it has its first job.
     pub(crate) admission: Option<Arc<Admission>>,
+    /// The started call the job is a part of (`mod cancel`).
+    pub(crate) call: Option<Arc<Call>>,
 }
 
 /// A deduped request joined the run of `arg_tree`: every live job for it takes
@@ -1164,6 +1231,10 @@ pub(crate) fn dispatch(
     let (event_tx, event_rx) = mpsc::channel();
     let id = {
         let mut st = lock();
+        // Under the lock that [`cancel`] holds, so no job of the call slips by it.
+        if request.call.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(cancelled_error());
+        }
         if image_ref.starts_with(caos_eval::HOST_SCHEME) {
             st.known_host_oids
                 .insert(pool_oid(image_ref), image_ref.to_string());
@@ -1199,6 +1270,8 @@ pub(crate) fn dispatch(
                 key,
                 tenure: None,
                 kicked: false,
+                machine: None,
+                call: request.call,
             },
         );
         // From here on the job itself is counted.
@@ -1246,6 +1319,7 @@ pub(crate) fn dispatch(
             Ok(DispatchEvent::Outcome(Outcome::Failed(message))) => {
                 return Err(HttpError::new(500, message))
             }
+            Ok(DispatchEvent::Outcome(Outcome::Cancelled)) => return Err(cancelled_error()),
             Ok(DispatchEvent::SubRun { arg_tree, reply }) => {
                 let outcome = start_sub_run(&arg_tree)
                     .map_err(|error| (error.status(), error.message().to_string()));
@@ -1459,6 +1533,69 @@ fn usage_of(st: &State, digests: &[String]) -> serde_json::Value {
     st.usage.report(digests, live)
 }
 
+/// How long the runner of a cancelled job is told to stop it. Far longer than one
+/// that cannot reach the server keeps a job (90 s).
+const CANCELLED_KEPT: Duration = Duration::from_secs(60 * 60);
+
+/// End `call` for a caller with the keys `clients`: its waiting jobs go, and the
+/// runners of its running ones are told to stop when they next renew.
+pub(crate) fn cancel(call: &Arc<Call>, clients: &[String]) -> CancelOutcome {
+    cancel_in(&mut lock(), call, clients, Instant::now())
+}
+
+fn cancel_in(st: &mut State, call: &Arc<Call>, clients: &[String], now: Instant) -> CancelOutcome {
+    let ids: Vec<u64> = st
+        .jobs
+        .iter()
+        .filter(|(_, job)| same_call(job.call.as_ref(), Some(call)))
+        .map(|(id, _)| *id)
+        .collect();
+    let obstacle = ids.iter().find_map(|id| obstacle(st, &st.jobs[id]));
+    let outcome = call.cancel(clients, obstacle);
+    if outcome != CancelOutcome::Cancelled {
+        return outcome;
+    }
+    st.cancelled
+        .retain(|_, since| now.duration_since(*since) < CANCELLED_KEPT);
+    let jobs: Vec<Job> = ids.iter().map(|id| remove_job(st, *id)).collect();
+    for owner in st.owners.values_mut() {
+        owner.queue.retain(|id| !ids.contains(id));
+    }
+    for job in jobs {
+        eprintln!("caos-server: job {} cancelled by its caller", job.arg_tree);
+        if matches!(job.phase, Phase::Inflight) {
+            st.cancelled.insert(job.nonce, now);
+        }
+        offer_held(st, &job.clients);
+        let _ = job.events.send(DispatchEvent::Outcome(Outcome::Cancelled));
+    }
+    outcome
+}
+
+/// What keeps `job` from being cancelled.
+fn obstacle(st: &State, job: &Job) -> Option<CancelOutcome> {
+    if !job.allow_generic || valid_native_image(&job.image_ref) {
+        return Some(CancelOutcome::HostJob);
+    }
+    match job.phase {
+        Phase::Pending { .. } | Phase::Queued => None,
+        Phase::Inflight if job.tenure.is_some() => Some(CancelOutcome::Instance),
+        Phase::Inflight if !st.watched.contains_key(&job.nonce) => {
+            Some(CancelOutcome::RunnerNotListening)
+        }
+        Phase::Inflight => None,
+    }
+}
+
+/// 410 to a runner whose nonce names no job of its own (any more).
+fn gone(st: &State, nonce: &str) -> HttpError {
+    let why = match st.cancelled.contains_key(nonce) {
+        true => caos_world::JOB_CANCELLED,
+        false => "unknown or consumed nonce",
+    };
+    HttpError::new(410, why)
+}
+
 /// Put job `id` back in Pending under a fresh nonce (result-deadline miss, or
 /// an explicit requeue verb), then offer it to the parked polls again.
 fn requeue(st: &mut State, id: u64, defer_generic: Option<Duration>) {
@@ -1630,10 +1767,12 @@ fn offer_held(st: &mut State, clients: &[String]) {
     }
 }
 
-/// Try to hand pending job `id` to a parked poll: the most specific match wins,
-/// ties go LIFO. If nothing matches, kick the deepest parked poll whose lineage
-/// could serve the job (its exit lets an ancestor poll — the anti-starvation
-/// cascade).
+/// Try to hand pending job `id` to a parked poll ([`claim_parked`]). If nothing
+/// matches, kick the deepest parked poll whose lineage could serve the job (its
+/// exit lets an ancestor poll — the anti-starvation cascade). An owner goes only
+/// when no other poll could, and of those the one idle longest: it loses what it
+/// built up, and the one that has just worked is the one most likely to be asked
+/// again.
 fn offer_job(st: &mut State, id: u64) {
     // A keyed job whose key has an owner is the owner's, and goes to nobody
     // else: not to a warm runner, not to the generic pool, and not into the
@@ -1657,7 +1796,7 @@ fn offer_job(st: &mut State, id: u64) {
     let now = Instant::now();
     let (arg_entries, block_generic) = generic_block(&st.jobs[&id], now);
     let live = |p: &ParkedPoll| now < p.matchable_until;
-    // No match: kick the deepest poll whose lineage covers the job. One kick
+    // No match: kick a poll whose lineage covers the job. One kick
     // per offer — the freed parent's poll either matches or is kicked in turn.
     // An owner idle for less than `evict_after_idle` is skipped: the sweep
     // evicts it for this job, if it is still waiting, once it has been idle
@@ -1673,7 +1812,10 @@ fn offer_job(st: &mut State, id: u64) {
                     .any(|l| !(block_generic && l.is_empty()) && matches(l, &arg_entries))
         })
         .filter(|(_, p)| p.tenure.as_ref().is_none_or(|t| evictable(st, t, now)))
-        .max_by_key(|(_, p)| (p.required.len(), p.id))
+        .max_by_key(|(_, p)| {
+            let idle_since = p.tenure.as_ref().map(|t| idle_since(st, t));
+            (std::cmp::Reverse(idle_since), p.required.len(), p.id)
+        })
         .map(|(i, _)| i);
     if let Some(i) = kick {
         let poll = st.parked.remove(i);
@@ -1706,7 +1848,8 @@ fn generic_block(job: &Job, now: Instant) -> (ArgTree, bool) {
 }
 
 /// Hand pending job `id` to the parked poll that fits it best, if one fits and
-/// the job is not [`held`]. Returns whether it was handed out.
+/// the job is not [`held`]: the most specific, then the one whose machine has the
+/// most processors free, then the newest. Returns whether it was handed out.
 fn claim_parked(st: &mut State, id: u64) -> bool {
     if held(st, &st.jobs[&id]) {
         return false;
@@ -1719,13 +1862,13 @@ fn claim_parked(st: &mut State, id: u64) -> bool {
         .enumerate()
         .filter(|(_, p)| now < p.matchable_until && matches(&p.required, &arg_entries))
         .filter(|(_, p)| !(block_generic && p.required.is_empty()))
-        .max_by_key(|(_, p)| (p.required.len(), p.id))
+        .max_by_key(|(_, p)| (p.required.len(), free_processors(st, p, now), p.id))
         .map(|(i, _)| i);
     let Some(i) = best else {
         return false;
     };
     let poll = st.parked.remove(i);
-    claim(st, id, &poll.reply);
+    claim(st, id, &poll.reply, poll.machine.as_ref());
     true
 }
 
@@ -1733,7 +1876,7 @@ fn claim_parked(st: &mut State, id: u64) -> bool {
 /// keyed and its key has no owner yet, the poll's runner becomes the owner in
 /// this same step, under the one lock that every offer takes — so two first
 /// messages cannot both claim, and the second finds an owner and queues.
-fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
+fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>, machine: Option<&Machine>) {
     let key = st.jobs.get(&id).and_then(|job| job.key.clone());
     if let Some(key) = key {
         if !st.by_key.contains_key(&key) {
@@ -1742,6 +1885,7 @@ fn claim(st: &mut State, id: u64, reply: &mpsc::Sender<PollReply>) {
     }
     let job = st.jobs.get_mut(&id).expect("job present under lock");
     job.phase = Phase::Inflight;
+    job.machine = machine.map(|m| m.id.clone());
     QUEUE_SECONDS.observe(job.probe, job.since.elapsed());
     job.since = Instant::now();
     let behind_owner = job.behind_owner.leave(job.since);
@@ -1794,6 +1938,7 @@ fn create_owner(st: &mut State, id: u64, key: String) {
         Owner {
             key: key.clone(),
             lease_until: Instant::now() + first_lease,
+            renewed: false,
             queue: waiting.into_iter().map(|(_, other)| other).collect(),
             current: Some(id),
             parked: None,
@@ -1847,7 +1992,7 @@ fn drain_owner(st: &mut State, tenure: &str) {
     owner.current = Some(id);
     owner.idle_since = None;
     st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
-    claim(st, id, &poll.reply);
+    claim(st, id, &poll.reply, poll.machine.as_ref());
 }
 
 /// Take from `tenure`'s queue the job to hand out next, by [`dispatch_order`]:
@@ -1984,6 +2129,7 @@ fn renew(st: &mut State, tenure: &str, now: Instant) -> bool {
     let until = now + lease_ttl();
     if let Some(owner) = st.owners.get_mut(tenure) {
         owner.lease_until = until;
+        owner.renewed = true;
         return true;
     }
     let Some(id) = given_up_job(st, tenure) else {
@@ -2075,6 +2221,10 @@ fn sweep_silent(st: &mut State, now: Instant) {
         let id = st.by_nonce[&nonce];
         let job = st.jobs.get_mut(&id).expect("job present under lock");
         let arg_tree = job.arg_tree.clone();
+        let starting = job.tenure.clone().filter(|tenure| {
+            let owner = st.owners.get(tenure);
+            owner.is_some_and(|owner| !owner.renewed)
+        });
         if !heard {
             eprintln!("caos-server: no runner accepted job {arg_tree}; offering it again");
             if let Some(tenure) = job.tenure.take() {
@@ -2084,8 +2234,11 @@ fn sweep_silent(st: &mut State, now: Instant) {
         } else if job.tenure.is_none() {
             eprintln!("caos-server: no word from the runner of job {arg_tree}; failing it");
             fail_unheard(st, id, "the runner of this job is gone");
+        } else if let Some(tenure) = starting {
+            eprintln!("caos-server: owner {tenure} is gone before its first renewal");
+            lapse_owner(st, &tenure);
         }
-        // The lease watches a job of an instance.
+        // From its first renewal on, the lease watches a job of an instance.
     }
 }
 
@@ -2121,7 +2274,7 @@ fn sweeper_tick(st: &mut State, evict: impl FnOnce(&mut State)) {
 /// which is how a runner learns it was presumed dead and must stop.
 ///
 /// With a `nonce` instead, the runner of that job says that it is there ([`heard`]).
-/// 410 if the job is no longer its own.
+/// 410 if the job is no longer its own ([`gone`]).
 pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, HttpError> {
     check_auth(authorization)?;
     let v: serde_json::Value = serde_json::from_str(body)
@@ -2131,7 +2284,7 @@ pub(crate) fn lease(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, 
     if let Some(nonce) = v["nonce"].as_str() {
         return match heard(&mut st, nonce, Instant::now()) {
             true => Ok(b"{}".to_vec()),
-            false => Err(HttpError::new(410, "unknown or consumed nonce")),
+            false => Err(gone(&st, nonce)),
         };
     }
     if v["release"].as_bool() == Some(true) {
@@ -2173,6 +2326,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
 
     let tenure = v["tenure"].as_str().map(str::to_string);
     let renews = v["renews"].as_bool() == Some(true);
+    let machine = poll_machine(&v["machine"])?;
 
     let (reply_tx, reply_rx) = mpsc::channel();
     let poll_id = {
@@ -2231,6 +2385,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             );
             let poll = ParkedPoll {
                 id,
+                machine,
                 required,
                 lineage,
                 matchable_until: Instant::now() + ttl - margin,
@@ -2260,7 +2415,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             consume_repoll_grace(&mut st, &pool_name, Instant::now());
             // A pending job may already be waiting for exactly this runner.
             if let Some(id) = best_pending(&st, &required) {
-                claim(&mut st, id, &reply_tx);
+                claim(&mut st, id, &reply_tx, machine.as_ref());
                 match reply_rx.recv() {
                     Ok(PollReply::Job(payload)) => return reply_job(&mut st, &payload, renews),
                     _ => return Err(HttpError::new(500, "poll reply lost")),
@@ -2270,6 +2425,7 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
             st.next_id += 1;
             st.parked.push(ParkedPoll {
                 id,
+                machine,
                 required,
                 lineage,
                 matchable_until: Instant::now() + ttl - margin,
@@ -2349,7 +2505,7 @@ fn owner_poll(st: &mut State, tenure: &str, poll: ParkedPoll) -> Result<bool, Ht
         owner.current = Some(id);
         owner.idle_since = None;
         st.jobs.get_mut(&id).expect("job present under lock").tenure = Some(tenure.to_string());
-        claim(st, id, &poll.reply);
+        claim(st, id, &poll.reply, poll.machine.as_ref());
         return Ok(false);
     }
     // `offer_job` can only evict an owner that is parked when a job is
@@ -2392,6 +2548,11 @@ fn evictable(st: &State, tenure: &str, now: Instant) -> bool {
     })
 }
 
+/// Since when `tenure`'s owner has been idle; `None` while it has a job.
+fn idle_since(st: &State, tenure: &str) -> Option<Instant> {
+    st.owners.get(tenure).and_then(|owner| owner.idle_since)
+}
+
 /// The pending job first in dispatch order (priority, then age), not already
 /// the reason for an eviction, that a runner with this lineage could make room
 /// for by leaving. A generic runner makes no room for a job that generic
@@ -2424,7 +2585,7 @@ fn first_waiting(st: &State, lineage: &[ArgTree], now: Instant) -> Option<u64> {
 
 /// Evict every parked owner that has now been idle for `evict_after_idle` and
 /// that a waiting job could use the slot of: one owner per job, in dispatch
-/// order. This is the deferred half of the two eviction points (`offer_job`,
+/// order, the owner idle longest first. This is the deferred half of the two eviction points (`offer_job`,
 /// `owner_poll`), each of which skips an owner idle for less than that; the
 /// sweep runs it every second.
 fn evict_idle_owners(st: &mut State) {
@@ -2436,7 +2597,9 @@ fn evict_idle_owners(st: &mut State) {
             .filter(|p| now < p.matchable_until)
             .filter_map(|p| p.tenure.as_ref().map(|t| (p, t)))
             .filter(|(_, t)| evictable(st, t, now))
-            .find_map(|(p, t)| first_waiting(st, &p.lineage, now).map(|id| (p.id, t.clone(), id)));
+            .filter_map(|(p, t)| first_waiting(st, &p.lineage, now).map(|id| (p.id, t, id)))
+            .min_by_key(|(_, t, _)| idle_since(st, t))
+            .map(|(poll, t, id)| (poll, t.clone(), id));
         let Some((poll_id, tenure, id)) = found else {
             return;
         };
@@ -2563,7 +2726,10 @@ pub(crate) fn result(authorization: Option<&str>, body: &str) -> Result<Vec<u8>,
 
     let mut st = lock();
     let Some(&id) = st.by_nonce.get(nonce) else {
-        return Err(HttpError::new(410, "unknown or consumed nonce"));
+        let error = gone(&st, nonce);
+        // Its runner has nothing left to stop.
+        st.cancelled.remove(nonce);
+        return Err(error);
     };
     if st.jobs[&id].arg_tree != arg_tree {
         return Err(HttpError::new(410, "nonce does not belong to this req"));
@@ -2696,6 +2862,7 @@ mod tests {
                 Owner {
                     key: format!("base/affinity/{}", pool_oid(&good)),
                     lease_until: Instant::now() + Duration::from_secs(60),
+                    renewed: false,
                     queue: VecDeque::new(),
                     current: None,
                     parked: None,
@@ -2834,7 +3001,7 @@ mod tests {
             let (id, _events) = submit(&mut st, entries, "first-lease");
             st.jobs.get_mut(&id).unwrap().image_ref = image.to_string();
             let (reply, _answer) = mpsc::channel();
-            claim(&mut st, id, &reply);
+            claim(&mut st, id, &reply, None);
             let owner = st.owners.values().next().expect("the job is keyed");
             owner.lease_until.duration_since(Instant::now())
         };
@@ -2941,6 +3108,8 @@ mod tests {
                 events,
                 tenure: None,
                 kicked: false,
+                machine: None,
+                call: None,
             },
         );
         offer_job(st, id);
@@ -2953,6 +3122,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id,
             required: ArgTree::new(),
             lineage: Vec::new(),
@@ -2963,12 +3133,93 @@ mod tests {
         rx
     }
 
+    /// A generic poll from the machine `name`, with so many processors free.
+    fn park_on(st: &mut State, name: &str, free: i64) -> mpsc::Receiver<PollReply> {
+        let rx = park_generic(st);
+        st.parked.last_mut().expect("just parked").machine = Some(Machine {
+            id: name.to_string(),
+            free_millicpus: free * 1000,
+        });
+        rx
+    }
+
+    fn got_job(poll: &mpsc::Receiver<PollReply>) -> bool {
+        matches!(poll.try_recv(), Ok(PollReply::Job(_)))
+    }
+
+    #[test]
+    fn a_job_goes_to_the_machine_with_the_most_free_processors() {
+        let mut st = State::default();
+        let idle = park_on(&mut st, "idle", 14);
+        let busy = park_on(&mut st, "busy", 2);
+        let silent = park_generic(&mut st);
+        let overloaded = park_on(&mut st, "overloaded", 0);
+        let mut jobs = Vec::new();
+        for (tag, poll) in ["a", "b", "c", "d"]
+            .iter()
+            .zip([&idle, &busy, &overloaded, &silent])
+        {
+            jobs.push(submit(&mut st, args(&[("base", tag)]), tag));
+            assert!(got_job(poll), "{tag}");
+        }
+    }
+
+    /// Jobs that arrive together are shared out before any of them shows in the
+    /// machines' own numbers. One that has ended counts no more.
+    #[test]
+    fn jobs_that_arrive_together_do_not_all_go_to_one_machine() {
+        let mut st = State::default();
+        let large: Vec<_> = (0..4).map(|_| park_on(&mut st, "large", 10)).collect();
+        let small: Vec<_> = (0..4).map(|_| park_on(&mut st, "small", 7)).collect();
+        let taken =
+            |polls: &[mpsc::Receiver<PollReply>]| polls.iter().filter(|p| got_job(p)).count();
+        let jobs: Vec<_> = (0..4)
+            .map(|n| submit(&mut st, args(&[("base", "b")]), &n.to_string()))
+            .collect();
+        assert_eq!((taken(&large), taken(&small)), (3, 1));
+        for (id, _) in &jobs {
+            remove_job(&mut st, *id);
+        }
+        let _job = submit(&mut st, args(&[("base", "b")]), "after");
+        assert_eq!((taken(&large), taken(&small)), (1, 0));
+    }
+
+    /// A warm runner for the job still comes first, however busy its machine is.
+    #[test]
+    fn a_more_specific_poll_beats_a_free_machine() {
+        let mut st = State::default();
+        let warm = park_on(&mut st, "busy", 0);
+        st.parked.last_mut().unwrap().required = args(&[("base", "b")]);
+        let generic = park_on(&mut st, "idle", 16);
+        let _job = submit(&mut st, args(&[("base", "b")]), "job");
+        assert!(got_job(&warm));
+        assert!(!got_job(&generic));
+    }
+
+    #[test]
+    fn a_poll_may_leave_its_machine_out_but_not_garble_it() {
+        let read = |text: &str| poll_machine(&serde_json::from_str(text).unwrap());
+        assert_eq!(
+            read("null").unwrap_or_else(|e| panic!("{}", e.message())),
+            None
+        );
+        assert!(read(r#"{"id":"m","free_millicpus":1500}"#).is_ok_and(|m| m.is_some()));
+        for bad in [
+            r#"{"id":"m"}"#,
+            r#"{"free_millicpus":1}"#,
+            r#"{"id":"m","free_millicpus":-1}"#,
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
     /// An owner's poll, the way `caos next` makes it. `true` if it parked.
     fn owner_polls(st: &mut State, tenure: &str) -> (bool, mpsc::Receiver<PollReply>) {
         let (reply, rx) = mpsc::channel();
         let id = st.next_id;
         st.next_id += 1;
         let poll = ParkedPoll {
+            machine: None,
             id,
             required: keyed("a"),
             lineage: vec![ArgTree::new()],
@@ -3165,6 +3416,7 @@ mod tests {
         // The owner's own late poll is refused rather than parked.
         let (reply, _rx) = mpsc::channel();
         let poll = ParkedPoll {
+            machine: None,
             id: 99,
             required: keyed("a"),
             lineage: Vec::new(),
@@ -3279,6 +3531,151 @@ mod tests {
         assert!(st.watched.is_empty());
     }
 
+    /// A machine died while it started the container of a new instance. The long
+    /// first lease does not hold the job, nor those that wait for the instance.
+    /// Once the instance renews its lease, only that says whether it is there.
+    #[test]
+    fn an_instance_whose_machine_dies_at_its_start_is_given_up_early() {
+        for renews in [false, true] {
+            let mut st = State::default();
+            let now = Instant::now();
+            let first = park_generic(&mut st);
+            let (job, events) = submit(&mut st, keyed("a"), "one");
+            let nonce = take_renewing(&mut st, &first, now);
+            assert!(heard(&mut st, &nonce, now));
+            let tenure = st.jobs[&job].tenure.clone().expect("a keyed job");
+            if renews {
+                assert!(renew(&mut st, &tenure, now));
+            }
+            let (behind, _behind_events) = submit(&mut st, keyed("a"), "two");
+            let next = park_generic(&mut st);
+
+            sweep_silent(&mut st, now + job_silence());
+            assert!(st.jobs.contains_key(&job), "not before");
+            sweep_silent(&mut st, now + job_silence() + Duration::from_secs(1));
+            assert_eq!(st.jobs.contains_key(&job), renews);
+            assert_eq!(inflight(&st, behind), !renews);
+            assert_eq!(next.try_recv().is_ok(), !renews);
+            match failure(&events) {
+                Some(message) => assert!(message.contains("stopped renewing"), "{message}"),
+                None => assert!(renews),
+            }
+        }
+    }
+
+    fn of_call(st: &mut State, id: u64, call: &Arc<Call>) {
+        st.jobs.get_mut(&id).expect("job present").call = Some(Arc::clone(call));
+    }
+
+    fn was_cancelled(events: &mpsc::Receiver<DispatchEvent>) -> bool {
+        events
+            .try_iter()
+            .any(|event| matches!(event, DispatchEvent::Outcome(Outcome::Cancelled)))
+    }
+
+    /// Every job of a cancelled call goes, wherever it stands, and no other. The
+    /// runner of the running one is told so.
+    #[test]
+    fn cancelling_a_call_ends_its_jobs_and_no_others() {
+        let mut st = State::default();
+        let now = Instant::now();
+        let keys = ["key".to_string()];
+        let call = Call::new(&keys, None);
+
+        let poll = park_generic(&mut st);
+        let (running, running_events) = submit(&mut st, args(&[("base", "b")]), "running");
+        let nonce = take_renewing(&mut st, &poll, now);
+        // An instance busy for someone else, with a job of the call and one of
+        // another's behind it.
+        let poll = park_generic(&mut st);
+        let (busy, _busy_events) = submit(&mut st, keyed("a"), "busy");
+        let _ = answered_job(&poll);
+        let (queued, queued_events) = submit(&mut st, keyed("a"), "queued");
+        let (behind, behind_events) = submit(&mut st, keyed("a"), "behind");
+        let (pending, pending_events) = submit(&mut st, args(&[("base", "c")]), "pending");
+        for id in [running, queued, pending] {
+            of_call(&mut st, id, &call);
+        }
+        let other = Call::new(&keys, None);
+        of_call(&mut st, behind, &other);
+
+        let outcome = cancel_in(&mut st, &call, &keys, now);
+        assert_eq!(outcome, CancelOutcome::Cancelled);
+        for events in [&running_events, &queued_events, &pending_events] {
+            assert!(was_cancelled(events));
+        }
+        assert!(!was_cancelled(&behind_events));
+        let mut left: Vec<u64> = st.jobs.keys().copied().collect();
+        left.sort_unstable();
+        assert_eq!(left, [busy, behind]);
+        let tenure = st.by_key.values().next().expect("an owner").clone();
+        assert_eq!(st.owners[&tenure].queue, [behind]);
+
+        assert!(!heard(&mut st, &nonce, now));
+        assert_eq!(gone(&st, &nonce).message(), caos_world::JOB_CANCELLED);
+        assert_ne!(gone(&st, "other").message(), caos_world::JOB_CANCELLED);
+    }
+
+    /// What cannot be stopped is not half stopped: the call goes on whole.
+    #[test]
+    fn a_call_with_a_job_that_cannot_be_stopped_goes_on() {
+        let now = Instant::now();
+        let keys = ["key".to_string()];
+        for expected in [
+            CancelOutcome::HostJob,
+            CancelOutcome::Instance,
+            CancelOutcome::RunnerNotListening,
+        ] {
+            let mut st = State::default();
+            let call = Call::new(&keys, None);
+            let poll = park_generic(&mut st);
+            let entries = match expected {
+                CancelOutcome::Instance => keyed("a"),
+                _ => args(&[("base", "b")]),
+            };
+            let (job, _events) = submit(&mut st, entries, "one");
+            if expected == CancelOutcome::RunnerNotListening {
+                let _ = answered_job(&poll);
+            } else {
+                take_renewing(&mut st, &poll, now);
+            }
+            if expected == CancelOutcome::HostJob {
+                st.jobs.get_mut(&job).expect("job present").allow_generic = false;
+            }
+            let (waiting, waiting_events) = submit(&mut st, args(&[("base", "c")]), "two");
+            of_call(&mut st, job, &call);
+            of_call(&mut st, waiting, &call);
+            assert_eq!(cancel_in(&mut st, &call, &keys, now), expected);
+            assert!(!call.is_cancelled());
+            assert_eq!(st.jobs.len(), 2);
+            assert!(!was_cancelled(&waiting_events));
+        }
+    }
+
+    /// A cancelled call starts nothing more, also not what a step of it that
+    /// was already under way asks for afterwards.
+    #[test]
+    fn a_cancelled_call_dispatches_nothing() {
+        let keys = ["key".to_string()];
+        let call = Call::new(&keys, None);
+        assert_eq!(cancel(&call, &keys), CancelOutcome::Cancelled);
+        let request = RequestMeta {
+            call: Some(call),
+            ..RequestMeta::default()
+        };
+        let entries = args(&[("base", "cancelled-call")]);
+        let error = dispatch(
+            "tree",
+            entries,
+            "image",
+            Vec::new(),
+            request,
+            |_| Ok(()),
+            |_| (),
+        );
+        assert_eq!(error.unwrap_err().status(), 499);
+    }
+
     /// A runner from before `renews` is not held to anything.
     #[test]
     fn a_runner_that_promised_nothing_may_be_silent() {
@@ -3356,6 +3753,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         let poll = ParkedPoll {
+            machine: None,
             id,
             required: nix_job(instance),
             lineage: vec![args(&[("required-nix", "true")])],
@@ -3380,6 +3778,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id,
             required: args(&[("required-nix", "true")]),
             lineage: Vec::new(),
@@ -3414,6 +3813,7 @@ mod tests {
             let id = st.next_id;
             st.next_id += 1;
             st.parked.push(ParkedPoll {
+                machine: None,
                 id,
                 required: args(&[("required-nix", "true")]),
                 lineage: Vec::new(),
@@ -3470,6 +3870,7 @@ mod tests {
         let warm_id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id: warm_id,
             required: args(&[("base", "linux-img")]),
             lineage: vec![ArgTree::new()],
@@ -3508,6 +3909,8 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
+                call: None,
             },
         );
         offer_job(&mut st, job_id);
@@ -3537,7 +3940,7 @@ mod tests {
         let host_required = args(&[("base", host_base)]);
         assert_eq!(best_pending(&st, &host_required), Some(job_id));
         let (host_tx, host_rx) = mpsc::channel();
-        claim(&mut st, job_id, &host_tx);
+        claim(&mut st, job_id, &host_tx, None);
         assert!(host_rx.try_recv().is_ok());
 
         // Requeue without defer_generic_until still preserves `allow_generic = false`.
@@ -3566,6 +3969,7 @@ mod tests {
         let _cold2 = park_generic(&mut st);
         let (wtx, _wrx) = mpsc::channel();
         st.parked.push(ParkedPoll {
+            machine: None,
             id: 9001,
             required: args(&[("base", "docker://warm-image")]),
             lineage: vec![ArgTree::new()],
@@ -3579,6 +3983,7 @@ mod tests {
         let xcode_oid = pool_oid("host://darwin-arm64/xcode");
         let (ntx, _nrx) = mpsc::channel();
         st.parked.push(ParkedPoll {
+            machine: None,
             id: 9002,
             required: args(&[("base", &"f".repeat(40))]),
             lineage: vec![args(&[(caos_world::REQUIRED_NIX_ARG, &nix_oid)])],
@@ -3590,6 +3995,7 @@ mod tests {
         // 1 parked Mac Mini xcode poll + 1 1-for-1 repoll_grace token for iphone-paired.
         let (mtx, _mrx) = mpsc::channel();
         st.parked.push(ParkedPoll {
+            machine: None,
             id: 9003,
             required: args(&[("base", &xcode_oid)]),
             lineage: Vec::new(),
@@ -3627,6 +4033,8 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
+                call: None,
             },
         );
         let (jtx2, _jrx2) = mpsc::channel();
@@ -3655,6 +4063,8 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
+                call: None,
             },
         );
         let (jtx3, _jrx3) = mpsc::channel();
@@ -3683,6 +4093,8 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
+                call: None,
             },
         );
 
@@ -3733,6 +4145,8 @@ mod tests {
             key: None,
             tenure: None,
             kicked: false,
+            machine: None,
+            call: None,
         };
         let limit = Duration::from_secs(2100);
         assert!(!host_job_inflight_expired(
@@ -3788,6 +4202,8 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
+                call: None,
             },
         );
         // Parked generic Linux runner (required: {}) must NOT count as capacity for host://.
@@ -3829,6 +4245,8 @@ mod tests {
                 key: None,
                 tenure: None,
                 kicked: false,
+                machine: None,
+                call: None,
             },
         );
         assert!(!empty_host_pool_expired(&st, &st.jobs[&id], now, grace));
@@ -3864,6 +4282,8 @@ mod tests {
             key: None,
             tenure: None,
             kicked: false,
+            machine: None,
+            call: None,
         }
     }
 
@@ -3892,6 +4312,7 @@ mod tests {
         .enumerate()
         {
             st.parked.push(ParkedPoll {
+                machine: None,
                 id: id as u64,
                 required: args(&[("base", &base), (REQUIRED_MAC_ARG, &pool_oid(profile))]),
                 lineage: Vec::new(),
@@ -3943,6 +4364,7 @@ mod tests {
         let base = pool_oid("docker://unforged@sha256:0");
         for (id, tenure) in [(9001, None), (9002, Some("t".to_string()))] {
             st.parked.push(ParkedPoll {
+                machine: None,
                 id,
                 required: args(&[("base", &base), ("affinity", &pool_oid("ec2-1"))]),
                 lineage: Vec::new(),
@@ -4096,7 +4518,7 @@ mod tests {
         let (reply, rx) = mpsc::channel();
         let id = best_pending(&st, &ArgTree::new()).expect("a pending job");
         assert_eq!(id, urgent);
-        claim(&mut st, id, &reply);
+        claim(&mut st, id, &reply, None);
         assert_eq!(payload_req(&rx), "new-urgent");
     }
 
@@ -4322,7 +4744,7 @@ mod tests {
         let id = pend(&mut st, "requeued", 8, Duration::from_secs(120));
         let enqueued = st.jobs[&id].enqueued;
         let (reply, _rx) = mpsc::channel();
-        claim(&mut st, id, &reply);
+        claim(&mut st, id, &reply, None);
         requeue(&mut st, id, None);
         assert!(matches!(st.jobs[&id].phase, Phase::Pending { .. }));
         assert_eq!(st.jobs[&id].priority, 8);
@@ -4336,6 +4758,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id,
             required: args(&[("required-nix", "true")]),
             lineage: Vec::new(),
@@ -4394,6 +4817,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id,
             required: args(&[("required-nix", "true")]),
             lineage: Vec::new(),
@@ -4516,6 +4940,7 @@ mod tests {
         let id = st.next_id;
         st.next_id += 1;
         st.parked.push(ParkedPoll {
+            machine: None,
             id,
             required: args(&[("required-nix", "true")]),
             lineage: Vec::new(),
@@ -4573,6 +4998,59 @@ mod tests {
         evict_idle_owners(&mut st);
         assert_eq!(exits(&polls), 0, "a second owner left for the same job");
         assert_eq!(st.owners.len(), 1);
+    }
+
+    /// The owner idle longest leaves, whichever polled last, both when a job
+    /// arrives and in the sweep.
+    #[test]
+    fn the_owner_idle_longest_is_evicted() {
+        for sweep in [false, true] {
+            for oldest in 0..3 {
+                let mut st = keeping_state();
+                let owners = ["a", "b", "c"].map(|name| parked_nix_owner(&mut st, name));
+                let pass = |st: &mut State| {
+                    for (i, (tenure, _)) in owners.iter().enumerate() {
+                        let idle = if i == oldest { 900 } else { 61 + i as u64 };
+                        idle_for(st, tenure, Duration::from_secs(idle));
+                    }
+                };
+                if !sweep {
+                    pass(&mut st);
+                }
+                let (_id, _reply) = submit(&mut st, nix_job("tree-d"), "d");
+                if sweep {
+                    pass(&mut st);
+                    evict_idle_owners(&mut st);
+                }
+                for (i, (_, rx)) in owners.iter().enumerate() {
+                    let left = matches!(rx.try_recv(), Ok(PollReply::Exit));
+                    assert_eq!(left, i == oldest, "sweep {sweep}, {oldest} is idle longest");
+                }
+            }
+        }
+    }
+
+    /// A warm runner that belongs to nobody leaves before any owner.
+    #[test]
+    fn a_warm_runner_leaves_before_an_owner() {
+        let mut st = keeping_state();
+        let (reply, warm) = mpsc::channel();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.parked.push(ParkedPoll {
+            id,
+            required: args(&[("base", "warm")]),
+            lineage: vec![args(&[("required-nix", "true")])],
+            matchable_until: Instant::now() + Duration::from_secs(60),
+            reply,
+            tenure: None,
+            machine: None,
+        });
+        let (tenure, owner) = parked_nix_owner(&mut st, "a");
+        idle_for(&mut st, &tenure, Duration::from_secs(900));
+        let (_id, _reply) = submit(&mut st, nix_job("tree-b"), "b");
+        assert!(matches!(warm.try_recv(), Ok(PollReply::Exit)));
+        assert!(owner.try_recv().is_err());
     }
 
     /// The sweep picks the job it evicts for in dispatch order, as the other
