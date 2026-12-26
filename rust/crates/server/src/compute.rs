@@ -413,7 +413,7 @@ fn raw_walk(
                     "{component:?} is a submodule; raw=1 does not enter one"
                 ))
             }
-            _ => "blob",
+            EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => "blob",
         };
         hash = entry.oid.to_owned();
     }
@@ -4202,7 +4202,14 @@ pub(crate) fn cancel_named(
                 answer_cancelled(config, &ticket, &call)?;
                 answer = CancelOutcome::Cancelled;
             }
-            other => answer = other,
+            other @ (CancelOutcome::Ended
+            | CancelOutcome::Unknown
+            | CancelOutcome::Elsewhere
+            | CancelOutcome::NotYours
+            | CancelOutcome::Shared
+            | CancelOutcome::HostJob
+            | CancelOutcome::Instance
+            | CancelOutcome::RunnerNotListening) => answer = other,
         }
     }
     Ok(answer)
@@ -4661,7 +4668,9 @@ mod single_flight_tests {
         let ancestor = "b".repeat(40);
         let owner = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
 
         // This caller read an older cached value while the existing executor
@@ -4706,11 +4715,15 @@ mod single_flight_tests {
         let request = "d".repeat(40);
         let owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("second arrival did not wait"),
+            Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("second arrival did not wait")
+            }
         };
         let outcome = Ok(format!("blob {}", "a".repeat(40)));
         owner.finish(&outcome);
@@ -4726,11 +4739,15 @@ mod single_flight_tests {
         // joins later and is the participant that requires durable publication.
         let owner = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("second arrival did not wait"),
+            Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("second arrival did not wait")
+            }
         };
 
         // A caught worker failure is itself a valid tree result, but is not
@@ -4742,7 +4759,9 @@ mod single_flight_tests {
         let outcome = owner.finish_with(Ok(caught_failure.clone()), |result| {
             let (late_rx, late_guard) = match join_flight(&request, &[], None) {
                 Flight::Waiter(rx, guard) => (rx, guard),
-                _ => panic!("flight was released before result publication"),
+                Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                    panic!("flight was released before result publication")
+                }
             };
             drop(late_rx);
             drop(late_guard);
@@ -4761,7 +4780,9 @@ mod single_flight_tests {
         // replace that result with its successful outcome.
         let successor = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("published flight did not admit a successor"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("published flight did not admit a successor")
+            }
         };
         let success = format!("tree {}", "5".repeat(40));
         let outcome = successor.finish_with(Ok(success.clone()), |result| {
@@ -4778,11 +4799,15 @@ mod single_flight_tests {
         let ancestor = "2".repeat(40);
         let owner = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("external arrival did not wait"),
+            Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("external arrival did not wait")
+            }
         };
 
         let outcome = owner.finish_with(Ok(format!("tree {}", "1".repeat(40))), |_| {
@@ -4794,7 +4819,9 @@ mod single_flight_tests {
 
         let replacement = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("publication failure did not release the flight"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("publication failure did not release the flight")
+            }
         };
         drop(replacement);
     }
@@ -4804,7 +4831,9 @@ mod single_flight_tests {
         let request = "9".repeat(40);
         let first_owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
 
         // This arrival observes a miss while the first owner is live, then is
@@ -4825,7 +4854,9 @@ mod single_flight_tests {
                     drop(rx);
                     drop(guard);
                 }
-                _ => panic!("cache re-read ran before flight ownership"),
+                Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                    panic!("cache re-read ran before flight ownership")
+                }
             }
             Ok(cached.clone())
         });
@@ -4851,7 +4882,9 @@ mod single_flight_tests {
 
         let replacement = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("cache-filled flight was not released"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("cache-filled flight was not released")
+            }
         };
         drop(replacement);
     }
@@ -4861,11 +4894,15 @@ mod single_flight_tests {
         let request = "e".repeat(40);
         let owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (rx, guard) = match join_flight(&request, &[], None) {
             Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("second arrival did not wait"),
+            Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("second arrival did not wait")
+            }
         };
         drop(owner);
         let error = rx
@@ -4878,7 +4915,9 @@ mod single_flight_tests {
 
         let replacement = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("proven owner loss did not release the flight"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("proven owner loss did not release the flight")
+            }
         };
         drop(replacement);
     }
@@ -4893,7 +4932,9 @@ mod single_flight_tests {
         let (ours, theirs) = (Call::new(&keys, None), Call::new(&keys, None));
         let owner = match join_flight(&request, &[], Some(&ours)) {
             Flight::Owner(owner) => owner,
-            _ => panic!("the first request must own its flight"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("the first request must own its flight")
+            }
         };
         // A second branch of the same call is no other caller.
         let own = join_flight(&request, &[], Some(&ours));
@@ -4910,7 +4951,9 @@ mod single_flight_tests {
             std::thread::spawn(move || {
                 match claim_flight_after_miss(&request, &[], Some(&theirs), || Ok(None)) {
                     FlightDisposition::Run(Some(owner)) => owner.finish(&Ok("own".to_string())),
-                    _ => panic!("the newcomer must run the request itself"),
+                    FlightDisposition::Run(None) | FlightDisposition::Complete { .. } => {
+                        panic!("the newcomer must run the request itself")
+                    }
                 }
             })
         };
@@ -4931,11 +4974,15 @@ mod single_flight_tests {
         let ancestor = "1".repeat(40);
         let owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (rx, guard) = match join_flight(&request, std::slice::from_ref(&ancestor), None) {
             Flight::Waiter(rx, guard) => (rx, guard),
-            _ => panic!("second arrival did not wait"),
+            Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("second arrival did not wait")
+            }
         };
         assert!(park_would_deadlock(
             &ancestor,
@@ -4961,24 +5008,32 @@ mod single_flight_tests {
         let ancestor = "2".repeat(40);
         let first_owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("first arrival was not the owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("first arrival was not the owner")
+            }
         };
         let (first_rx, first_guard) =
             match join_flight(&request, std::slice::from_ref(&ancestor), None) {
                 Flight::Waiter(rx, guard) => (rx, guard),
-                _ => panic!("second arrival did not wait"),
+                Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                    panic!("second arrival did not wait")
+                }
             };
         let first_outcome = Ok(format!("blob {}", "c".repeat(40)));
         first_owner.finish(&first_outcome);
 
         let second_owner = match join_flight(&request, &[], None) {
             Flight::Owner(owner) => owner,
-            _ => panic!("completed flight did not admit a new owner"),
+            Flight::Waiter(..) | Flight::Cancelled(..) | Flight::Unsafe => {
+                panic!("completed flight did not admit a new owner")
+            }
         };
         let (second_rx, second_guard) =
             match join_flight(&request, std::slice::from_ref(&ancestor), None) {
                 Flight::Waiter(rx, guard) => (rx, guard),
-                _ => panic!("new flight's second arrival did not wait"),
+                Flight::Owner(_) | Flight::Cancelled(..) | Flight::Unsafe => {
+                    panic!("new flight's second arrival did not wait")
+                }
             };
         assert!(park_would_deadlock(
             &ancestor,

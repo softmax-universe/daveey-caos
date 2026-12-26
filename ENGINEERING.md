@@ -93,12 +93,13 @@ Nothing enforces these today. Reviewers check them by hand.
 - **Outcome types.** No check finds an operation that folds outcomes into a
   `bool`, `None`/`nil`, empty value or timeout.
 - **Catch-all arms.** In the `session-protocol`, `caos-eval`, `caos-world`,
-  `git-locator`, `caos`, `caos-cli`, `caos-iroh`, `runnerd` and `worker-*` crates, Clippy
-  rejects a catch-all arm only where the matched value is itself an enum other
-  than `Option` or `Result`. It does not check enums inside a tuple, `Option` or
-  other wrapper, or `matches!`. The lints are set in the library and binary
-  roots and `caos-iroh`'s `tests/transport.rs`, so other integration tests are
-  unchecked. So are the other Rust crates and Swift's `default`.
+  `git-locator`, `caos`, `caos-cli`, `caos-iroh`, `runnerd`, `server` and
+  `worker-*` crates, Clippy rejects a catch-all arm only where the matched value
+  is itself an enum other than `Option` or `Result`. It does not check enums
+  inside a tuple, `Option` or other wrapper, or `matches!`. The lints are set in
+  the library and binary roots and `caos-iroh`'s `tests/transport.rs`, so other
+  integration tests are unchecked. So are the other Rust crates and Swift's
+  `default`.
 - **Go and Swift.** `tests/go-vet` runs `go vet` over `std/go/prelude` and the
   Go workers under `std/`; `test.yml` also vets the Go modules under `prod/`,
   `integrations/delta/connector` and the single-file Go scripts (not

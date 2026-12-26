@@ -95,7 +95,13 @@ fn method(method: &Method) -> &'static str {
         Method::Get => "GET",
         Method::Head => "HEAD",
         Method::Post => "POST",
-        _ => "?",
+        Method::Put
+        | Method::Delete
+        | Method::Connect
+        | Method::Options
+        | Method::Trace
+        | Method::Patch
+        | Method::NonStandard(_) => "?",
     }
 }
 

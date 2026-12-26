@@ -243,7 +243,7 @@ pub(crate) fn set_many_after(
                         Expected::Is(Value::Oid(want)) => {
                             return Err(conflict(&update.name, &current, want))
                         }
-                        _ => continue,
+                        Expected::Any | Expected::Is(Value::Absent) => continue,
                     }
                 }
                 if update.expected == Expected::Is(Value::Absent) {

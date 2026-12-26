@@ -103,7 +103,11 @@ fn poll_identity(value: &serde_json::Value) -> Result<Option<String>, HttpError>
     match value {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::String(image) if valid_native_image(image) => Ok(Some(image.clone())),
-        _ => Err(HttpError::new(
+        serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => Err(HttpError::new(
             400,
             "worker_image must be native@sha256:<64 lowercase hex digits>",
         )),
@@ -1325,7 +1329,7 @@ pub(crate) fn dispatch(
                         return Err(host_runner_lost_error(&st, &job));
                     }
                     // Deadline moved (claimed or requeued meanwhile): re-wait.
-                    _ => {}
+                    Phase::Pending { .. } | Phase::Queued | Phase::Inflight => {}
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1814,7 +1818,7 @@ fn generic_block(job: &Job, now: Instant) -> (ArgTree, bool) {
             defer_generic_until: Some(until),
             ..
         } => until > now,
-        _ => false,
+        Phase::Pending { .. } | Phase::Queued | Phase::Inflight => false,
     };
     (job.arg_entries.clone(), !job.allow_generic || defer)
 }
@@ -2282,7 +2286,12 @@ pub(crate) fn poll(authorization: Option<&str>, body: &str) -> Result<Vec<u8>, H
         serde_json::Value::Array(sets) => {
             sets.iter().map(arg_tree).collect::<Result<Vec<_>, _>>()?
         }
-        _ => return Err(HttpError::new(400, "lineage must be an array")),
+        serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_)
+        | serde_json::Value::Object(_) => {
+            return Err(HttpError::new(400, "lineage must be an array"))
+        }
     };
     let ttl = Duration::from_millis(v["ttl_ms"].as_u64().unwrap_or(10_000))
         .clamp(MIN_POLL_TTL, MAX_POLL_TTL);
@@ -2671,7 +2680,12 @@ fn arg_tree(v: &serde_json::Value) -> Result<ArgTree, HttpError> {
                     .ok_or_else(|| HttpError::new(400, format!("arg {k:?} is not a string")))
             })
             .collect(),
-        _ => Err(HttpError::new(400, "required args must be an object")),
+        serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_)
+        | serde_json::Value::Array(_) => {
+            Err(HttpError::new(400, "required args must be an object"))
+        }
     }
 }
 
@@ -3364,7 +3378,9 @@ mod tests {
         let outcome = std::iter::from_fn(|| r1.try_recv().ok())
             .find_map(|event| match event {
                 DispatchEvent::Outcome(Outcome::Failed(message)) => Some(message),
-                _ => None,
+                DispatchEvent::Note(_)
+                | DispatchEvent::Outcome(_)
+                | DispatchEvent::SubRun { .. } => None,
             })
             .expect("the in-flight job failed");
         assert!(outcome.contains("lease"), "{outcome}");
@@ -3387,7 +3403,9 @@ mod tests {
     fn failure(events: &mpsc::Receiver<DispatchEvent>) -> Option<String> {
         std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
             DispatchEvent::Outcome(Outcome::Failed(message)) => Some(message),
-            _ => None,
+            DispatchEvent::Note(_) | DispatchEvent::Outcome(_) | DispatchEvent::SubRun { .. } => {
+                None
+            }
         })
     }
 
@@ -3588,7 +3606,14 @@ mod tests {
             let poll = park_generic(&mut st);
             let entries = match expected {
                 CancelOutcome::Instance => keyed("a"),
-                _ => args(&[("base", "b")]),
+                CancelOutcome::Cancelled
+                | CancelOutcome::Ended
+                | CancelOutcome::Unknown
+                | CancelOutcome::Elsewhere
+                | CancelOutcome::NotYours
+                | CancelOutcome::Shared
+                | CancelOutcome::HostJob
+                | CancelOutcome::RunnerNotListening => args(&[("base", "b")]),
             };
             let (job, _events) = submit(&mut st, entries, "one");
             if expected == CancelOutcome::RunnerNotListening {
