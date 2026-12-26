@@ -147,6 +147,10 @@ The job's worker waits for the answer to `POST /trace/child` and
 | Approved tool memo ref | `grant_history::tool_tree_endpoint` | yes, logged | delays: up to 10 s, then git is stopped | `grant_history::tests::a_failed_approval_memo_write_still_answers`, `a_hung_approval_memo_write_still_answers` |
 | Removing fetch staging | `locator::Staging` (drop) | yes, logged | not verified | none |
 
+The deadline on the approved tool memo covers its ref write only. The
+`git hash-object` that writes the `absent` marker and the `git rev-parse` that
+reads the memo have none.
+
 `secrets::records`, which reads the grant records back, is not optional. A
 failed read there is remembered as "no records".
 
