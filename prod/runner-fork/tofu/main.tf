@@ -64,7 +64,7 @@ variable "runner_instance_type" {
 }
 
 variable "coglet_runner_max" {
-  description = "0 for none. Otherwise there is always one, and up to this many. Fewer than runtimes (prod/coglet-runner)."
+  description = "0 for none. Otherwise there are always two, and up to this many. Fewer than runtimes (prod/coglet-runner)."
   type        = number
   default     = 0
   validation {
@@ -679,7 +679,7 @@ resource "aws_cloudwatch_metric_alarm" "busiest" {
 # their coglets in Chaos.
 resource "aws_autoscaling_group" "coglet_runner" {
   name                = "daveey-caos-coglet-runner"
-  min_size            = min(1, var.coglet_runner_max)
+  min_size            = min(2, var.coglet_runner_max)
   max_size            = var.coglet_runner_max
   vpc_zone_identifier = [data.aws_subnet.server.id]
 
