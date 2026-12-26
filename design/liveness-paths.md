@@ -174,9 +174,10 @@ fails a ref move.
 | Removing a crash's temporary objects, before the server listens | `loose::sweep_temporaries` | yes, not logged | **no** | none (success only) |
 | `/metrics`' count of keys, from Redis | `secrets::metrics` | yes, logged | delays the scrape | none |
 
-The ref pruner ignores git's exit status and logs that it pruned. It also
-takes every old file under `refs/caos/req` and `refs/caos/res` for a ref, and
-git refuses a whole `update-ref --stdin` batch that names a `.lock` file. So
-one leftover lock stops all pruning. No request fails, but refs then pile up,
-and `main::spawn_request_ref_pruner`'s comment records suite runs slowing as
-they did.
+The git calls with a deadline above are sent SIGTERM at it, on which git
+removes its lock files. A git that SIGTERM does not end is killed a second
+later and can leave them: `<ref>.lock`, and for a deletion `packed-refs.lock`,
+which refuses every later ref deletion until someone removes it. The pruner
+then deletes nothing: no request fails, but refs pile up, and
+`main::spawn_request_ref_pruner`'s comment records suite runs slowing as they
+did.
