@@ -30,6 +30,9 @@ Their short names:
 | T-image | `redis_liveness_failed_image_memo_is_logged_and_the_image_converts` |
 | T-session | `redis_liveness_hung_trace_read_does_not_delay_session_call` (a failing read: `redis_liveness_failed_trace_read_does_not_fail_session_call_or_phase`) |
 | T-phase | `redis_liveness_hung_trace_read_does_not_delay_phase` (a failing read: the same test as T-session) |
+| T-layer | `redis_liveness_failed_layer_memo_is_logged_and_the_layer_converts`, `redis_liveness_hung_layer_memo_delays_the_layer_by_three_timeouts` |
+| T-expr | `redis_liveness_failed_expression_memo_is_logged_and_the_walk_answers`, `redis_liveness_hung_expression_memo_delays_the_walk_by_two_timeouts` |
+| T-keys | `redis_liveness_failed_keys_in_use_write_is_logged_and_the_request_is_admitted`, `redis_liveness_hung_keys_in_use_write_delays_admission_by_one_timeout` |
 
 T-queue records events directly. T-walk evaluates the root of a tree with no
 `.caos-expr`, and T-image converts an image that is only a base, each with its
@@ -57,7 +60,7 @@ Every request that asks for work and names a reader key.
 
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
-| Recording the keys in use, for `/metrics` | `secrets::Context::admit` | yes, logged | delays | none |
+| Recording the keys in use, for `/metrics` | `secrets::Context::admit` | yes, logged | delays | T-keys |
 
 ## Job dispatch
 
@@ -70,8 +73,8 @@ Every request that asks for work and names a reader key.
 | `child` events, recorded before the run they name | `compute::resolve_promise`, `compute::ServerEvalHost::dispatch`, `compute::start_bundle` | yes | yes | none |
 | Work request counter, in memory | `compute::run_work_request_receipt` | yes (atomic) | yes | none |
 | Result cache reads, one before and one after claiming the flight | `compute::run_prepared_request`, `compute::claim_flight_after_miss` | yes, logged | delays, twice | none |
-| Image and layer memo reads | `compute::convert_git_image`, `compute::ensure_layer` | yes, logged | delays, twice each, under a per-key lock | T-image (image, failing). Layer: none |
-| Image and layer memo writes | the same two | yes, logged | delays, under the lock | T-image (image, failing). Layer: none |
+| Image and layer memo reads | `compute::convert_git_image`, `compute::ensure_layer` | yes, logged | delays, twice each, the second under a per-key lock. Callers that miss on one key take turns under it | T-image (image, failing). Layer: T-layer, one caller |
+| Image and layer memo writes | the same two | yes, logged | delays, under the lock | T-image (image, failing). Layer: T-layer |
 | Removing the layer's temporary directory | `compute::build_layer_tar` | yes, logged | not verified | none |
 | Pool accounting, queue-time histogram and usage counts, in memory, under the rendezvous lock | `runner::poll`, `runner::claim` | not verified | not verified | none |
 
@@ -138,7 +141,7 @@ The job's worker waits for the answer to `POST /trace/child` and
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
 | Walk memo read and write | `compute::evaluate` | yes, logged | delays | T-walk (failing) |
-| Per-expression memo read and write | `eval_cache::get`, `eval_cache::put` | yes, logged | delays, for each expression on the walk that is not in this process's memory (`eval_cache::get` looks there first) | none |
+| Per-expression memo read and write | `eval_cache::get`, `eval_cache::put` | yes, logged | delays, for each expression on the walk that is not in this process's memory (`eval_cache::get` looks there first) | T-expr |
 | `child` event for each run the walk dispatches | `compute::ServerEvalHost::dispatch` | yes | yes | none |
 | Evaluation time histogram, in memory | `compute::evaluate` | yes (atomics) | yes | none |
 | Grant record write | `secrets::record_grant` | yes, logged | delays | none |
