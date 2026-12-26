@@ -145,8 +145,11 @@ jobs:
       - name: doc
         run: cargo doc --locked --workspace --no-deps
 
-  # The unit tests of the Rust crates under std/, which are outside the rust/
-  # workspace. The script lays each one out as tests/llm-step-unit does.
+  # The Rust outside the rust/ workspace. First the unit tests of the crates
+  # under std/, which the script lays out as tests/llm-step-unit does. Then the
+  # two crates with a lock of their own, on Linux only: no xcframework is built.
+  # One job for all of them: the organization's workflow policy limits how many
+  # jobs this file may expand to.
   std:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -162,16 +165,36 @@ jobs:
       - name: Toolchain
         working-directory: rust
         run: rustup show active-toolchain || rustup toolchain install
+      # The two crates below are outside rust/, so its toolchain file does not
+      # apply to them.
+      - name: Toolchain outside rust/
+        run: |
+          rustup show active-toolchain || rustup toolchain install stable --profile minimal
+          rustup component add clippy
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             rust/target/std-crates
-          key: test-std-${{ hashFiles('rust/Cargo.lock') }}
+            tools/iroh-vhost/target
+            ios/caos-iroh-ffi/target
+          key: test-std-${{ hashFiles('rust/Cargo.lock', 'tools/iroh-vhost/Cargo.lock', 'ios/caos-iroh-ffi/Cargo.lock') }}
           restore-keys: test-std-
       - name: test
         run: bash tests/llm-step-unit/host.sh
+      - name: clippy tools/iroh-vhost
+        working-directory: tools/iroh-vhost
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: test tools/iroh-vhost
+        working-directory: tools/iroh-vhost
+        run: cargo test --locked
+      - name: clippy ios/caos-iroh-ffi
+        working-directory: ios/caos-iroh-ffi
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: test ios/caos-iroh-ffi
+        working-directory: ios/caos-iroh-ffi
+        run: cargo test --locked
 
   go:
     needs: changes
