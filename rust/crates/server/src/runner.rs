@@ -794,12 +794,28 @@ fn consume_repoll_grace(st: &mut State, pool: &str, now: Instant) {
     }
 }
 
+/// A job lacks a runner once it has waited this long. A warm runner of another
+/// image counts as idle and first has to leave for the job, which takes a
+/// moment and is no sign of too few of them.
+const LACKS_RUNNER_AFTER: Duration = Duration::from_secs(5);
+
+/// Whether one more runner would help `job`: nobody has taken it for
+/// [`LACKS_RUNNER_AFTER`], and neither its owner nor its client's limit is what
+/// it waits for.
+fn lacks_runner(full: &HashSet<&str>, job: &Job, now: Instant) -> bool {
+    matches!(job.phase, Phase::Pending { deadline, .. } if deadline > now)
+        && now.saturating_duration_since(job.since) >= LACKS_RUNNER_AFTER
+        && !held_by(full, job)
+}
+
 fn pools_from_state(st: &State, now: Instant) -> serde_json::Value {
     #[derive(Default)]
     struct Counts {
         idle: usize,
         busy: usize,
         queued: usize,
+        /// Those of `queued` that another runner would help ([`lacks_runner`]).
+        lacking: usize,
         /// `queued`, split by priority band ([`PRIORITY_BANDS`] order).
         queued_by_band: [usize; 3],
     }
@@ -827,8 +843,12 @@ fn pools_from_state(st: &State, now: Instant) -> serde_json::Value {
             map.entry(pool.clone()).or_default().idle += 1;
         }
     }
+    let full = full_clients(st);
     for job in st.jobs.values() {
         let pool = classify_job_pool(st, job, &nix_true_oid);
+        if lacks_runner(&full, job, now) {
+            map.entry(pool.clone()).or_default().lacking += 1;
+        }
         match job.phase {
             Phase::Inflight => map.entry(pool).or_default().busy += 1,
             Phase::Queued => map.entry(pool).or_default().queue(job),
@@ -863,6 +883,7 @@ fn pools_from_state(st: &State, now: Instant) -> serde_json::Value {
                 "idle_slots": c.idle,
                 "busy_slots": c.busy,
                 "queued_jobs": c.queued,
+                "lacking_runner": c.lacking,
                 "queued_by_priority": {
                     PRIORITY_BANDS[0]: c.queued_by_band[0],
                     PRIORITY_BANDS[1]: c.queued_by_band[1],
@@ -4023,19 +4044,19 @@ mod tests {
         assert_eq!(arr.len(), 4);
         assert_eq!(
             arr[0],
-            serde_json::json!({"pool": "linux", "platform": "linux", "idle_slots": 3, "busy_slots": 1, "queued_jobs": 0, "queued_by_priority": {"high": 0, "normal": 0, "low": 0}, "total_slots": 4})
+            serde_json::json!({"pool": "linux", "platform": "linux", "idle_slots": 3, "busy_slots": 1, "queued_jobs": 0, "lacking_runner": 0, "queued_by_priority": {"high": 0, "normal": 0, "low": 0}, "total_slots": 4})
         );
         assert_eq!(
             arr[1],
-            serde_json::json!({"pool": "linux-nix", "platform": "linux", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 0, "queued_by_priority": {"high": 0, "normal": 0, "low": 0}, "total_slots": 1})
+            serde_json::json!({"pool": "linux-nix", "platform": "linux", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 0, "lacking_runner": 0, "queued_by_priority": {"high": 0, "normal": 0, "low": 0}, "total_slots": 1})
         );
         assert_eq!(
             arr[2],
-            serde_json::json!({"pool": "host://darwin-arm64/iphone-paired", "platform": "iphone", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 0, "queued_by_priority": {"high": 0, "normal": 0, "low": 0}, "total_slots": 1})
+            serde_json::json!({"pool": "host://darwin-arm64/iphone-paired", "platform": "iphone", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 0, "lacking_runner": 0, "queued_by_priority": {"high": 0, "normal": 0, "low": 0}, "total_slots": 1})
         );
         assert_eq!(
             arr[3],
-            serde_json::json!({"pool": "host://darwin-arm64/xcode", "platform": "macos", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 1, "queued_by_priority": {"high": 0, "normal": 1, "low": 0}, "total_slots": 1})
+            serde_json::json!({"pool": "host://darwin-arm64/xcode", "platform": "macos", "idle_slots": 1, "busy_slots": 0, "queued_jobs": 1, "lacking_runner": 0, "queued_by_priority": {"high": 0, "normal": 1, "low": 0}, "total_slots": 1})
         );
 
         // Consuming repoll_grace pairs 1-for-1 when the runner re-polls.
@@ -4986,6 +5007,45 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
         assert!(st.jobs[&urgent].kicked);
         assert!(!st.jobs[&old].kicked);
+    }
+
+    /// What tells a group of machines to grow: a job nobody takes, also while an
+    /// idle runner that cannot take it makes the pool look free. Not one that has
+    /// just come, one behind its own busy owner, or one over its client's limit.
+    #[test]
+    fn pools_say_how_many_jobs_lack_a_runner() {
+        let mut st = State::default();
+        let other = park_generic(&mut st);
+        let poll = st.parked.last_mut().expect("just parked");
+        poll.required = args(&[("base", "another")]);
+        poll.lineage = vec![args(&[("base", "another")])];
+        let age = |st: &mut State, id: u64, secs| {
+            st.jobs.get_mut(&id).unwrap().since = Instant::now() - Duration::from_secs(secs);
+        };
+        let lacking = |st: &State| {
+            let snap = pools_from_state(st, Instant::now());
+            let pool = snap["pools"][0].clone();
+            (pool["idle_slots"].clone(), pool["lacking_runner"].clone())
+        };
+        let (job, _r) = submit(&mut st, args(&[("base", "x")]), "a");
+        age(&mut st, job, 1);
+        assert_eq!(lacking(&st), (1.into(), 0.into()));
+        age(&mut st, job, 6);
+        assert_eq!(lacking(&st), (1.into(), 1.into()));
+
+        st.jobs.get_mut(&job).unwrap().phase = Phase::Queued;
+        assert_eq!(lacking(&st), (1.into(), 0.into()));
+
+        st.jobs.get_mut(&job).unwrap().phase = Phase::Inflight;
+        let (held, _h) = submit(&mut st, args(&[("base", "y")]), "b");
+        for id in [job, held] {
+            st.jobs.get_mut(&id).unwrap().clients = vec!["client".to_string()];
+        }
+        age(&mut st, held, 6);
+        assert_eq!(lacking(&st), (1.into(), 1.into()));
+        st.max_running = Some(1);
+        assert_eq!(lacking(&st), (1.into(), 0.into()));
+        drop(other);
     }
 
     #[test]
