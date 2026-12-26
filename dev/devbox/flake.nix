@@ -53,10 +53,11 @@
   #
   # NOT redis, and not by omission. Two redis servers cannot share a directory:
   # both start, neither locks, and they interleave a single AOF between two
-  # datasets that disagree (measured). So a dev stack points at an existing
-  # redis — `CAOS_STACK_REDIS=no` — and what keeps its entries apart from
-  # everyone else's is `CAOS_CACHE_NAMESPACE`, a prefix identifying the build,
-  # rather than storage of its own.
+  # datasets that disagree (measured). So a dev stack points at the host's
+  # redis, and what keeps its entries apart from everyone else's is
+  # `CAOS_CACHE_NAMESPACE`, a prefix identifying the build, rather than storage
+  # of its own. Where a job may not reach that one, the stack runs its own, in
+  # memory only (dev/stack-up).
   #
   # THE STORE IS SEEDED BY ./worker, NOT BY THE ENGINE. Mounting a fresh named
   # volume over a populated path WOULD make the engine copy the content in, but
@@ -135,8 +136,8 @@
             pkgs.gawk
             pkgs.gitMinimal
             pkgs.skopeo
-            # redis-cli, not redis-server: a dev stack runs no redis of its own,
-            # but `stack/serve` probes the one it was pointed at.
+            # redis-cli to probe the host's redis, redis-server for a dev stack
+            # that may not reach it (dev/stack-up).
             pkgs.redis
             (if pkgs.stdenv.hostPlatform.isLinux then
               pkgs.docker-client.override { buildxSupport = false; composeSupport = false; }

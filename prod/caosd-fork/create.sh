@@ -20,7 +20,7 @@ set -euo pipefail
 : "${AWS_PROFILE:?}" "${ACCOUNT:?}" "${VPC:?}" "${SUBNET:?}" "${AZ:?}"
 export AWS_REGION="${AZ%?}" AWS_PAGER=""
 NAME=caosd-fork
-TYPE="${TYPE:-m7i.2xlarge}" ROOT_GB=100 DATA_GB="${DATA_GB:-300}"
+TYPE="${TYPE:-m7i.2xlarge}" ROOT_GB=100 DATA_GB="${DATA_GB:-400}"
 DLM_ROLE="${DLM_ROLE:-AWSDataLifecycleManagerDefaultRole}"
 
 q() { aws "$@" --output text; }

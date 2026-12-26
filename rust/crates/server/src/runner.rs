@@ -1733,9 +1733,18 @@ fn offer_held(st: &mut State, clients: &[String]) {
     }
 }
 
+<<<<<<< HEAD
 /// Try to hand pending job `id` to a parked poll ([`claim_parked`]). If nothing
 /// matches, kick the deepest parked poll whose lineage could serve the job (its
 /// exit lets an ancestor poll — the anti-starvation cascade).
+=======
+/// Try to hand pending job `id` to a parked poll: the most specific match wins,
+/// ties go LIFO. If nothing matches, kick the deepest parked poll whose lineage
+/// could serve the job (its exit lets an ancestor poll — the anti-starvation
+/// cascade). An owner goes only when no other poll could, and of those the one
+/// idle longest: it loses what it built up, and the one that has just worked is
+/// the one most likely to be asked again.
+>>>>>>> origin/main
 fn offer_job(st: &mut State, id: u64) {
     // A keyed job whose key has an owner is the owner's, and goes to nobody
     // else: not to a warm runner, not to the generic pool, and not into the
@@ -1759,7 +1768,7 @@ fn offer_job(st: &mut State, id: u64) {
     let now = Instant::now();
     let (arg_entries, block_generic) = generic_block(&st.jobs[&id], now);
     let live = |p: &ParkedPoll| now < p.matchable_until;
-    // No match: kick the deepest poll whose lineage covers the job. One kick
+    // No match: kick a poll whose lineage covers the job. One kick
     // per offer — the freed parent's poll either matches or is kicked in turn.
     // An owner idle for less than `evict_after_idle` is skipped: the sweep
     // evicts it for this job, if it is still waiting, once it has been idle
@@ -1775,7 +1784,10 @@ fn offer_job(st: &mut State, id: u64) {
                     .any(|l| !(block_generic && l.is_empty()) && matches(l, &arg_entries))
         })
         .filter(|(_, p)| p.tenure.as_ref().is_none_or(|t| evictable(st, t, now)))
-        .max_by_key(|(_, p)| (p.required.len(), p.id))
+        .max_by_key(|(_, p)| {
+            let idle_since = p.tenure.as_ref().map(|t| idle_since(st, t));
+            (std::cmp::Reverse(idle_since), p.required.len(), p.id)
+        })
         .map(|(i, _)| i);
     if let Some(i) = kick {
         let poll = st.parked.remove(i);
@@ -2501,6 +2513,11 @@ fn evictable(st: &State, tenure: &str, now: Instant) -> bool {
     })
 }
 
+/// Since when `tenure`'s owner has been idle; `None` while it has a job.
+fn idle_since(st: &State, tenure: &str) -> Option<Instant> {
+    st.owners.get(tenure).and_then(|owner| owner.idle_since)
+}
+
 /// The pending job first in dispatch order (priority, then age), not already
 /// the reason for an eviction, that a runner with this lineage could make room
 /// for by leaving. A generic runner makes no room for a job that generic
@@ -2533,7 +2550,7 @@ fn first_waiting(st: &State, lineage: &[ArgTree], now: Instant) -> Option<u64> {
 
 /// Evict every parked owner that has now been idle for `evict_after_idle` and
 /// that a waiting job could use the slot of: one owner per job, in dispatch
-/// order. This is the deferred half of the two eviction points (`offer_job`,
+/// order, the owner idle longest first. This is the deferred half of the two eviction points (`offer_job`,
 /// `owner_poll`), each of which skips an owner idle for less than that; the
 /// sweep runs it every second.
 fn evict_idle_owners(st: &mut State) {
@@ -2545,7 +2562,9 @@ fn evict_idle_owners(st: &mut State) {
             .filter(|p| now < p.matchable_until)
             .filter_map(|p| p.tenure.as_ref().map(|t| (p, t)))
             .filter(|(_, t)| evictable(st, t, now))
-            .find_map(|(p, t)| first_waiting(st, &p.lineage, now).map(|id| (p.id, t.clone(), id)));
+            .filter_map(|(p, t)| first_waiting(st, &p.lineage, now).map(|id| (p.id, t, id)))
+            .min_by_key(|(_, t, _)| idle_since(st, t))
+            .map(|(poll, t, id)| (poll, t.clone(), id));
         let Some((poll_id, tenure, id)) = found else {
             return;
         };
@@ -4901,6 +4920,58 @@ mod tests {
         evict_idle_owners(&mut st);
         assert_eq!(exits(&polls), 0, "a second owner left for the same job");
         assert_eq!(st.owners.len(), 1);
+    }
+
+    /// The owner idle longest leaves, whichever polled last, both when a job
+    /// arrives and in the sweep.
+    #[test]
+    fn the_owner_idle_longest_is_evicted() {
+        for sweep in [false, true] {
+            for oldest in 0..3 {
+                let mut st = keeping_state();
+                let owners = ["a", "b", "c"].map(|name| parked_nix_owner(&mut st, name));
+                let pass = |st: &mut State| {
+                    for (i, (tenure, _)) in owners.iter().enumerate() {
+                        let idle = if i == oldest { 900 } else { 61 + i as u64 };
+                        idle_for(st, tenure, Duration::from_secs(idle));
+                    }
+                };
+                if !sweep {
+                    pass(&mut st);
+                }
+                let (_id, _reply) = submit(&mut st, nix_job("tree-d"), "d");
+                if sweep {
+                    pass(&mut st);
+                    evict_idle_owners(&mut st);
+                }
+                for (i, (_, rx)) in owners.iter().enumerate() {
+                    let left = matches!(rx.try_recv(), Ok(PollReply::Exit));
+                    assert_eq!(left, i == oldest, "sweep {sweep}, {oldest} is idle longest");
+                }
+            }
+        }
+    }
+
+    /// A warm runner that belongs to nobody leaves before any owner.
+    #[test]
+    fn a_warm_runner_leaves_before_an_owner() {
+        let mut st = keeping_state();
+        let (reply, warm) = mpsc::channel();
+        let id = st.next_id;
+        st.next_id += 1;
+        st.parked.push(ParkedPoll {
+            id,
+            required: args(&[("base", "warm")]),
+            lineage: vec![args(&[("required-nix", "true")])],
+            matchable_until: Instant::now() + Duration::from_secs(60),
+            reply,
+            tenure: None,
+        });
+        let (tenure, owner) = parked_nix_owner(&mut st, "a");
+        idle_for(&mut st, &tenure, Duration::from_secs(900));
+        let (_id, _reply) = submit(&mut st, nix_job("tree-b"), "b");
+        assert!(matches!(warm.try_recv(), Ok(PollReply::Exit)));
+        assert!(owner.try_recv().is_err());
     }
 
     /// The sweep picks the job it evicts for in dispatch order, as the other

@@ -67,6 +67,7 @@ mod blacklist;
 mod cancel;
 mod commit_check;
 mod compute;
+mod drain;
 mod eval_cache;
 mod git;
 mod grant_history;
@@ -79,6 +80,7 @@ mod push;
 mod ref_files;
 mod refs;
 mod remote_git;
+mod request_log;
 mod runner;
 mod secret_store;
 mod secrets;
@@ -313,6 +315,8 @@ fn main() {
     // that is still packed is migrated offline by exploding its packs into
     // loose objects (design/loose-object-store.md), never by a live repack:
     // see the shared-reader constraints above.
+    // The fork's own host adds packs while this runs, and never removes one
+    // (prod/caosd-fork/pack.sh): a miss makes gix look for new packs.
     // Given skips gix's initial scan, so diagnose an already-full store here.
     let packs = std::fs::read_dir(std::path::Path::new(&git_dir).join("objects/pack"))
         .map(|entries| {
@@ -326,8 +330,8 @@ fn main() {
         eprintln!("fatal: object store has {packs} packs; explode them into loose objects offline, preserving unreferenced CAS objects, before restarting (design/loose-object-store.md)");
         std::process::exit(1);
     }
-    if packs > 0 {
-        eprintln!("warning: object store has {packs} pack(s); nothing should write packs any more, so these predate the loose-object store; explode them offline (design/loose-object-store.md)");
+    if packs >= 1000 {
+        eprintln!("warning: object store has {packs} packs, and every read looks into each; make one of them with the server stopped (design/loose-object-store.md)");
     }
     let options = gix::open::Options::default()
         .object_store_slots(gix::odb::store::init::Slots::Given((1 << 15) - 1));
@@ -773,12 +777,20 @@ impl From<std::io::Error> for HttpError {
 }
 
 /// Dispatch a single request and send its response.
-fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
+fn handle(config: Arc<Config>, request: Request) -> std::io::Result<()> {
+    let mut entry = request_log::Entry::new(&request);
+    let sent = answer(config, request, &mut entry.status);
+    entry.finish();
+    sent
+}
+
+/// Sets `status` to what the client gets, if that is not a 200.
+fn answer(config: Arc<Config>, mut request: Request, status: &mut u16) -> std::io::Result<()> {
     // Git smart-HTTP (the `caos` remote) is served by a separate CGI delegate that
     // sets its own status/headers, so it bypasses the `route` -> `from_data` path.
     let path = request.url().split('?').next().unwrap_or("").to_string();
     if git::is_git_path(&path) {
-        return git::serve(&config, request);
+        return git::serve(&config, request, status);
     }
     // MCP over HTTP (design: the caos tool server lives here, not in each
     // harness's client). It sets its own status and content type, so like
@@ -826,30 +838,37 @@ fn handle(config: Arc<Config>, mut request: Request) -> std::io::Result<()> {
     // `GET /run` answers with a receipt in its headers (README, "Run receipts"),
     // which the body-only `route` cannot carry.
     if *request.method() == Method::Get && path == "/run" {
-        return serve_run(&config, request);
+        return serve_run(&config, request, status);
     }
     match route(&config, &mut request) {
         Ok(body) => request.respond(Response::from_data(body)),
-        Err(err) => request.respond(
-            Response::from_string(format!("{}\n", err.message))
-                .with_status_code(tiny_http::StatusCode(err.status)),
-        ),
+        Err(err) => {
+            *status = err.status;
+            request.respond(
+                Response::from_string(format!("{}\n", err.message))
+                    .with_status_code(tiny_http::StatusCode(err.status)),
+            )
+        }
     }
 }
 
 /// `GET /run`: the result line, with `X-Caos-Cache` and `X-Caos-Image` saying
 /// what THIS invocation did (see `compute::run`).
-fn serve_run(config: &Arc<Config>, request: Request) -> std::io::Result<()> {
+fn serve_run(config: &Arc<Config>, request: Request, status: &mut u16) -> std::io::Result<()> {
     let url = request.url().to_string();
     let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let answer = admitted_context(config, &request)
+    let answer = drain::check(&config.git_dir)
+        .and_then(|()| admitted_context(config, &request))
         .and_then(|secrets| compute::run(config, query, &secrets));
     match answer {
         Ok(run) => request.respond(run_http_response(run)),
-        Err(err) => request.respond(
-            Response::from_string(format!("{}\n", err.message))
-                .with_status_code(tiny_http::StatusCode(err.status)),
-        ),
+        Err(err) => {
+            *status = err.status;
+            request.respond(
+                Response::from_string(format!("{}\n", err.message))
+                    .with_status_code(tiny_http::StatusCode(err.status)),
+            )
+        }
     }
 }
 
@@ -1042,6 +1061,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
         // (`POST /submit`'s body). `/wait/<ticket>` is what `/eval` does after
         // a start: it blocks for the ticket's answer.
         Method::Post if path == "/start" => {
+            drain::check(&config.git_dir)?;
             let secrets = admitted_context(config, request)?;
             let token = git_token(request)?;
             let mut body = Vec::new();
@@ -1070,6 +1090,7 @@ fn route(config: &Arc<Config>, request: &mut Request) -> Result<Vec<u8>, HttpErr
             compute::cancel_ticket(config, path.trim_start_matches("/cancel/"), &secrets)
         }
         Method::Post if path == "/submit" => {
+            drain::check(&config.git_dir)?;
             let secrets = admitted_context(config, request)?;
             let token = git_token(request)?;
             let mut body = Vec::new();

@@ -4247,6 +4247,7 @@ fn begin_expression(
     secrets: &crate::secrets::Context,
     name: Option<CallName>,
 ) -> Result<String, HttpError> {
+    crate::drain::check(&config.git_dir)?;
     let expression = parse_expression(verb, params)?;
     let ticket = ticket_of(config, &expression, secrets)?;
     let label = trace_label(verb, expression.args.iter().map(String::as_str));
