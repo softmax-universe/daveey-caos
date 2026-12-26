@@ -157,6 +157,8 @@ restore() {
     if [ -n "$have" ]; then echo "caos-offsite: there is no store with anything" >&2; return 1; fi
     git init -q --bare "$git"
   fi
+  # A snapshot may be from a time when a pack was locked by hand.
+  chattr -i "$git"/objects/pack/*.pack 2>/dev/null || true
   work=$(mktemp -d "$git/../offsite.XXXXXX")
   mkdir "$work/copies"
   get_all "$work/copies" "$chain"
@@ -180,8 +182,7 @@ restore() {
   done <<< "$chain"
   # The refs become exactly the list. Kept: what was there, beside the store.
   if [ -n "$(find "$git/refs" -type f -print -quit)" ] || [ -e "$git/packed-refs" ]; then
-    kept=$git/../refs-before-$(date -u +%Y%m%dT%H%M%S)
-    mkdir "$kept"
+    kept=$(mktemp -d "$git/../refs-before-$(date -u +%Y%m%dT%H%M%S).XXXXXX")
     cp -a "$git/refs" "$kept/"
     if [ -e "$git/packed-refs" ]; then mv "$git/packed-refs" "$kept/"; fi
   fi
