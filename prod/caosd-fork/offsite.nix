@@ -1,4 +1,4 @@
-# Copies the git store to S3 half a minute after it was written (offsite.sh). The bucket
+# Copies the git store to S3 some seconds after it was written (offsite.sh). The bucket
 # and the right to write to it come from `create.sh offsite <bucket>`. The alarm on
 # `daveey-caos OffsiteCopyGood` says when copies stop.
 { pkgs, ... }:
@@ -21,6 +21,7 @@ in
       pkgs.age
       pkgs.awscli2
       pkgs.diffutils
+      pkgs.e2fsprogs
       pkgs.findutils
       pkgs.gawk
       pkgs.gitMinimal

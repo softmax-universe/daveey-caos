@@ -535,13 +535,24 @@ op_run_tests() {
     # comes from the std the tool was run from and the client from the tree
     # under test, so the two are different versions more often than not.
     #
-    # NOT RETRIED. `fail` ends this daemon and its stack, so the next run starts
+    # RETRIED ONLY WHEN IT RAN OUT OF TIME, and at most three times: on a cold
+    # core the first question waits for the whole Rust build, which goes on when
+    # the client has given up, and a runner machine that is new has a cold core.
+    # Any other failure ends this daemon and its stack, so the next run starts
     # a fresh one; a grant that fails is a problem to find, and its log is in
     # the message and in the stack logs the message names.
-    local push_status=0 granted logs_hash
-    "$CLI" secrets-push --dir="$store" --server=http://127.0.0.1 \
-      >/dev/null 2>/tmp/secrets-push.log || push_status=$?
-    granted=$(grep -c ': the tool at [1-9]' /tmp/secrets-push.log || true)
+    local push_status granted logs_hash try
+    for try in 1 2 3 4; do
+      push_status=0
+      "$CLI" secrets-push --dir="$store" --server=http://127.0.0.1 \
+        >/dev/null 2>/tmp/secrets-push.log || push_status=$?
+      granted=$(grep -c ': the tool at [1-9]' /tmp/secrets-push.log || true)
+      if [ "$granted" -eq "${#readers[@]}" ] || [ "$try" -eq 4 ] ||
+        ! grep -qiE 'time-?out|timed out' /tmp/secrets-push.log; then
+        break
+      fi
+      echo "==> the mock key was granted to $granted of ${#readers[@]} readers in time, trying again" >&2
+    done
     if [ "$push_status" -ne 0 ] || [ "$granted" -ne "${#readers[@]}" ]; then
       logs_hash=$(stack_logs 2>/dev/null) || logs_hash=""
       {
