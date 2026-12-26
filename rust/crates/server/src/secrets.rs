@@ -560,6 +560,47 @@ mod tests {
     }
 
     #[test]
+    fn a_record_that_does_not_parse_is_logged_and_the_others_still_grant() {
+        // In a process of its own, so that its stderr can be read.
+        const CHILD: &str = "CAOS_TEST_CORRUPT_RECORD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "secrets::tests::\
+                        a_record_that_does_not_parse_is_logged_and_the_others_still_grant";
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{stdout}{stderr}"
+            );
+            assert!(
+                stderr.contains("secrets: skipping entry 1 of caos:secrets:records:"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("Data error at line 1"), "{stderr}");
+            assert!(!stderr.contains("record-contents"), "{stderr}");
+            return;
+        }
+        let (fixture, context) = stored_grant(|_| None);
+        // A string where a record belongs: serde's message would quote it.
+        let corrupt = "\"record-contents\"".to_string();
+        list_append_many(
+            &fixture.config.redis_addr,
+            &[(records_key(&context.scope), corrupt)],
+        )
+        .unwrap();
+        assert_eq!(
+            names(&fixture, &context, "stored"),
+            Ok(vec!["stored".to_string()])
+        );
+        assert_eq!(names(&fixture, &context, "other"), Ok(Vec::new()));
+    }
+
+    #[test]
     fn a_request_counts_against_its_secret_holding_keys_or_else_all_it_named() {
         let named = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
         let held = named(&["b", "a", "b"]);
