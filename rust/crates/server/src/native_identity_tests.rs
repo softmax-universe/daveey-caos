@@ -101,6 +101,10 @@ impl Fixture {
                         values.insert(args[1].clone(), args[2].clone());
                         "+OK\r\n".into()
                     }
+                    "DEL" => {
+                        values.remove(&args[1]);
+                        "+OK\r\n".into()
+                    }
                     "RPUSH" => {
                         lists
                             .entry(args[1].clone())
