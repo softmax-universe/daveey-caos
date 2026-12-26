@@ -49,7 +49,7 @@ and 815220db36a248028fdc79c13e9711cd (registry and skopeo deadlines).
 | Optional work | Where | Fails | Hangs | Test |
 | --- | --- | --- | --- | --- |
 | Trace events. Queued to writer threads, dropped when the queue is full | `status::record`, `status::writer` | yes | yes | T-fail; T-trace, T-queue |
-| Log lines. `eprintln!` panics if stderr cannot be written. A request thread loses its job (`threads::Pool::work`); a sweeper, pruner or trace writer thread ends for good. The sweeper still does from the lines `runner::sweep` and `runner::sweep_silent` print; its eviction step and the `ticket-lease` renewer's own log line do not end their threads (see Lease renewal) | every file | no | no: the write blocks, in places under a lock | none |
+| Log lines. `eprintln!` panics if stderr cannot be written. The sweeper, pruner and trace writer threads and the `ticket-lease` renewer write their lines with `log_line!` (`main.rs`), which ignores the error; a line added on their paths must too. A request thread still uses `eprintln!` in places and then loses its job (`threads::Pool::work`) | every file | the four threads: yes. Request threads: **no** | **no**: the write blocks, in places under a lock | `runner::tests::the_sweeper_survives_an_unwritable_stderr`, `tests::the_pruner_survives_an_unwritable_stderr` (in `main.rs`), `status::trace_writer_tests::a_trace_writer_survives_an_unwritable_stderr`, and the renewer's under Lease renewal (all failing, Linux). Hang: none |
 
 ## Admitting a request
 

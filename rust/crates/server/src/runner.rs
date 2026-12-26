@@ -1789,7 +1789,7 @@ fn offer_job(st: &mut State, id: u64) {
         // An evicted owner is released. Its queue is empty: a job for its key
         // is handed to a parked owner at once, so a parked owner never has one.
         if let Some(tenure) = &poll.tenure {
-            eprintln!(
+            log_line!(
                 "caos-server: evicting parked owner {tenure} (key {}) for waiting job {}",
                 owner_key(st, tenure),
                 st.jobs[&id].arg_tree
@@ -2108,7 +2108,7 @@ fn sweep(st: &mut State, now: Instant) {
         .map(|(tenure, _)| tenure.clone())
         .collect();
     for tenure in lapsed {
-        eprintln!("caos-server: owner {tenure}'s lease lapsed; releasing its key");
+        log_line!("caos-server: owner {tenure}'s lease lapsed; releasing its key");
         lapse_owner(st, &tenure);
     }
     let given_up: Vec<(String, Instant)> = st
@@ -2123,7 +2123,7 @@ fn sweep(st: &mut State, now: Instant) {
         }
         st.given_up.remove(&tenure);
         if let Some(id) = running {
-            eprintln!(
+            log_line!(
                 "caos-server: no word from {tenure} since it gave its key up; failing its job"
             );
             fail_unheard(
@@ -2185,16 +2185,16 @@ fn sweep_silent(st: &mut State, now: Instant) {
             owner.is_some_and(|owner| !owner.renewed)
         });
         if !heard {
-            eprintln!("caos-server: no runner accepted job {arg_tree}; offering it again");
+            log_line!("caos-server: no runner accepted job {arg_tree}; offering it again");
             if let Some(tenure) = job.tenure.take() {
                 release_owner(st, &tenure);
             }
             requeue(st, id, None);
         } else if job.tenure.is_none() {
-            eprintln!("caos-server: no word from the runner of job {arg_tree}; failing it");
+            log_line!("caos-server: no word from the runner of job {arg_tree}; failing it");
             fail_unheard(st, id, "the runner of this job is gone");
         } else if let Some(tenure) = starting {
-            eprintln!("caos-server: owner {tenure} is gone before its first renewal");
+            log_line!("caos-server: owner {tenure} is gone before its first renewal");
             lapse_owner(st, &tenure);
         }
         // From its first renewal on, the lease watches a job of an instance.
@@ -2569,7 +2569,7 @@ fn evict_idle_owners(st: &mut State) {
             .expect("poll present under lock");
         let poll = st.parked.remove(position);
         st.jobs.get_mut(&id).expect("job present under lock").kicked = true;
-        eprintln!(
+        log_line!(
             "caos-server: evicting idle owner {tenure} (key {}) for waiting job {}",
             owner_key(st, &tenure),
             st.jobs[&id].arg_tree
@@ -2603,7 +2603,7 @@ fn evict_long_idle_owners(st: &mut State, now: Instant) {
         let position = st.parked.iter().position(|p| p.id == id);
         let poll = (st.parked).remove(position.expect("poll present under lock"));
         let tenure = poll.tenure.expect("an owner's poll");
-        eprintln!(
+        log_line!(
             "caos-server: evicting owner {tenure} (key {}), idle for too long",
             owner_key(st, &tenure)
         );
@@ -4766,6 +4766,72 @@ mod tests {
         st.owners.get_mut(&tenure).unwrap().lease_until = Instant::now() - Duration::from_secs(1);
         sweeper_tick(&mut st, |_| panic!("injected eviction panic"));
         assert!(st.owners.is_empty() && st.by_key.is_empty());
+    }
+
+    /// Every line the sweeper can print: the two sweeps, the eviction a
+    /// requeued job causes, and the two eviction steps.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sweeper_survives_an_unwritable_stderr() {
+        let test = "the_sweeper_survives_an_unwritable_stderr";
+        crate::unwritable_stderr::run(module_path!(), test, || {
+            let mut st = keeping_state();
+            let past = Instant::now() - Duration::from_secs(1);
+            let claimed = |st: &mut State, entries: ArgTree, tag: &str| {
+                let runner = park_generic(st);
+                let (id, _) = submit(st, entries, tag);
+                answered_job(&runner);
+                id
+            };
+            let idle_owner = |st: &mut State| {
+                let id = claimed(st, keyed("a"), "idle");
+                let tenure = st.jobs.remove(&id).unwrap().tenure.unwrap();
+                settle_owner(st, &tenure, true);
+                let (parked, rx) = owner_polls(st, &tenure);
+                assert!(parked);
+                (tenure, rx)
+            };
+
+            let lapsed = claimed(&mut st, keyed("lapsed"), "lapsed");
+            let tenure = st.jobs[&lapsed].tenure.clone().unwrap();
+            st.owners.get_mut(&tenure).unwrap().lease_until = past;
+            let given_up = claimed(&mut st, keyed("given-up"), "given-up");
+            let tenure = st.jobs[&given_up].tenure.clone().unwrap();
+            give_up(&mut st, &tenure, past - lease_ttl());
+            for (tag, heard) in [("unaccepted", false), ("silent", true)] {
+                let id = claimed(&mut st, args(&[("base", tag)]), tag);
+                let nonce = st.jobs[&id].nonce.clone();
+                let watch = Watch { until: past, heard };
+                st.watched.insert(nonce, watch);
+            }
+            // Silent before its owner's first renewal, the lease still current.
+            let starting = claimed(&mut st, keyed("starting"), "starting");
+            let nonce = st.jobs[&starting].nonce.clone();
+            let watch = Watch {
+                until: past,
+                heard: true,
+            };
+            st.watched.insert(nonce, watch);
+            // Idle for long enough to be evicted for the job offered again.
+            let (tenure, rx) = idle_owner(&mut st);
+            idle_for(&mut st, &tenure, Duration::from_secs(61));
+            sweeper_tick(&mut st, |_| {});
+            assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+            assert!(!st.jobs.contains_key(&starting));
+            assert!(st.owners.is_empty() && st.jobs.len() == 1);
+
+            let (tenure, rx) = idle_owner(&mut st);
+            submit(&mut st, args(&[("base", "waiting")]), "waiting");
+            idle_for(&mut st, &tenure, Duration::from_secs(61));
+            sweeper_tick(&mut st, evict_idle_owners);
+            assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+
+            let (tenure, rx) = idle_owner(&mut st);
+            st.owner_idle_max = Some(Duration::from_secs(60));
+            idle_for(&mut st, &tenure, Duration::from_secs(61));
+            sweeper_tick(&mut st, |st| evict_long_idle_owners(st, Instant::now()));
+            assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+        });
     }
 
     /// A parked owner idle for less than `evict_after_idle` is not kicked by a

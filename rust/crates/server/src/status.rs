@@ -217,14 +217,14 @@ fn enqueue(addr: &str, arg_tree: &str, next: Queued) {
 
 fn encode(arg_tree: &str, event: &Event) -> Option<String> {
     serde_json::to_string(event)
-        .map_err(|err| eprintln!("warning: cannot encode trace event for {arg_tree}: {err}"))
+        .map_err(|err| log_line!("warning: cannot encode trace event for {arg_tree}: {err}"))
         .ok()
 }
 
 /// Write one encoded event, waiting for redis: for writer threads only.
 fn append(addr: &str, key: &str, event: &str) {
     if let Err(err) = crate::compute::list_append(addr, key, event) {
-        eprintln!("warning: cannot record trace event in {key}: {err}");
+        log_line!("warning: cannot record trace event in {key}: {err}");
     }
 }
 
@@ -530,7 +530,7 @@ fn fetch(addr: &str, arg_tree: &str) -> Record {
     let raw = match crate::compute::list_read(addr, &key(arg_tree)) {
         Ok(raw) => raw,
         Err(err) => {
-            eprintln!("warning: cannot read trace record for {arg_tree}: {err}");
+            log_line!("warning: cannot read trace record for {arg_tree}: {err}");
             return Record::default();
         }
     };
@@ -541,7 +541,7 @@ fn fetch(addr: &str, arg_tree: &str) -> Record {
         .filter_map(|line| match serde_json::from_str::<Event>(line) {
             Ok(event) => Some(event),
             Err(err) => {
-                eprintln!("warning: skipping unparseable trace event for {arg_tree}: {err}");
+                log_line!("warning: skipping unparseable trace event for {arg_tree}: {err}");
                 None
             }
         })
@@ -1282,5 +1282,40 @@ mod tests {
         assert_eq!(decoded.kind, "ended");
         assert_eq!(decoded.ok, Some(false));
         assert_eq!(decoded.name, None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod trace_writer_tests {
+    use super::*;
+
+    #[test]
+    fn a_trace_writer_survives_an_unwritable_stderr() {
+        let test = "a_trace_writer_survives_an_unwritable_stderr";
+        crate::unwritable_stderr::run(module_path!(), test, || {
+            // Nothing listens here, so every read and write fails and is logged.
+            let queue = writer("127.0.0.1:1", "key").unwrap();
+            let (done, wait) = mpsc::sync_channel(1);
+            for next in [
+                Queued::Append {
+                    key: "key".into(),
+                    event: "event".into(),
+                },
+                Queued::Open {
+                    root: "root".into(),
+                    ts: 1,
+                },
+                Queued::Phase {
+                    parent: "parent".into(),
+                    name: Some("phase".into()),
+                    ts: 1,
+                },
+                Queued::CaughtUp(done),
+            ] {
+                queue.send(next).unwrap();
+            }
+            wait.recv_timeout(Duration::from_secs(30))
+                .expect("the writer thread ended");
+        });
     }
 }
