@@ -4817,6 +4817,7 @@ mod tests {
             idle_for(&mut st, &tenure, Duration::from_secs(61));
             sweeper_tick(&mut st, |_| {});
             assert!(matches!(rx.try_recv(), Ok(PollReply::Exit)));
+            assert!(!st.jobs.contains_key(&starting));
             assert!(st.owners.is_empty() && st.jobs.len() == 1);
 
             let (tenure, rx) = idle_owner(&mut st);
