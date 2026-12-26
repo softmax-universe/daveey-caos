@@ -145,11 +145,6 @@ The job's worker waits for the answer to `POST /trace/child` and
 | Session trace of a top-level walk | `compute::evaluate` | yes | yes (`status::session_call`) | T-session (`session_call` alone) |
 | Locator tree memo ref | `locator::resolve_root` | yes, logged | delays: up to 10 s, then git is stopped | `locator::tests::a_failed_tree_memo_write_still_resolves`, `a_hung_tree_memo_write_still_resolves` |
 | Approved tool memo ref | `grant_history::tool_tree_endpoint` | yes, logged | delays: up to 10 s, then git is stopped | `grant_history::tests::a_failed_approval_memo_write_still_answers`, `a_hung_approval_memo_write_still_answers` |
-=======
-| Session trace of a top-level walk | `compute::evaluate` | yes | yes (`status::session_call`) | T-session (`session_call` alone) |
-| Locator tree memo ref | `locator::resolve_root` | yes, logged | **no**: no deadline on git | `locator::tests::a_failed_tree_memo_write_still_resolves` (fails only) |
-| Approved tool memo ref | `grant_history::tool_tree_endpoint` | yes, logged | **no** | `grant_history::tests::a_failed_approval_memo_write_still_answers` (fails only) |
->>>>>>> 5f48743f6a6402fc09c19c86c5e8ac2722fe0568
 | Removing fetch staging | `locator::Staging` (drop) | yes, logged | not verified | none |
 
 `secrets::records`, which reads the grant records back, is not optional. A
