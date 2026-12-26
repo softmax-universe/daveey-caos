@@ -506,9 +506,12 @@ resource "aws_launch_template" "machine" {
     }
   }
 
-  # The CPU of each minute for the alarm below; without it EC2 reports every five.
-  monitoring {
-    enabled = each.key == "runner"
+  # The CPU of each minute for the alarms below; without it EC2 reports every five.
+  dynamic "monitoring" {
+    for_each = each.key == "runner" ? [1] : []
+    content {
+      enabled = true
+    }
   }
 
   # Containers are one hop further away, so they cannot use the machine's role.
