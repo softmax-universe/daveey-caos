@@ -387,8 +387,7 @@ concurrency.
     file; `tests/lint`'s two scripts; the
     Python tests of `integrations/hermes/tests` and
     `integrations/delta/protocol`.
-  - Not covered: every other `tests/<name>`, which needs a stack; `unit-clippy`
-    (`caos-iroh.yml` runs clippy on `caos-iroh` alone); `unit-doc`;
+  - Not covered: every other `tests/<name>`, which needs a stack; `unit-doc`;
     `go vet` of the `tests/go-build/multi` fixture; `nix build`;
     the Rust outside `rust/` (`std/*`, `tools/`, `ios/`); Swift.
   - The unit tests of the Rust crates under `std/` are in `tests/llm-step-unit`
