@@ -37,9 +37,13 @@ Their short names:
 T-queue records events directly. T-walk evaluates the root of a tree with no
 `.caos-expr`, and T-image converts an image that is only a base, each with its
 memo's reads and writes failing. T-session and T-phase call
-`status::session_call` and `status::phase` directly. The other three drive one
-`GET /run` with a native worker and no trace root. So these tests do not reach
-layer conversion, the receipt's image lookup or tickets, and none hangs a memo.
+`status::session_call` and `status::phase` directly. T-layer converts one layer
+with `compute::ensure_layer`, T-expr evaluates the root of a tree whose
+`.caos-expr` dispatches nothing, and T-keys admits a request whose reader key
+holds an empty store, each with its Redis calls failing and then hanging. The
+other three drive one `GET /run` with a native worker and no trace root. So
+these tests do not reach the receipt's image lookup or tickets, and none hangs
+the walk or image memo.
 
 Other cards cover: f891a5e480d6435c91fe2d8cd83cc6b5 (Redis connect, trace
 writes; done)
